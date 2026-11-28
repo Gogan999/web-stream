@@ -107,13 +107,10 @@ jobs:
           TEST_PATTERN_BIN: ${{ github.workspace }}/target/release/examples/test_pattern
           PLAYWRIGHT_PATH: ${{ github.workspace }}/web/node_modules/playwright
 
-  # The media path measured from Google Chrome: the test host streams fake displays (stamped
-  # frames, software H.264) and a beep for game audio; the browser reads the stamps. Checks frame
-  # rate, latency, lost frames, freezes, audio, mic and display switching, then the same on a bad
-  # network (loss, a slow link, an outage) through a userspace proxy. Figures are in the job
-  # summary and the media-report artifact.
+  # The media path measured from Chrome against the synthetic test host, on a clean and an impaired
+  # network; figures in the job summary and the media-report artifact.
   media-e2e:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

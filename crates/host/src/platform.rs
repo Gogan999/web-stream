@@ -1,10 +1,26 @@
-//! The OS-specific pieces: input injection, game audio capture and the virtual mic.
+//! The OS-specific pieces: input injection, game audio capture and the virtual mic; with
+//! [`use_synthetic_audio`], a beep for game audio and a level meter for the mic.
 
 use tokio::sync::mpsc;
 use ws_audio::{LoopbackConfig, MicConfig, MicReceiver};
 use ws_input::DisplayRect;
 use ws_input::cursor::CursorState;
 use ws_proto::{AudioPacket, HostControl};
+
+/// Synthetic game audio and mic, for test hosts.
+#[cfg(not(windows))]
+static SYNTHETIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From now on game audio is a beep every second and the browser's mic plays into a level meter.
+#[cfg(not(windows))]
+pub fn use_synthetic_audio() {
+    SYNTHETIC.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(not(windows))]
+fn synthetic() -> bool {
+    SYNTHETIC.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 #[cfg(windows)]
 mod imp {
@@ -67,9 +83,19 @@ mod imp {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
+    use ws_audio::synthetic::{BeepSource, MicMeter};
+
     pub type Sink = ws_input::LinuxInput;
-    pub type Loopback = ws_audio::LoopbackCapture;
-    pub type Mic = ws_audio::MicPlayback;
+
+    pub enum Loopback {
+        Device(ws_audio::LoopbackCapture),
+        Synthetic(BeepSource),
+    }
+
+    pub enum Mic {
+        Device(#[allow(dead_code)] ws_audio::MicPlayback),
+        Synthetic(#[allow(dead_code)] MicMeter),
+    }
 
     /// How long the box around all displays is trusted.
     const DESKTOP_TTL: Duration = Duration::from_secs(5);
@@ -123,11 +149,19 @@ mod imp {
         config: LoopbackConfig,
         packets: mpsc::Sender<AudioPacket>,
     ) -> ws_audio::Result<Loopback> {
-        ws_audio::LoopbackCapture::start(config, packets)
+        if super::synthetic() {
+            return BeepSource::start(config, packets).map(Loopback::Synthetic);
+        }
+        ws_audio::LoopbackCapture::start(config, packets).map(Loopback::Device)
     }
 
     pub fn start_mic(config: MicConfig) -> ws_audio::Result<(Mic, MicReceiver)> {
-        ws_audio::MicPlayback::start(config)
+        if super::synthetic() {
+            let (meter, receiver) = MicMeter::start(config)?;
+            return Ok((Mic::Synthetic(meter), receiver));
+        }
+        let (mic, receiver) = ws_audio::MicPlayback::start(config)?;
+        Ok((Mic::Device(mic), receiver))
     }
 
     /// Reads the host pointer from the KMS cursor plane; called from the cursor thread only.
@@ -176,12 +210,23 @@ mod imp {
     }
 
     pub fn audio_devices() -> ws_audio::Result<Vec<String>> {
+        if super::synthetic() {
+            return Ok(vec!["Synthetic beep".into()]);
+        }
         ws_audio::list_render_devices()
     }
 
     pub fn set_audio(capture: &Loopback, bitrate: u32, frame_ms: u32) {
-        capture.set_bitrate(bitrate);
-        capture.set_frame_ms(frame_ms);
+        match capture {
+            Loopback::Device(c) => {
+                c.set_bitrate(bitrate);
+                c.set_frame_ms(frame_ms);
+            }
+            Loopback::Synthetic(c) => {
+                c.set_bitrate(bitrate);
+                c.set_frame_ms(frame_ms);
+            }
+        }
     }
 
     /// Through the signed-in user's session (see `display_mode`).
@@ -296,8 +341,11 @@ mod imp {
         }
     }
 
-    pub enum Loopback {}
-    pub enum Mic {}
+    use super::synthetic;
+    use ws_audio::synthetic::{BeepSource, MicMeter};
+
+    pub struct Loopback(BeepSource);
+    pub struct Mic(#[allow(dead_code)] MicMeter);
 
     pub fn input_sink(_rumble: impl Fn(HostControl) + Send + Sync + 'static) -> Sink {
         Sink
@@ -306,14 +354,21 @@ mod imp {
     pub fn set_display_rect(_: &mut Sink, _: DisplayRect) {}
 
     pub fn start_loopback(
-        _: LoopbackConfig,
-        _: mpsc::Sender<AudioPacket>,
+        config: LoopbackConfig,
+        packets: mpsc::Sender<AudioPacket>,
     ) -> ws_audio::Result<Loopback> {
-        Err(unsupported())
+        if !synthetic() {
+            return Err(unsupported());
+        }
+        Ok(Loopback(BeepSource::start(config, packets)?))
     }
 
-    pub fn start_mic(_: MicConfig) -> ws_audio::Result<(Mic, MicReceiver)> {
-        Err(unsupported())
+    pub fn start_mic(config: MicConfig) -> ws_audio::Result<(Mic, MicReceiver)> {
+        if !synthetic() {
+            return Err(unsupported());
+        }
+        let (meter, receiver) = MicMeter::start(config)?;
+        Ok((Mic(meter), receiver))
     }
 
     pub fn cursor_reader() -> Option<impl FnMut() -> Option<CursorState>> {
@@ -321,11 +376,15 @@ mod imp {
     }
 
     pub fn audio_devices() -> ws_audio::Result<Vec<String>> {
+        if synthetic() {
+            return Ok(vec!["Synthetic beep".into()]);
+        }
         Err(unsupported())
     }
 
-    pub fn set_audio(capture: &Loopback, _: u32, _: u32) {
-        match *capture {}
+    pub fn set_audio(capture: &Loopback, bitrate: u32, frame_ms: u32) {
+        capture.0.set_bitrate(bitrate);
+        capture.0.set_frame_ms(frame_ms);
     }
 
     pub fn set_display_mode(

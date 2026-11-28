@@ -1,5 +1,8 @@
 //! A headless host for tests and development: the host with commands typed on stdin and its events
 //! printed on stdout.
+//!
+//! `--synthetic[=N]` (feature `synthetic`): N fake displays of stamped, software-encoded frames in
+//! place of screen capture, with a beep for game audio and a level meter for the mic.
 
 use std::io::{BufRead, IsTerminal};
 
@@ -43,6 +46,15 @@ fn main() -> anyhow::Result<()> {
     if network_half {
         args.remove(0);
     }
+    if let Some(i) = args.iter().position(|a| a.starts_with("--synthetic")) {
+        let flag = args.remove(i);
+        let displays = match flag.strip_prefix("--synthetic=") {
+            Some(n) => n.parse()?,
+            None if flag == "--synthetic" => 2,
+            None => anyhow::bail!("unknown option {flag}"),
+        };
+        enable_synthetic(displays)?;
+    }
     let split = args.iter().any(|a| a == "--split");
     args.retain(|a| a != "--split");
     let opts = ServeOptions::parse(&args)?;
@@ -53,6 +65,19 @@ fn main() -> anyhow::Result<()> {
         return runtime.block_on(split::network_half(opts));
     }
     runtime.block_on(run(opts, split.then_some(args)))
+}
+
+#[cfg(feature = "synthetic")]
+fn enable_synthetic(displays: usize) -> anyhow::Result<()> {
+    ws_capture::synthetic::enable(displays);
+    #[cfg(not(windows))]
+    ws_host::use_synthetic_audio();
+    Ok(())
+}
+
+#[cfg(not(feature = "synthetic"))]
+fn enable_synthetic(_: usize) -> anyhow::Result<()> {
+    anyhow::bail!("--synthetic needs a test host built with --features synthetic")
 }
 
 /// The child's first argument under `--split`.

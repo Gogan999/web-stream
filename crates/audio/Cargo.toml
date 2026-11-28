@@ -18,6 +18,9 @@ tracing.workspace = true
 libc = "0.2"
 libloading = "0.8"
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",

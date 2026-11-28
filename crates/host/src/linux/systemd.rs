@@ -53,7 +53,7 @@ StateDirectoryMode=0755
 RuntimeDirectory=web-stream
 RuntimeDirectoryMode=0700
 UMask=0077
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_NICE CAP_SETUID CAP_SETGID CAP_CHOWN CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_NICE CAP_SETUID CAP_SETGID CAP_CHOWN CAP_DAC_READ_SEARCH CAP_KILL
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths={data}
@@ -295,5 +295,9 @@ mod tests {
             .find_map(|l| l.strip_prefix("CapabilityBoundingSet="))
             .unwrap();
         assert!(caps.contains("CAP_SYS_ADMIN") && !caps.contains("CAP_NET_ADMIN"));
+        assert!(
+            caps.contains("CAP_KILL"),
+            "signals the helpers it started as other users"
+        );
     }
 }

@@ -63,19 +63,107 @@ fn prepare_dirs(paths: &Paths, uid: u32, gid: u32) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Hands `dir` and everything in it to `uid`, never following a link.
+/// Deepest folder [`chown_tree`] descends into.
+const CHOWN_DEPTH: u32 = 32;
+
+/// Hands `dir` and everything in it to `uid`, walking by open folder handles so a link swapped in
+/// at any level is never followed.
 fn chown_tree(dir: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(dir)?;
-    if meta.uid() != uid || meta.gid() != gid {
-        std::os::unix::fs::lchown(dir, Some(uid), Some(gid))?;
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    let fd = open_dir(libc::AT_FDCWD, &path)?;
+    chown_dir(&fd, uid, gid, CHOWN_DEPTH)
+}
+
+/// Opens the folder `name` under `at` for listing; fails on a link.
+fn open_dir(at: i32, name: &std::ffi::CStr) -> std::io::Result<OwnedFd> {
+    // SAFETY: openat with a valid C string; the returned fd is owned below.
+    let fd = unsafe {
+        libc::openat(
+            at,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    if meta.is_dir() {
-        for entry in std::fs::read_dir(dir)? {
-            chown_tree(&entry?.path(), uid, gid)?;
+    // SAFETY: a fresh fd from openat.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn chown_dir(dir: &OwnedFd, uid: u32, gid: u32, depth: u32) -> std::io::Result<()> {
+    let raw = dir.as_raw_fd();
+    // SAFETY: fstat fills `st` for an open fd.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(raw, &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (st.st_uid, st.st_gid) != (uid, gid) && unsafe { libc::fchown(raw, uid, gid) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if depth == 0 {
+        return Ok(());
+    }
+    for name in dir_names(dir)? {
+        // SAFETY: fstatat on an entry of the open folder, without following a link.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(raw, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            continue;
+        }
+        if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            match open_dir(raw, &name) {
+                Ok(child) => chown_dir(&child, uid, gid, depth - 1)?,
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {}
+                Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {}
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+                Err(e) => return Err(e),
+            }
+        } else if (st.st_uid, st.st_gid) != (uid, gid) {
+            // SAFETY: fchownat on an entry of the open folder; a link itself is changed, not its
+            // target.
+            let r =
+                unsafe { libc::fchownat(raw, name.as_ptr(), uid, gid, libc::AT_SYMLINK_NOFOLLOW) };
+            if r != 0 {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() != Some(libc::ENOENT) {
+                    return Err(e);
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// The entries of the open folder `dir`, without `.` and `..`.
+fn dir_names(dir: &OwnedFd) -> std::io::Result<Vec<std::ffi::CString>> {
+    // SAFETY: a duplicate of an open fd, handed to fdopendir which owns and closes it.
+    let dup = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let stream = unsafe { libc::fdopendir(dup) };
+    if stream.is_null() {
+        let e = std::io::Error::last_os_error();
+        unsafe { libc::close(dup) };
+        return Err(e);
+    }
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: readdir on a stream from fdopendir, used by this thread only.
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: d_name is a NUL-terminated name inside the entry readdir returned.
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            names.push(name.to_owned());
+        }
+    }
+    // SAFETY: closes the stream and the duplicated fd.
+    unsafe { libc::closedir(stream) };
+    Ok(names)
 }
 
 async fn supervise(paths: &Paths, exe: &Path, uid: u32, gid: u32) -> anyhow::Result<()> {
@@ -384,11 +472,36 @@ mod tests {
     fn chown_tree_leaves_links_alone() {
         use std::os::unix::fs::MetadataExt;
         let dir = tempfile::tempdir().unwrap();
-        let outside = tempfile::NamedTempFile::new().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), b"x").unwrap();
         std::fs::write(dir.path().join("a"), b"x").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/b"), b"x").unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
         let me = std::fs::metadata(dir.path()).unwrap();
         chown_tree(dir.path(), me.uid(), me.gid()).unwrap();
         assert_eq!(effective_caps().is_some(), cfg!(target_os = "linux"));
+        // The top folder itself must not be a link.
+        let top_link = outside.path().join("top");
+        std::os::unix::fs::symlink(dir.path(), &top_link).unwrap();
+        assert!(chown_tree(&top_link, me.uid(), me.gid()).is_err());
+        // As root, a link inside is changed itself and its target keeps its owner.
+        if unsafe { libc::geteuid() } == 0 {
+            let target = outside.path().join("secret");
+            let before = std::fs::metadata(&target).unwrap();
+            chown_tree(dir.path(), 4242, 4242).unwrap();
+            assert_eq!(
+                std::fs::metadata(dir.path().join("sub/b")).unwrap().uid(),
+                4242
+            );
+            assert_eq!(
+                std::fs::symlink_metadata(dir.path().join("link"))
+                    .unwrap()
+                    .uid(),
+                4242
+            );
+            let after = std::fs::metadata(&target).unwrap();
+            assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+        }
     }
 }

@@ -197,6 +197,11 @@ impl SignalingHandle {
         self.shared.pairing.lock().await.close();
     }
 
+    /// Whether too many wrong codes have locked pairing until it is opened again.
+    pub async fn pairing_locked(&self) -> bool {
+        self.shared.pairing.lock().await.is_locked()
+    }
+
     /// The paired device whose cookie or bearer token `headers` carry.
     pub async fn paired_device(&self, headers: &HeaderMap) -> Option<PairedDevice> {
         let token = bearer_token(headers).or_else(|| cookie_token(headers))?;
@@ -337,7 +342,7 @@ fn router(shared: Arc<Shared>, extra: Option<Router>) -> Router {
         .route("/ws", get(ws_upgrade))
         .route("/ca.crt", get(ca_cert))
         .layer(DefaultBodyLimit::max(MAX_API_BODY))
-        .layer(axum::middleware::from_fn(cors))
+        .layer(axum::middleware::from_fn_with_state(shared.clone(), cors))
         .with_state(shared.clone());
     let api = match extra {
         Some(extra) => api.merge(extra),
@@ -449,12 +454,32 @@ fn origin_ok(shared: &Shared, headers: &HeaderMap) -> bool {
     origin.strip_prefix("https://") == Some(host)
 }
 
-/// CORS for the API: any HTTPS origin may call it, without credentials.
-async fn cors(req: Request, next: Next) -> Response {
+/// Whether pages from `origin` may call the API across origins: an HTTPS page on a private-network
+/// address, `localhost` or a `.local` name (another PC on the LAN), or an allowed extra origin.
+fn cross_origin_ok(shared: &Shared, origin: &str) -> bool {
+    if shared.config.extra_origins.iter().any(|o| o == origin) {
+        return true;
+    }
+    let Some(authority) = origin.strip_prefix("https://") else {
+        return false;
+    };
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+    };
+    let host = host.to_ascii_lowercase();
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => crate::tls::is_private(ip),
+        Err(_) => host == "localhost" || host.ends_with(".local"),
+    }
+}
+
+/// CORS for the API, without credentials, for the origins [`cross_origin_ok`] allows.
+async fn cors(State(shared): State<Arc<Shared>>, req: Request, next: Next) -> Response {
     let origin = req
         .headers()
         .get(header::ORIGIN)
-        .filter(|o| o.as_bytes().starts_with(b"https://"))
+        .filter(|o| o.to_str().is_ok_and(|o| cross_origin_ok(&shared, o)))
         .cloned();
     let api = req.uri().path().starts_with("/api/");
     let (Some(origin), true) = (origin, api) else {
@@ -551,9 +576,14 @@ fn post_ok(shared: &Shared, headers: &HeaderMap) -> bool {
     is_json(headers) && origin_ok(shared, headers)
 }
 
-/// Pairing POSTs: same-origin JSON, or JSON from any origin asking for a token.
+/// Pairing POSTs: same-origin JSON, or JSON asking for a token from an origin
+/// [`cross_origin_ok`] allows or from a client that sends no origin (not a web page).
 fn pair_post_ok(shared: &Shared, headers: &HeaderMap, want_token: bool) -> bool {
-    is_json(headers) && (want_token || origin_ok(shared, headers))
+    let cross = want_token
+        && headers
+            .get(header::ORIGIN)
+            .is_none_or(|v| v.to_str().is_ok_and(|o| cross_origin_ok(shared, o)));
+    is_json(headers) && (cross || origin_ok(shared, headers))
 }
 
 fn cookie_token(headers: &HeaderMap) -> Option<String> {

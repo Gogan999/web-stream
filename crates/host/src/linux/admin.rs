@@ -272,7 +272,6 @@ struct Live {
     connected: Option<String>,
     link: Option<(String, Instant)>,
     code: Option<(String, String, Instant)>,
-    locked: bool,
 }
 
 impl Live {
@@ -297,10 +296,7 @@ impl Live {
                 self.link = None;
                 self.code = None;
             }
-            Notice::PairingLocked => {
-                self.code = None;
-                self.locked = true;
-            }
+            Notice::PairingLocked => self.code = None,
             _ => {}
         }
     }
@@ -585,6 +581,7 @@ async fn status(State(s): State<Arc<AdminState>>, headers: HeaderMap, ext: Exten
     require!(s, headers, ext);
     let devices = s.signaling.devices().await;
     let this_device = s.signaling.paired_device(&headers).await.map(|d| d.id);
+    let locked = s.signaling.pairing_locked().await;
     let now = Instant::now();
     let left = |until: Instant| until.checked_duration_since(now).map(|d| d.as_secs());
     let live = s.live.lock().unwrap();
@@ -603,7 +600,7 @@ async fn status(State(s): State<Arc<AdminState>>, headers: HeaderMap, ext: Exten
         "connected": live.connected,
         "pairing_secs": pairing,
         "code": code.map(|(c, d, secs)| json!({"code": c, "device": d, "secs": secs})),
-        "locked": live.locked,
+        "locked": locked,
         "upnp": s.upnp.as_ref().map(|u| u.lock().unwrap().clone()),
         "devices": devices,
         "this_device": this_device,
@@ -623,7 +620,6 @@ async fn pair(State(s): State<Arc<AdminState>>, headers: HeaderMap, ext: Extensi
     {
         let mut live = s.live.lock().unwrap();
         live.link = Some((link.clone(), Instant::now() + PAIRING_WINDOW));
-        live.locked = false;
     }
     let codes: Vec<_> = s
         .addresses()

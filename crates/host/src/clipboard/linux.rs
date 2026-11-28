@@ -89,13 +89,27 @@ pub fn start(
 
 struct Helper {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     session: Session,
 }
 
+/// How long a helper gets to exit after its stdin closes.
+const STOP_GRACE: Duration = Duration::from_secs(1);
+
 impl Drop for Helper {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        self.stdin = None;
+        let deadline = Instant::now() + STOP_GRACE;
+        while Instant::now() < deadline {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if self.child.kill().is_err() {
+            tracing::warn!("clipboard helper did not stop and cannot be killed");
+            return;
+        }
         let _ = self.child.wait();
     }
 }
@@ -200,7 +214,7 @@ impl Manager {
         );
         Ok(Helper {
             child,
-            stdin,
+            stdin: Some(stdin),
             session,
         })
     }
@@ -209,7 +223,11 @@ impl Manager {
         let Some(helper) = &mut self.helper else {
             return done(false);
         };
-        match write_frame(&mut helper.stdin, SET, text.as_bytes()) {
+        let written = match helper.stdin.as_mut() {
+            Some(stdin) => write_frame(stdin, SET, text.as_bytes()),
+            None => Err(io::ErrorKind::BrokenPipe.into()),
+        };
+        match written {
             Ok(()) => self.pending.push_back(done),
             Err(e) => {
                 tracing::debug!("clipboard helper write: {e}");

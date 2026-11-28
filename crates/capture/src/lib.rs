@@ -1,15 +1,32 @@
 //! Display capture and hardware video encode for the host.
 
 #[cfg_attr(not(windows), allow(dead_code))]
+mod bitstream;
+pub mod caps;
+#[cfg(any(windows, target_os = "linux"))]
+mod encode;
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 mod layout;
-#[cfg_attr(not(windows), allow(dead_code))]
-mod modes;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(target_os = "linux")]
+mod linux;
+pub mod modes;
+#[cfg(any(windows, target_os = "linux"))]
+mod nvenc;
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 mod pacing;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, target_os = "linux"))]
+mod session;
+#[cfg(feature = "synthetic")]
+pub mod synthetic;
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 mod tuning;
 #[cfg(windows)]
 mod win;
+
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(windows)]
+use win as platform;
 
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -44,13 +61,33 @@ pub enum CaptureError {
 
 pub type Result<T> = std::result::Result<T, CaptureError>;
 
+/// The hardware encoders on this PC, probed once per process. Empty when none were found or the
+/// platform has no probe.
+pub fn encoders() -> &'static [caps::EncoderInfo] {
+    static PROBED: std::sync::OnceLock<Vec<caps::EncoderInfo>> = std::sync::OnceLock::new();
+    PROBED.get_or_init(|| {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            platform::probe_encoders()
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            Vec::new()
+        }
+    })
+}
+
 /// Lists every display the host can capture.
 pub fn list_displays() -> Result<Vec<DisplayInfo>> {
-    #[cfg(windows)]
-    {
-        win::list_displays()
+    #[cfg(feature = "synthetic")]
+    if synthetic::enabled() {
+        return synthetic::list_displays();
     }
-    #[cfg(not(windows))]
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        platform::list_displays()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Err(CaptureError::Unsupported)
     }
@@ -60,11 +97,15 @@ pub fn list_displays() -> Result<Vec<DisplayInfo>> {
 /// `height`, keeping the refresh rate where it can, and returns the size chosen and whether the
 /// mode actually changed.
 pub fn set_display_mode(display: DisplayId, width: u32, height: u32) -> Result<ModeChange> {
-    #[cfg(windows)]
-    {
-        win::set_display_mode(display, width, height)
+    #[cfg(feature = "synthetic")]
+    if synthetic::enabled() {
+        return synthetic::set_display_mode(display, width, height);
     }
-    #[cfg(not(windows))]
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        platform::set_display_mode(display, width, height)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (display, width, height);
         Err(CaptureError::Unsupported)
@@ -73,15 +114,38 @@ pub fn set_display_mode(display: DisplayId, width: u32, height: u32) -> Result<M
 
 /// Puts `display` back to its saved resolution.
 pub fn restore_display_mode(display: DisplayId) -> Result<()> {
-    #[cfg(windows)]
-    {
-        win::restore_display_mode(display)
+    #[cfg(feature = "synthetic")]
+    if synthetic::enabled() {
+        return synthetic::restore_display_mode(display);
     }
-    #[cfg(not(windows))]
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        platform::restore_display_mode(display)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = display;
         Err(CaptureError::Unsupported)
     }
+}
+
+/// The connector behind a display, for changing its mode through the desktop session.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Connector {
+    /// The kernel's name, e.g. `HDMI-A-1`.
+    pub name: String,
+    pub edid: Option<Vec<u8>>,
+}
+
+/// The connector that drives `display`.
+#[cfg(target_os = "linux")]
+pub fn connector(display: DisplayId) -> Result<Connector> {
+    let output = linux::display::find(display)?;
+    Ok(Connector {
+        name: output.connector,
+        edid: output.edid,
+    })
 }
 
 /// What [`set_display_mode`] did.
@@ -110,12 +174,31 @@ fn validate(config: &VideoConfig) -> Result<()> {
     Ok(())
 }
 
-/// Handle to a running capture + encode pipeline.
-pub struct VideoPipeline {
-    #[cfg(windows)]
-    inner: win::PipelineHandle,
+/// The running pipeline: the platform's, or the synthetic source's.
+enum Pipeline {
+    #[cfg(any(windows, target_os = "linux"))]
+    Platform(session::PipelineHandle),
+    #[cfg(feature = "synthetic")]
+    Synthetic(synthetic::PipelineHandle),
 }
 
+#[derive(Clone)]
+enum Control {
+    #[cfg(any(windows, target_os = "linux"))]
+    Platform(session::Control),
+    #[cfg(feature = "synthetic")]
+    Synthetic(synthetic::Control),
+}
+
+/// Handle to a running capture + encode pipeline.
+pub struct VideoPipeline {
+    inner: Pipeline,
+}
+
+#[cfg_attr(
+    not(any(windows, target_os = "linux", feature = "synthetic")),
+    allow(unused_variables, unreachable_code)
+)]
 impl VideoPipeline {
     /// Starts capturing `display` and encoding at `config`'s size, rate and bitrate.
     pub fn start(
@@ -126,13 +209,22 @@ impl VideoPipeline {
         backlog: SendBacklog,
     ) -> Result<Self> {
         validate(&config)?;
-        #[cfg(windows)]
+        #[cfg(feature = "synthetic")]
+        if synthetic::enabled() {
+            let _ = max;
+            return Ok(Self {
+                inner: Pipeline::Synthetic(synthetic::PipelineHandle::start(
+                    display, config, frames, backlog,
+                )?),
+            });
+        }
+        #[cfg(any(windows, target_os = "linux"))]
         {
             Ok(Self {
-                inner: win::PipelineHandle::start(display, config, max, frames, backlog)?,
+                inner: Pipeline::Platform(platform::start(display, config, max, frames, backlog)?),
             })
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = (display, max, frames, backlog);
             Err(CaptureError::Unsupported)
@@ -147,81 +239,98 @@ impl VideoPipeline {
             height,
             ..Default::default()
         })?;
-        #[cfg(windows)]
-        {
-            self.inner.resize(width, height)
-        }
-        #[cfg(not(windows))]
-        {
-            Err(CaptureError::Unsupported)
+        match self.inner {
+            #[cfg(any(windows, target_os = "linux"))]
+            Pipeline::Platform(ref p) => p.resize(width, height),
+            #[cfg(feature = "synthetic")]
+            Pipeline::Synthetic(ref p) => p.resize(width, height),
         }
     }
 
     /// A handle for keyframe and repair requests that any thread can hold.
     pub fn control(&self) -> VideoControl {
         VideoControl {
-            #[cfg(windows)]
-            inner: self.inner.control(),
+            inner: match self.inner {
+                #[cfg(any(windows, target_os = "linux"))]
+                Pipeline::Platform(ref p) => Control::Platform(p.control()),
+                #[cfg(feature = "synthetic")]
+                Pipeline::Synthetic(ref p) => Control::Synthetic(p.control()),
+            },
         }
     }
 
     /// Switches capture to another display without changing the stream's size or codec.
     pub fn select_display(&self, display: DisplayId) -> Result<()> {
-        #[cfg(windows)]
-        {
-            self.inner.select_display(display)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = display;
-            Err(CaptureError::Unsupported)
+        match self.inner {
+            #[cfg(any(windows, target_os = "linux"))]
+            Pipeline::Platform(ref p) => p.select_display(display),
+            #[cfg(feature = "synthetic")]
+            Pipeline::Synthetic(ref p) => p.select_display(display),
         }
     }
 
     /// Forces the next frame to be an IDR.
     pub fn request_keyframe(&self) {
-        #[cfg(windows)]
-        self.inner.request_keyframe();
+        match self.inner {
+            #[cfg(any(windows, target_os = "linux"))]
+            Pipeline::Platform(ref p) => p.request_keyframe(),
+            #[cfg(feature = "synthetic")]
+            Pipeline::Synthetic(ref p) => p.request_keyframe(),
+        }
     }
 
     /// Frames from `index` on never reached the browser: the next frame must build only on frames
     /// before it.
     pub fn recover_from(&self, index: u64) {
-        #[cfg(windows)]
-        self.inner.recover_from(index);
-        #[cfg(not(windows))]
-        let _ = index;
+        match self.inner {
+            #[cfg(any(windows, target_os = "linux"))]
+            Pipeline::Platform(ref p) => p.recover_from(index),
+            #[cfg(feature = "synthetic")]
+            Pipeline::Synthetic(ref p) => p.recover_from(index),
+        }
     }
 
     /// Changes the target bitrate without restarting the encoder.
     pub fn set_bitrate(&self, kbps: u32) {
-        #[cfg(windows)]
-        self.inner.set_bitrate(kbps.clamp(100, 500_000));
-        #[cfg(not(windows))]
-        let _ = kbps;
+        let kbps = kbps.clamp(100, 500_000);
+        match self.inner {
+            #[cfg(any(windows, target_os = "linux"))]
+            Pipeline::Platform(ref p) => p.set_bitrate(kbps),
+            #[cfg(feature = "synthetic")]
+            Pipeline::Synthetic(ref p) => p.set_bitrate(kbps),
+        }
     }
 }
 
 /// See [`VideoPipeline::control`].
 #[derive(Clone)]
 pub struct VideoControl {
-    #[cfg(windows)]
-    inner: win::Control,
+    inner: Control,
 }
 
+#[cfg_attr(
+    not(any(windows, target_os = "linux", feature = "synthetic")),
+    allow(unused_variables, unreachable_code)
+)]
 impl VideoControl {
     /// Forces the next frame to be an IDR.
     pub fn request_keyframe(&self) {
-        #[cfg(windows)]
-        self.inner.request_keyframe();
+        match self.inner {
+            #[cfg(any(windows, target_os = "linux"))]
+            Control::Platform(ref c) => c.request_keyframe(),
+            #[cfg(feature = "synthetic")]
+            Control::Synthetic(ref c) => c.request_keyframe(),
+        }
     }
 
     /// See [`VideoPipeline::recover_from`].
     pub fn recover_from(&self, index: u64) {
-        #[cfg(windows)]
-        self.inner.recover_from(index);
-        #[cfg(not(windows))]
-        let _ = index;
+        match self.inner {
+            #[cfg(any(windows, target_os = "linux"))]
+            Control::Platform(ref c) => c.recover_from(index),
+            #[cfg(feature = "synthetic")]
+            Control::Synthetic(ref c) => c.recover_from(index),
+        }
     }
 }
 

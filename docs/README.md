@@ -11,6 +11,7 @@
 | [The host app](guide/host-app.md) | The tray app's window and settings, sharing files, where data is kept |
 | [Microphone, game audio and controllers](guide/audio-and-gamepads.md) | Drivers for the virtual mic and gamepads, audio quality |
 | [Sign-in screen and administrator programs](guide/windows-service.md) | The Windows service, Ctrl+Alt+Del, its security model |
+| [Linux host](guide/linux.md) | The one-line install, the systemd service, pairing and the settings page, headless PCs, its security model |
 | [Troubleshooting](guide/troubleshooting.md) | Common problems and fixes |
 
 ## Developing web-stream
@@ -23,5 +24,6 @@
 | [Signaling, pairing and transport](dev/signaling.md) | Ports, TLS, pairing API, `/ws` signaling, data channels |
 | [Client and host wire protocol](dev/protocol.md) | Input messages, control JSON, file transfer |
 | [Browser client development](../web/README.md) | Client files, dev server, mock host, tests |
+| [Testing the media path](dev/media-testing.md) | Synthetic source, browser measurements, network impairment |
 | [Diagnostic logging](dev/diagnostics.md) | Tracing freezes and keyframes on both sides |
 | [Releasing](dev/releasing.md) | Release pipeline and how to cut a release |

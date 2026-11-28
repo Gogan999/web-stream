@@ -89,8 +89,17 @@ under the QR code, open **install this PC's certificate** on the phone:
   credentials > Install a certificate > CA certificate**.
 
 This also ends the "connection isn't private" warning for that PC, and it
-keeps working when the PC's address changes. A PC reached through a
-[Cloudflare Tunnel](cloudflare-tunnel.md) needs no certificate.
+keeps working when the PC's home-network address changes. The certificate can
+only vouch for that PC's own names and for home-network addresses, so it can't
+be misused for other websites. Giving the PC a new host name or public address
+in its settings makes a new certificate, to install once more. A PC reached
+through a [Cloudflare Tunnel](cloudflare-tunnel.md) needs no certificate.
+
+PCs can be added from an app opened at a home-network address
+(`192.168.…`, `10.…`, `name.local`). If the app was opened at a public name
+(a tunnel or your own domain), each other PC must allow that name first: add
+it under **Allowed origins** in that PC's settings (**Other allowed origins**
+on the Linux settings page, or `--allow-origin https://name`).
 
 **Using it away from home too?** If you were sent a Cloudflare Tunnel token,
 open **Settings**, set **Cloudflare Tunnel** to **Named (token)**, paste it

@@ -171,8 +171,9 @@ its keyboard can. The service keeps that power away from everyone else:
   `CAP_SYS_NICE` (capture thread priority), `CAP_SETUID`, `CAP_SETGID` and
   `CAP_CHOWN` (starting the network side and the clipboard and display
   helpers as their users, writing received files as the signed-in user, handing the network
-  side its folder) and `CAP_DAC_READ_SEARCH` (reaching the signed-in user's
-  audio and display sockets). `systemd-analyze security web-stream` rates it about 3.7.
+  side its folder), `CAP_DAC_READ_SEARCH` (reaching the signed-in user's
+  audio and display sockets) and `CAP_KILL` (stopping the processes it started
+  as other users). `systemd-analyze security web-stream` rates it about 3.7.
 - **Restarts:** a network side that crashes is started again after 1 s,
   doubling to a minute while it keeps failing; systemd restarts the service
   the same way.

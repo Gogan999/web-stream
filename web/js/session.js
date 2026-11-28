@@ -124,10 +124,11 @@ export class Session extends EventTarget {
       if (lane > 1) return;
       s.addTrack(e.track);
       if (video.srcObject !== s) video.srcObject = s;
-      video.play().catch(() => {
+      video.play().catch((err) => {
+        if (err?.name !== 'NotAllowedError') return;
         video.muted = true;
         video.play().catch(() => {});
-        this.dispatchEvent(new Event('muted'));
+        if (video === this.video) this.dispatchEvent(new Event('muted'));
       });
     };
     pc.ondatachannel = ({ channel }) => this.onChannel(channel);

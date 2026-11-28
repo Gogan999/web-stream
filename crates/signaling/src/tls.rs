@@ -34,7 +34,7 @@ pub fn load(source: &TlsSource, data_dir: &Path) -> Result<LoadedTls, Error> {
     let certs = match source {
         TlsSource::Files { cert, key } => store((std::fs::read(cert)?, std::fs::read(key)?))?,
         TlsSource::SelfSigned { hostnames } => {
-            let ca = local_ca(data_dir)?;
+            let ca = local_ca(data_dir, hostnames)?;
             let mut certs = store(leaf(data_dir, hostnames, &ca)?)?;
             certs.current.info.self_signed = true;
             certs.ca = Some(ca.der);
@@ -152,6 +152,84 @@ struct CaMeta {
     name: String,
     not_before: i64,
     not_after: i64,
+    /// Host names and public addresses the CA may sign for besides [`PRIVATE_RANGES`], `localhost`
+    /// and `.local`; `None` for a CA made before name constraints.
+    #[serde(default)]
+    permits: Option<Vec<String>>,
+}
+
+/// Address ranges every host CA may sign for: private, shared (CGNAT), link-local and loopback.
+const PRIVATE_RANGES: [&str; 9] = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "169.254.0.0/16",
+    "127.0.0.0/8",
+    "fc00::/7",
+    "fe80::/10",
+    "::1/128",
+];
+
+/// Whether `ip` falls in [`PRIVATE_RANGES`].
+pub(crate) fn is_private(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v) => {
+            let o = v.octets();
+            v.is_private()
+                || v.is_loopback()
+                || v.is_link_local()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        std::net::IpAddr::V6(v) => {
+            let first = v.segments()[0];
+            v.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// The names in `names` a CA must be told it may sign for: DNS names other than `localhost` and
+/// `*.local`, and public addresses; sorted, lowercase.
+fn permits_for(names: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = names
+        .iter()
+        .map(|n| n.trim().to_ascii_lowercase())
+        .filter(|n| match n.parse::<std::net::IpAddr>() {
+            Ok(ip) => !is_private(ip),
+            Err(_) => !n.is_empty() && n != "localhost" && n != "local" && !n.ends_with(".local"),
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Name constraints: the private ranges, `localhost`, `.local` and `permits`.
+fn name_constraints(permits: &[String]) -> Result<rcgen::NameConstraints, Error> {
+    use std::str::FromStr;
+    let cidr = |s: &str| {
+        rcgen::CidrSubnet::from_str(s).map_err(|()| Error::Tls(format!("bad address range {s}")))
+    };
+    let mut permitted = vec![
+        rcgen::GeneralSubtree::DnsName("localhost".into()),
+        rcgen::GeneralSubtree::DnsName("local".into()),
+    ];
+    for range in PRIVATE_RANGES {
+        permitted.push(rcgen::GeneralSubtree::IpAddress(cidr(range)?));
+    }
+    for name in permits {
+        permitted.push(match name.parse::<std::net::IpAddr>() {
+            Ok(ip) => rcgen::GeneralSubtree::IpAddress(rcgen::CidrSubnet::from_addr_prefix(
+                ip,
+                if ip.is_ipv4() { 32 } else { 128 },
+            )),
+            Err(_) => rcgen::GeneralSubtree::DnsName(name.clone()),
+        });
+    }
+    Ok(rcgen::NameConstraints {
+        permitted_subtrees: permitted,
+        excluded_subtrees: Vec::new(),
+    })
 }
 
 fn ca_params(meta: &CaMeta) -> Result<rcgen::CertificateParams, Error> {
@@ -163,6 +241,9 @@ fn ca_params(meta: &CaMeta) -> Result<rcgen::CertificateParams, Error> {
         .distinguished_name
         .push(rcgen::DnType::OrganizationName, "web-stream");
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+    params.name_constraints = Some(name_constraints(
+        meta.permits.as_deref().unwrap_or_default(),
+    )?);
     params.key_usages = vec![
         rcgen::KeyUsagePurpose::KeyCertSign,
         rcgen::KeyUsagePurpose::CrlSign,
@@ -175,8 +256,9 @@ fn ca_params(meta: &CaMeta) -> Result<rcgen::CertificateParams, Error> {
     Ok(params)
 }
 
-/// Loads the host CA, or creates it on first run or near its expiry.
-fn local_ca(data_dir: &Path) -> Result<LocalCa, Error> {
+/// Loads the host CA, or creates it on first run, near its expiry, or when it may not sign for one
+/// of `hostnames`.
+fn local_ca(data_dir: &Path, hostnames: &[String]) -> Result<LocalCa, Error> {
     let cert_path = data_dir.join(CA_CERT_FILE);
     let key_path = data_dir.join(CA_KEY_FILE);
     let meta_path = data_dir.join(CA_META_FILE);
@@ -184,7 +266,15 @@ fn local_ca(data_dir: &Path) -> Result<LocalCa, Error> {
     let stored: Option<CaMeta> = std::fs::read(&meta_path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok());
-    if let Some(meta) = stored.filter(|m| m.not_after > (now + VALIDITY).unix_timestamp()) {
+    let needed = permits_for(hostnames);
+    let covers = |m: &CaMeta| {
+        m.permits
+            .as_ref()
+            .is_some_and(|p| needed.iter().all(|n| p.contains(n)))
+    };
+    if let Some(meta) =
+        stored.filter(|m| m.not_after > (now + VALIDITY).unix_timestamp() && covers(m))
+    {
         if let (Ok(pem), Ok(key)) = (
             std::fs::read_to_string(&cert_path),
             std::fs::read_to_string(&key_path),
@@ -211,6 +301,7 @@ fn local_ca(data_dir: &Path) -> Result<LocalCa, Error> {
         ),
         not_before: (now - time::Duration::days(1)).unix_timestamp(),
         not_after: (now + CA_VALIDITY).unix_timestamp(),
+        permits: Some(needed),
     };
     let params = ca_params(&meta)?;
     let key = rcgen::KeyPair::generate().map_err(|e| Error::Tls(e.to_string()))?;
@@ -333,12 +424,112 @@ mod tests {
             .ca_der()
             .unwrap()
             .to_vec();
+        let moved = TlsSource::SelfSigned {
+            hostnames: vec!["10.0.0.7".into(), "pc.local".into()],
+        };
+        let reissued = load(&moved, dir.path()).unwrap();
+        assert_ne!(reissued.certs.info().fingerprint, first.fingerprint);
+        assert_eq!(reissued.certs.ca_der().unwrap(), &ca[..]);
         let renamed = TlsSource::SelfSigned {
             hostnames: vec!["host.example".into()],
         };
-        let reissued = load(&renamed, dir.path()).unwrap();
-        assert_ne!(reissued.certs.info().fingerprint, first.fingerprint);
-        assert_eq!(reissued.certs.ca_der().unwrap(), &ca[..]);
+        let renamed = load(&renamed, dir.path()).unwrap();
+        assert_ne!(renamed.certs.ca_der().unwrap(), &ca[..]);
+    }
+
+    #[test]
+    fn the_host_ca_signs_only_for_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = TlsSource::SelfSigned {
+            hostnames: vec![
+                "192.168.1.20".into(),
+                "203.0.113.9".into(),
+                "pc.example.net".into(),
+            ],
+        };
+        load(&source, dir.path()).unwrap();
+        let ca_pem = std::fs::read(dir.path().join(CA_CERT_FILE)).unwrap();
+        let ca = CertificateDer::from_pem_slice(&ca_pem).unwrap();
+        let (_, parsed) = x509_parser::parse_x509_certificate(ca.as_ref()).unwrap();
+        let nc = parsed
+            .name_constraints()
+            .unwrap()
+            .expect("name constraints")
+            .value;
+        let permitted = format!("{:?}", nc.permitted_subtrees);
+        assert!(permitted.contains("pc.example.net") && permitted.contains("local"));
+        assert!(nc.excluded_subtrees.is_none());
+        let key = rcgen::KeyPair::from_pem(
+            &std::fs::read_to_string(dir.path().join(CA_KEY_FILE)).unwrap(),
+        )
+        .unwrap();
+        let meta: CaMeta =
+            serde_json::from_slice(&std::fs::read(dir.path().join(CA_META_FILE)).unwrap()).unwrap();
+        let params = ca_params(&meta).unwrap();
+        let issuer = rcgen::Issuer::from_params(&params, &key);
+        let verify = |name: &str| {
+            let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+            params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+            let leaf_key = rcgen::KeyPair::generate().unwrap();
+            let leaf = params.signed_by(&leaf_key, &issuer).unwrap();
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(ca.clone()).unwrap();
+            let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(roots),
+                Arc::new(rustls::crypto::ring::default_provider()),
+            )
+            .build()
+            .unwrap();
+            use rustls::client::danger::ServerCertVerifier;
+            verifier
+                .verify_server_cert(
+                    leaf.der(),
+                    &[],
+                    &rustls::pki_types::ServerName::try_from(name.to_string()).unwrap(),
+                    &[],
+                    rustls::pki_types::UnixTime::now(),
+                )
+                .is_ok()
+        };
+        for ok in [
+            "192.168.1.20",
+            "10.1.2.3",
+            "203.0.113.9",
+            "pc.example.net",
+            "nas.local",
+            "localhost",
+        ] {
+            assert!(verify(ok), "{ok} is the host's");
+        }
+        for bad in ["bank.example", "198.51.100.1", "example.net", "8.8.8.8"] {
+            assert!(!verify(bad), "{bad} is not the host's");
+        }
+    }
+
+    #[test]
+    fn a_ca_made_before_name_constraints_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = TlsSource::SelfSigned {
+            hostnames: vec!["192.168.1.20".into()],
+        };
+        let first = load(&source, dir.path())
+            .unwrap()
+            .certs
+            .ca_der()
+            .unwrap()
+            .to_vec();
+        let meta_path = dir.path().join(CA_META_FILE);
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+        meta.as_object_mut().unwrap().remove("permits");
+        std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        let second = load(&source, dir.path())
+            .unwrap()
+            .certs
+            .ca_der()
+            .unwrap()
+            .to_vec();
+        assert_ne!(first, second);
     }
 
     #[test]

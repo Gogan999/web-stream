@@ -471,12 +471,12 @@ async fn another_origin_pairs_for_a_token_and_signals_with_it() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let other = Some("https://other-pc.example:8443");
+    let other = Some("https://192.168.1.30:8443");
 
     let r = request(addr, "OPTIONS", "/api/pair/start", other, None, "").await;
     assert_eq!(r.status, 204);
     let lower = r.headers.to_lowercase();
-    assert!(lower.contains("access-control-allow-origin: https://other-pc.example:8443"));
+    assert!(lower.contains("access-control-allow-origin: https://192.168.1.30:8443"));
     assert!(lower.contains("access-control-allow-headers: content-type, authorization"));
     assert!(!lower.contains("access-control-allow-credentials"));
 
@@ -523,7 +523,7 @@ async fn another_origin_pairs_for_a_token_and_signals_with_it() {
     // The token in the subprotocol list works from any origin.
     let mut req = format!("ws://{addr}/ws").into_client_request().unwrap();
     req.headers_mut()
-        .insert("Origin", "https://other-pc.example:8443".parse().unwrap());
+        .insert("Origin", "https://192.168.1.30:8443".parse().unwrap());
     req.headers_mut().insert(
         "Sec-WebSocket-Protocol",
         format!("web-stream, web-stream.auth.{token}")
@@ -572,5 +572,50 @@ async fn bearer(addr: SocketAddr, method: &str, path: &str, token: &str, body: &
         status: head[9..12].parse().unwrap(),
         headers: head.to_string(),
         body: body.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn a_public_site_cannot_pair_across_origins() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = SignalingConfig::new("127.0.0.1:0".parse().unwrap(), dir.path().to_path_buf());
+    let (server, _events) = SignalingServer::new(config).unwrap();
+    let router = server.router();
+    let handle = server.handle();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    handle.open_pairing().await.unwrap();
+    let evil = Some("https://evil.example");
+
+    let r = request(addr, "OPTIONS", "/api/pair/start", evil, None, "").await;
+    let lower = r.headers.to_lowercase();
+    assert!(!lower.contains("access-control-allow-origin"), "{lower}");
+    assert!(
+        !lower.contains("access-control-allow-private-network"),
+        "{lower}"
+    );
+    let r = request(
+        addr,
+        "POST",
+        "/api/pair/start",
+        evil,
+        None,
+        r#"{"device_name":"iPhone","want_token":true}"#,
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    for origin in [
+        "https://pc.local",
+        "https://[fd00::5]:8443",
+        "https://10.0.0.9",
+    ] {
+        let r = request(addr, "OPTIONS", "/api/pair/start", Some(origin), None, "").await;
+        assert!(
+            r.headers
+                .to_lowercase()
+                .contains("access-control-allow-origin"),
+            "{origin}"
+        );
     }
 }

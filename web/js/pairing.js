@@ -18,9 +18,12 @@ async function call(method, path, body, { origin = '', token = null } = {}) {
   return { status: res.status, data };
 }
 
+// { paired: false } only when the host says it doesn't know this device; any other answer throws.
 export async function getSession(target) {
   const { status, data } = await call('GET', '/api/session', null, target);
-  return status === 200 && data.paired ? { paired: true, device: data.device } : { paired: false };
+  if (status === 200 && data.paired) return { paired: true, device: data.device };
+  if (status === 401 && data.paired === false) return { paired: false };
+  throw new Error(`session check failed (HTTP ${status})`);
 }
 
 export async function startPairing(deviceName, target) {

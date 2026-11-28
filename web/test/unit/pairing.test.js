@@ -57,3 +57,23 @@ test('pairing another PC asks for a token, sends no cookie and uses the bearer t
     globalThis.fetch = realFetch;
   }
 });
+
+test('only a 401 saying unpaired counts as unpaired; outages and errors throw', async () => {
+  const realFetch = globalThis.fetch;
+  let reply;
+  globalThis.fetch = async () => reply;
+  try {
+    const { getSession } = await import('../../js/pairing.js');
+    const target = { origin: 'https://pc2:8443', token: 'tok' };
+    reply = { status: 401, json: async () => ({ paired: false }) };
+    assert.deepEqual(await getSession(target), { paired: false });
+    for (const status of [502, 503, 429, 500, 404]) {
+      reply = { status, json: async () => { throw new Error('not json'); } };
+      await assert.rejects(getSession(target), /HTTP/);
+    }
+    reply = { status: 401, json: async () => ({ error: 'other' }) };
+    await assert.rejects(getSession(target), /HTTP 401/);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

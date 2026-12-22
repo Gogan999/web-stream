@@ -35,7 +35,8 @@ test('pairing another PC asks for a token, sends no cookie and uses the bearer t
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (url, opts) => {
     calls.push({ url, opts });
-    return { status: 200, json: async () => ({ paired: true, token: 'tok', pairing_id: 'p', expires_in: 120 }) };
+    const paired = !url.endsWith('/api/unpair');
+    return { status: 200, json: async () => ({ paired, token: 'tok', pairing_id: 'p', expires_in: 120 }) };
   };
   try {
     const { startPairing, confirmPairing, getSession, unpair } = await import('../../js/pairing.js');
@@ -116,4 +117,12 @@ test('a server error while pairing says the PC cannot be reached', async () => {
   const { pairingError } = await import('../../js/pairing.js');
   for (const status of [500, 502, 530]) assert.match(pairingError(status), /^Can't reach the PC/);
   assert.match(pairingError(404), /^Pairing failed \(404\)/);
+});
+
+test('unpairing is done only on the host\'s own word', async () => {
+  const { unpair } = await import('../../js/pairing.js');
+  for (const status of [200, 401]) await answered(status, '{"paired":false}', () => unpair());
+  for (const [status, text] of [[502, '<h1>Bad gateway</h1>'], [401, '<h1>Sign in</h1>'], [200, '<h1>Sign in</h1>'], [500, '{"error":"internal"}'], [403, '{"error":"bad_origin"}']]) {
+    await assert.rejects(answered(status, text, () => unpair()), /did not answer/);
+  }
 });

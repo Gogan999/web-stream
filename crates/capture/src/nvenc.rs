@@ -752,11 +752,13 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
         self.slots[index].mapped = map.mappedResource;
 
         let big_keyframe = (force_idr || intra) && self.keyframe_scale > 1;
+        // A change that arrives with a keyframe already sizes it, and stays after it.
+        let rate = kbps.unwrap_or(self.kbps());
         if big_keyframe {
             let vbv = self
                 .overrides
                 .keyframe_vbv(self.vbv_frames, self.keyframe_scale);
-            if let Err(e) = self.reconfigure_rate(self.kbps(), vbv, self.keyframe_scale) {
+            if let Err(e) = self.reconfigure_rate(rate, vbv, self.keyframe_scale) {
                 tracing::debug!("larger keyframe budget refused: {e}");
             }
         } else if let Some(kbps) = kbps {
@@ -785,8 +787,8 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
         };
         let status = unsafe { call!(self.api, nvEncEncodePicture(self.encoder, &mut pic)) };
         if big_keyframe {
-            let kbps = kbps.unwrap_or(self.kbps());
-            if let Err(e) = self.reconfigure_rate(kbps, self.vbv_frames, 1) {
+            // `rate` again, not `self.kbps()`: a refused keyframe budget left the old rate.
+            if let Err(e) = self.reconfigure_rate(rate, self.vbv_frames, 1) {
                 tracing::warn!("restoring the frame budget after a keyframe failed: {e}");
             }
         }
@@ -1199,6 +1201,153 @@ fn set_vui_bt709(vui: &mut nv::NV_ENC_CONFIG_H264_VUI_PARAMETERS) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+
+    /// What the stand-in driver was asked to do, in order.
+    #[derive(Debug, PartialEq)]
+    enum Call {
+        Rate { kbps: u32, keyframe_scale: u8 },
+        Encode,
+    }
+
+    thread_local! {
+        static CALLS: RefCell<Vec<Call>> = const { RefCell::new(Vec::new()) };
+        static REFUSE_NEXT_RATE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    unsafe extern "C" fn map(
+        _: *mut c_void,
+        _: *mut nv::NV_ENC_MAP_INPUT_RESOURCE,
+    ) -> nv::NVENCSTATUS {
+        nv::NVENCSTATUS::NV_ENC_SUCCESS
+    }
+
+    unsafe extern "C" fn reconfigure(
+        _: *mut c_void,
+        params: *mut nv::NV_ENC_RECONFIGURE_PARAMS,
+    ) -> nv::NVENCSTATUS {
+        // SAFETY: the encoder passes parameters that point at its live config.
+        let rc = unsafe { &(*(*params).reInitEncodeParams.encodeConfig).rcParams };
+        CALLS.with_borrow_mut(|c| {
+            c.push(Call::Rate {
+                kbps: rc.averageBitRate / 1000,
+                keyframe_scale: rc.lowDelayKeyFrameScale,
+            })
+        });
+        if REFUSE_NEXT_RATE.take() {
+            nv::NVENCSTATUS::NV_ENC_ERR_INVALID_PARAM
+        } else {
+            nv::NVENCSTATUS::NV_ENC_SUCCESS
+        }
+    }
+
+    unsafe extern "C" fn encode(_: *mut c_void, _: *mut nv::NV_ENC_PIC_PARAMS) -> nv::NVENCSTATUS {
+        CALLS.with_borrow_mut(|c| c.push(Call::Encode));
+        nv::NVENCSTATUS::NV_ENC_SUCCESS
+    }
+
+    struct NoDevice;
+
+    impl Device for NoDevice {
+        type Source = ();
+        type Buffer = ();
+        const DEVICE_TYPE: nv::NV_ENC_DEVICE_TYPE =
+            nv::NV_ENC_DEVICE_TYPE::NV_ENC_DEVICE_TYPE_DIRECTX;
+        const RESOURCE_TYPE: nv::NV_ENC_INPUT_RESOURCE_TYPE =
+            nv::NV_ENC_INPUT_RESOURCE_TYPE::NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
+        const ASYNC: bool = false;
+
+        fn handle(&self) -> *mut c_void {
+            ptr::null_mut()
+        }
+        fn buffer(&self, _: u32, _: u32) -> Result<()> {
+            Ok(())
+        }
+        fn resource(_: &()) -> (*mut c_void, u32) {
+            (ptr::null_mut(), 0)
+        }
+        fn copy(&self, _: &(), _: &()) -> Result<()> {
+            Ok(())
+        }
+        fn output_thread_init(&self) -> Box<dyn FnOnce() + Send> {
+            Box::new(|| {})
+        }
+        fn create_event() -> Result<*mut c_void> {
+            Ok(ptr::null_mut())
+        }
+        fn close_event(_: *mut c_void) {}
+        fn wait_event(_: *mut c_void, _: Duration) -> bool {
+            true
+        }
+    }
+
+    /// An encoder running at `kbps` with larger keyframes, over the stand-in driver.
+    fn encoder(kbps: u32) -> NvEncoder<NoDevice, ()> {
+        let api = Box::leak(Box::new(nv::NV_ENCODE_API_FUNCTION_LIST {
+            nvEncMapInputResource: Some(map),
+            nvEncReconfigureEncoder: Some(reconfigure),
+            nvEncEncodePicture: Some(encode),
+            ..Default::default()
+        }));
+        let mut config: Box<nv::NV_ENC_CONFIG> = Box::default();
+        apply_rate(&mut config, kbps, 60, 1.0, None);
+        let mut init: Box<nv::NV_ENC_INITIALIZE_PARAMS> = Box::default();
+        init.encodeConfig = &mut *config;
+        let (returned_tx, returned) = std_mpsc::channel();
+        CALLS.take();
+        NvEncoder {
+            api,
+            encoder: ptr::null_mut(),
+            device: NoDevice,
+            init,
+            config,
+            fps: 60,
+            vbv_frames: 1.0,
+            keyframe_scale: 4,
+            fixed_qp: None,
+            can_invalidate: false,
+            async_mode: false,
+            slots: vec![Slot {
+                texture: (),
+                registered: ptr::null_mut(),
+                bitstream: ptr::null_mut(),
+                event: ptr::null_mut(),
+                mapped: ptr::null_mut(),
+            }],
+            free: Vec::new(),
+            returned,
+            returned_tx,
+            pending: None,
+            output: None,
+            failed: Arc::default(),
+            overrides: Overrides::default(),
+            preset_settings: Settings::default(),
+        }
+    }
+
+    fn rate(kbps: u32, keyframe_scale: u8) -> Call {
+        Call::Rate {
+            kbps,
+            keyframe_scale,
+        }
+    }
+
+    #[test]
+    fn a_bitrate_change_with_a_keyframe_sizes_that_keyframe_and_stays() {
+        let mut e = encoder(20_000);
+        e.submit_to(0, &(), 0, true, false, Some(5_000)).unwrap();
+        assert_eq!(CALLS.take(), [rate(5_000, 4), Call::Encode, rate(5_000, 1)]);
+        assert_eq!(e.bitrate_kbps(), 5_000);
+    }
+
+    #[test]
+    fn a_refused_keyframe_budget_does_not_lose_the_bitrate_change() {
+        let mut e = encoder(20_000);
+        REFUSE_NEXT_RATE.set(true);
+        e.submit_to(0, &(), 0, false, true, Some(5_000)).unwrap();
+        assert_eq!(CALLS.take(), [rate(5_000, 4), Call::Encode, rate(5_000, 1)]);
+        assert_eq!(e.bitrate_kbps(), 5_000);
+    }
 
     #[test]
     fn first_retry_is_immediate() {

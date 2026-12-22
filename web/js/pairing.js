@@ -80,8 +80,12 @@ export function pairingError(status, data = {}) {
   return `Pairing failed (${status}). Press "Pair a device" on the host, then request a new code.`;
 }
 
+// Returns once the host itself says this device is not paired. Throws on anything else: the token
+// then still works.
 export async function unpair(target) {
-  await call('POST', '/api/unpair', {}, target);
+  const { status, data } = await call('POST', '/api/unpair', {}, target, timeout(SESSION_TIMEOUT_MS));
+  if ((status === 200 || status === 401) && data?.paired === false) return;
+  throw new Error(`the host did not answer (${status})`);
 }
 
 export function defaultDeviceName(ua = navigator.userAgent) {

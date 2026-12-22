@@ -55,7 +55,7 @@ const ui = {
 
 const params = new URLSearchParams(location.search);
 const signalUrl = defaultSignalUrl();
-const diag = diagEnabled(params, globalThis.localStorage) ? new DiagLog() : null;
+const diag = diagEnabled(params, settingsStore.pageStorage()) ? new DiagLog() : null;
 if (diag) {
   ui.diagSave.hidden = false;
   ui.diagSave.addEventListener('click', () => diag.save());
@@ -90,6 +90,8 @@ let wakeLock = null;
 let input = null;
 let savedPcs = hosts.loadHosts();
 let localPaired = false;
+// The page's own PC did not answer: `localPaired` is then unknown, not false.
+let localSilent = false;
 let target = null;
 let cursor = null;
 let cursor2 = null;
@@ -137,14 +139,14 @@ function setPhase(phase, code = null, raw = '') {
 // as seen as soon as it shows.
 const GESTURES_SEEN_KEY = 'ws-gestures-seen';
 let gesturesSeen = false;
-// Blocked storage throws; the card then comes up once per page load.
-try { gesturesSeen = localStorage.getItem(GESTURES_SEEN_KEY) === '1'; } catch { }
+// With storage blocked the card comes up once per page load.
+try { gesturesSeen = settingsStore.pageStorage().getItem(GESTURES_SEEN_KEY) === '1'; } catch { }
 let gestureCardUp = false;
 function showGestureCard() {
   const live = connection.phase === 'connected' && hasPicture;
   if (live && !gesturesSeen && document.body.classList.contains('touch')) {
     gesturesSeen = gestureCardUp = true;
-    try { localStorage.setItem(GESTURES_SEEN_KEY, '1'); } catch { }
+    try { settingsStore.pageStorage().setItem(GESTURES_SEEN_KEY, '1'); } catch { }
   }
   ui.gestureCard.hidden = !(live && gestureCardUp);
 }
@@ -647,6 +649,8 @@ function showGestures(mode) {
       Object.assign(document.createElement('dd'), { textContent: does }),
     ]));
   }
+  // A card at its height limit does not resize when its list changes.
+  cueGestureCard();
 }
 // The toolbar's display switch lists what Settings > Display lists, and shows only for 2+ displays.
 function syncQuickDisplay() {
@@ -1305,11 +1309,11 @@ document.addEventListener('keydown', (e) => {
     setFilesOpen(false);
     focusBack(panelOpener);
   } else if (e.key === 'Tab') {
-    // Round from one end of the panel to the other, and Tab into it from wherever focus was left.
+    // Round from one end of the panel to the other, and into it from wherever focus was left.
     const controls = [...panel.querySelectorAll('button, select, input')]
       .filter((el) => !el.disabled && el.getClientRects().length);
     const [end, next] = e.shiftKey ? [controls[0], controls.at(-1)] : [controls.at(-1), controls[0]];
-    if (document.activeElement !== end && (e.shiftKey || panel.contains(document.activeElement))) return;
+    if (document.activeElement !== end && panel.contains(document.activeElement)) return;
     e.preventDefault();
     next?.focus();
   }
@@ -1629,16 +1633,7 @@ function renderPcs() {
     }
     return li;
   }));
-  if (!localPaired && savedPcs.length) {
-    const li = document.createElement('li');
-    const pair = document.createElement('button');
-    pair.type = 'button';
-    pair.className = 'pc-connect';
-    pair.textContent = `Pair ${hosts.localName() || hosts.hostLabel(location.origin)}`;
-    pair.addEventListener('click', () => setPairForm(true));
-    li.append(pair);
-    ui.pcList.append(li);
-  }
+  if (!localPaired && savedPcs.length) ui.pcList.append(localRow());
   ui.pcQuick.replaceChildren(...list.map((t) => {
     const o = document.createElement('option');
     o.value = t.id;
@@ -1651,13 +1646,59 @@ function renderPcs() {
   showStage();
 }
 
+// The page's own PC while it is not one to connect to: not paired, or not answering.
+function localRow() {
+  const name = hosts.localName() || hosts.hostLabel(location.origin);
+  const li = document.createElement('li');
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'pc-connect';
+  if (localSilent) {
+    const title = Object.assign(document.createElement('b'), { textContent: name });
+    const state = Object.assign(document.createElement('small'), { textContent: 'Not reachable. Try again' });
+    button.append(title, state);
+    button.addEventListener('click', () => {
+      button.disabled = true;
+      state.textContent = 'Checking…';
+      retryLocal();
+    });
+  } else {
+    button.textContent = `Pair ${name}`;
+    button.addEventListener('click', () => setPairForm(true));
+  }
+  li.append(button);
+  return li;
+}
+
+async function retryLocal() {
+  // With no PC chosen the stage is about this one, and follows the answer.
+  if (!target) {
+    await retryHost();
+  } else {
+    const asked = attempt;
+    await checkPairing(() => asked === attempt);
+  }
+  // The row is redrawn also when the answer came too late to be used.
+  renderPcs();
+}
+
 async function forgetPc(t) {
   if (!confirm(`Forget ${t.name}? You will need a new code from it to connect again.`)) return;
   if (target?.id === t.id) disconnect();
-  pairing.unpair(remoteOf(t)).catch(() => {});
+  const told = pairing.unpair(remoteOf(t));
+  // Off this device's list whether or not the PC can be told.
   storePcs(hosts.removeHost(savedPcs, t.id));
   if (target?.id === t.id) target = defaultTarget();
   renderPcs();
+  await told.catch(() => sayStillTrusted(`Removed ${t.name} from this device, but couldn't reach it`, ''));
+}
+
+// An unpair the PC never confirmed.
+function sayStillTrusted(what, again) {
+  const text = `${what}: it still trusts this browser. ${again}`
+    + 'On that PC, "Forget paired browsers..." on the web-stream app\'s Home tab removes every paired browser.';
+  setStatus(text, 'failed');
+  ui.announce.textContent = text;
 }
 
 // After a failed connection: tells an unreachable PC from one that no longer knows this device.
@@ -1724,6 +1765,7 @@ function setPairForm(on) {
 
 function showPairing(paired) {
   localPaired = paired;
+  localSilent = false;
   if (!paired && target?.id === hosts.LOCAL) {
     disconnect();
     target = null;
@@ -1742,6 +1784,8 @@ async function checkPairing(wanted = () => true) {
     return s.paired;
   } catch {
     if (!wanted()) return false;
+    // An earlier answer of the host's own still stands.
+    localSilent = !localPaired;
     if (!target) target = defaultTarget();
     renderPcs();
     // With no PC to connect to, the stage says this itself.
@@ -1804,8 +1848,16 @@ ui.unpair.addEventListener('click', async () => {
     return;
   }
   if (!confirm('Unpair this browser? You will need a new code from the host to connect again.')) return;
+  const name = pcName();
   disconnect();
-  await pairing.unpair().catch(() => {});
+  try {
+    await pairing.unpair();
+  } catch {
+    // The panel would cover the message.
+    setSettingsOpen(false);
+    sayStillTrusted(`Couldn't reach ${name}`, 'Try Unpair again. ');
+    return;
+  }
   showPairing(false);
 });
 

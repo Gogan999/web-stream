@@ -1,5 +1,7 @@
 // Clipboard sync with the host: text only, both ways, while connected.
 
+import { pageStorage } from './settings.js';
+
 export const MAX_BYTES = 256 * 1024;
 const PREF_KEY = 'ws-clipboard-sync';
 
@@ -7,7 +9,7 @@ const byteLength = (s) => new TextEncoder().encode(s).length;
 
 export class ClipboardSync {
   constructor({ sendControl, onChange = () => {}, notify = () => {}, nav = globalThis.navigator,
-    doc = globalThis.document, storage = globalThis.localStorage, ackTimeoutMs = 300, lateAnswerMs = 3000 } = {}) {
+    doc = globalThis.document, storage = pageStorage(), ackTimeoutMs = 300, lateAnswerMs = 3000 } = {}) {
     this.sendControl = sendControl;
     this.onChange = onChange;
     this.notify = notify;

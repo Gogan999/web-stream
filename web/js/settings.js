@@ -153,8 +153,25 @@ export function sanitize(saved) {
   };
 }
 
-// Storage can be missing or throw; settings then last for the page only.
-export function load(storage = globalThis.localStorage) {
+const memory = new Map();
+const pageOnly = {
+  getItem: (key) => memory.get(key) ?? null,
+  setItem: (key, value) => { memory.set(key, String(value)); },
+  removeItem: (key) => { memory.delete(key); },
+};
+
+// With storage blocked, reading the `localStorage` property is itself what throws. What is saved
+// then lasts for the page load.
+export function pageStorage() {
+  try {
+    return globalThis.localStorage ?? pageOnly;
+  } catch {
+    return pageOnly;
+  }
+}
+
+// Storage that is there can still throw when used.
+export function load(storage = pageStorage()) {
   try {
     return sanitize(JSON.parse(storage?.getItem(STORAGE_KEY) ?? 'null'));
   } catch {
@@ -162,6 +179,6 @@ export function load(storage = globalThis.localStorage) {
   }
 }
 
-export function save(settings, storage = globalThis.localStorage) {
+export function save(settings, storage = pageStorage()) {
   try { storage?.setItem(STORAGE_KEY, JSON.stringify(settings)); } catch { }
 }

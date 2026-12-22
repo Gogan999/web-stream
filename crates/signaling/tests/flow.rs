@@ -602,21 +602,30 @@ async fn reconnecting_the_same_device_stays_connected() {
     let handle = server.handle();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let tcp_router = router.clone();
+    tokio::spawn(async move { axum::serve(listener, tcp_router).await.unwrap() });
+    let (connect, accept) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move { axum::serve(Pipes(accept), router).await.unwrap() });
     let origin = format!("https://{addr}");
     let cookie = pair(addr, Some(&origin), &handle, &mut events).await;
 
-    let _unread = ws_connect(addr, &cookie).await.unwrap();
+    let (ours, theirs) = tokio::io::duplex(16);
+    connect.send(theirs).await.unwrap();
+    let mut req = "ws://a.example/ws".into_client_request().unwrap();
+    req.headers_mut()
+        .insert("Origin", "https://a.example".parse().unwrap());
+    req.headers_mut().insert("Cookie", cookie.parse().unwrap());
+    let (mut unread, _) = tokio_tungstenite::client_async(req, ours).await.unwrap();
+    next_host_msg(&mut unread).await;
     let mut old = events.sessions.recv().await.unwrap();
     // The browser stops reading, so the old session's task stalls in a socket send and cannot
     // finish until that send times out, long after the new session has been announced.
-    let big = HostSignal::Offer {
-        sdp: "x".repeat(1 << 20),
-    };
-    while tokio::time::timeout(Duration::from_millis(500), old.send(big.clone()))
+    assert!(
+        old.send(HostSignal::Offer {
+            sdp: "x".repeat(1024),
+        })
         .await
-        .is_ok_and(|sent| sent)
-    {}
+    );
 
     let mut ws = ws_connect(addr, &cookie).await.unwrap();
     next_host_msg(&mut ws).await;
@@ -663,6 +672,19 @@ async fn every_way_a_session_ends_is_announced() {
     assert_eq!(next(&mut events).await, started);
     handle.drop_session().await;
     assert_eq!(next(&mut events).await, ended);
+    while events.sessions.try_recv().is_ok() {}
+
+    // A hand-off closes the socket but not the session, which ends when the host lets go of it.
+    let mut ws = ws_connect(addr, &cookie).await.unwrap();
+    assert_eq!(next(&mut events).await, started);
+    let mut session = events.sessions.recv().await.unwrap();
+    ws.send(Message::text(r#"{"type":"handoff"}"#))
+        .await
+        .unwrap();
+    assert_eq!(session.recv().await, Some(SessionEvent::HandedOff));
+    assert!(events.notices.try_recv().is_err());
+    drop(session);
+    assert_eq!(next(&mut events).await, ended);
 
     // The host takes no sessions, so its queue fills and the next one is refused after it has
     // replaced a live session: the old one's end is still announced and no new start.
@@ -690,6 +712,41 @@ async fn every_way_a_session_ends_is_announced() {
     assert_eq!(next(&mut events).await, started);
     handle.revoke_all().await.unwrap();
     assert_eq!(next(&mut events).await, ended);
+    while events.sessions.try_recv().is_ok() {}
+
+    // Revoking or unpairing forgets the device, so each case pairs afresh. A handed-off session
+    // has no socket left to close, and its end is announced all the same.
+    for hand_off in [false, true] {
+        for unpair in [false, true] {
+            let cookie = pair(addr, Some(&origin), &handle, &mut events).await;
+            while events.notices.try_recv().is_ok() {}
+            let mut ws = ws_connect(addr, &cookie).await.unwrap();
+            assert_eq!(next(&mut events).await, started);
+            let mut session = events.sessions.recv().await.unwrap();
+            if hand_off {
+                ws.send(Message::text(r#"{"type":"handoff"}"#))
+                    .await
+                    .unwrap();
+                assert_eq!(session.recv().await, Some(SessionEvent::HandedOff));
+                assert!(events.notices.try_recv().is_err());
+            }
+            if unpair {
+                let r = request(
+                    addr,
+                    "POST",
+                    "/api/unpair",
+                    Some(&origin),
+                    Some(&cookie),
+                    "{}",
+                )
+                .await;
+                assert_eq!(r.status, 200);
+            } else {
+                assert!(handle.revoke_device(&session.device_id).await.unwrap());
+            }
+            assert_eq!(next(&mut events).await, ended, "{hand_off} {unpair}");
+        }
+    }
 }
 
 /// Serves in-memory pipes with almost no buffer, so a client that stops reading stalls the

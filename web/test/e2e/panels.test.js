@@ -80,6 +80,11 @@ async function panelKeys({ client, clear, sent }, panel, where) {
   assert.equal(await end(), ends > 1 ? 'last' : 'first', `${where}: Shift+Tab from the first`);
   await client.keyboard.press('Tab');
   assert.equal(await end(), 'first', `${where}: Tab from the last`);
+  for (const [key, into] of [['Shift+Tab', ends > 1 ? 'last' : 'first'], ['Tab', 'first']]) {
+    await client.evaluate(() => document.activeElement.blur());
+    await client.keyboard.press(key);
+    assert.equal(await end(), into, `${where}: ${key} from outside the panel`);
+  }
   await client.keyboard.press('Escape');
   assert.equal(await isOpen(client, panel), false, `${where}: Esc`);
   await client.waitForTimeout(300);
@@ -345,6 +350,40 @@ test('phone: with storage blocked the gesture card still comes up, and can be di
   await live(client);
   await client.waitForTimeout(500);
   assert.equal(await client.isVisible(card), false);
+  assert.deepEqual(errors, []);
+});
+
+test('phone: with all storage blocked the page still loads and connects', { timeout: 90000 }, async (t) => {
+  const init = () => {
+    Object.defineProperty(window, 'localStorage', { configurable: true, get() { throw new DOMException('blocked', 'SecurityError'); } });
+  };
+  const { client, errors, press } = await start(t, PHONE, { init });
+  assert.equal(await client.evaluate(() => { try { return !window.localStorage; } catch { return true; } }), true, 'storage is not blocked');
+  // What was saved holds until the page goes.
+  await client.waitForSelector(card);
+  await press('#gesture-ok');
+  await press('#connect');
+  await press('#connect-big');
+  await live(client);
+  await client.waitForTimeout(500);
+  assert.equal(await client.isVisible(card), false);
+  assert.deepEqual(errors, []);
+});
+
+test('small phone: the scroll cue follows the list when the mouse mode changes', { timeout: 90000 }, async (t) => {
+  const { client, errors } = await start(t, touchScreen(320, 568));
+  await client.waitForSelector(card);
+  const state = () => client.$eval(card, (el) => ({
+    more: el.classList.contains('more'),
+    below: el.scrollHeight - el.scrollTop - el.clientHeight > 1,
+  }));
+  // To the shorter list, to its end, and back to the longer one: the card's box stays as it is.
+  await client.tap('#mouse-toggle');
+  await client.$eval(card, (el) => { el.scrollTop = el.scrollHeight; });
+  await client.waitForFunction(() => !document.getElementById('gesture-card').classList.contains('more'));
+  await client.tap('#mouse-toggle');
+  await client.waitForTimeout(300);
+  assert.deepEqual(await state(), { more: true, below: true });
   assert.deepEqual(errors, []);
 });
 

@@ -78,10 +78,10 @@ the certificate and the paired browsers.
 
 The app never installs anything on its own. On the **System** tab, press
 **Check for updates** (or right-click the tray icon and choose **Check for
-updates**, which names the new version once one is found). If there is a newer release, the app shows its version and notes
-and downloads the installer from the project's GitHub release. It checks the
-size and SHA-256 against the release's `manifest.json`, and deletes a file
-that doesn't match.
+updates**, which names the new version once one is found). If there is a newer
+release, the app shows its version and notes and downloads the installer from
+the project's GitHub release. It checks the size and SHA-256 against the
+release's `manifest.json`, and deletes a file that doesn't match.
 
 Then press **Install now**. The app stops hosting, runs the installer (Windows
 asks for administrator permission, and warns that the installer is not signed:

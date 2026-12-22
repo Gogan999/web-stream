@@ -20,6 +20,8 @@ const MAX_MANIFEST: u64 = 1 << 20;
 /// Largest installer size a manifest may claim.
 const MAX_INSTALLER: u64 = 1 << 30;
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the installer download may bring nothing. It has no limit as a whole.
+const DOWNLOAD_IDLE: Duration = Duration::from_secs(60);
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -113,12 +115,22 @@ fn agent(https_only: bool) -> ureq::Agent {
 
 /// Asks GitHub for the latest release; `Some` if it is newer than this app.
 pub fn check_latest() -> anyhow::Result<Option<Release>> {
-    check_url(&agent(true), MANIFEST_URL, VERSION)
+    check_url(&agent(true), MANIFEST_URL, VERSION, TIMEOUT)
 }
 
-fn check_url(agent: &ureq::Agent, url: &str, current: &str) -> anyhow::Result<Option<Release>> {
+fn check_url(
+    agent: &ureq::Agent,
+    url: &str,
+    current: &str,
+    body_timeout: Duration,
+) -> anyhow::Result<Option<Release>> {
+    // A check that never ends blocks every later one. Set here, not on the agent: the installer is
+    // large and may take any time on a slow line.
     let mut resp = agent
         .get(url)
+        .config()
+        .timeout_recv_body(Some(body_timeout))
+        .build()
         .call()
         .map_err(|e| anyhow::anyhow!("could not reach GitHub: {e}"))?;
     let body = resp
@@ -137,7 +149,15 @@ pub fn download(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64),
 ) -> anyhow::Result<PathBuf> {
-    download_from(&agent(true), &release.url(), release, dir, cancel, progress)
+    download_from(
+        &agent(true),
+        &release.url(),
+        release,
+        dir,
+        DOWNLOAD_IDLE,
+        cancel,
+        progress,
+    )
 }
 
 fn download_from(
@@ -145,6 +165,7 @@ fn download_from(
     url: &str,
     release: &Release,
     dir: &Path,
+    idle: Duration,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64),
 ) -> anyhow::Result<PathBuf> {
@@ -155,7 +176,7 @@ fn download_from(
     static ATTEMPT: AtomicU64 = AtomicU64::new(0);
     let attempt = ATTEMPT.fetch_add(1, Ordering::Relaxed);
     let part = dir.join(format!("{}.{attempt}.part", release.name));
-    let result = fetch_to(agent, url, release, &part, cancel, progress)
+    let result = fetch_to(agent, url, release, &part, idle, cancel, progress)
         .and_then(|()| std::fs::rename(&part, &target).context("could not save the download"));
     if let Err(e) = result {
         let _ = std::fs::remove_file(&part);
@@ -169,11 +190,15 @@ fn fetch_to(
     url: &str,
     release: &Release,
     part: &Path,
+    idle: Duration,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64),
 ) -> anyhow::Result<()> {
     let resp = agent
         .get(url)
+        .config()
+        .timeout_per_read(Some(idle))
+        .build()
         .call()
         .map_err(|e| anyhow::anyhow!("could not download the update: {e}"))?;
     let mut body = resp.into_body();
@@ -185,9 +210,18 @@ fn fetch_to(
     let mut total = 0u64;
     let mut last = Instant::now();
     loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| anyhow::anyhow!("the download was interrupted: {e}"))?;
+        let n = reader.read(&mut buf).map_err(|e| {
+            let inner = e.get_ref().and_then(|e| e.downcast_ref::<ureq::Error>());
+            if matches!(inner, Some(ureq::Error::Timeout(_))) {
+                anyhow::anyhow!(
+                    "the download stalled: nothing arrived for {} s; press Check for updates to \
+                     try again",
+                    idle.as_secs()
+                )
+            } else {
+                anyhow::anyhow!("the download was interrupted: {e}")
+            }
+        })?;
         if cancel.load(Ordering::Relaxed) {
             bail!("the download was cancelled");
         }
@@ -729,6 +763,34 @@ mod tests {
         format!("http://127.0.0.1:{port}/setup.exe")
     }
 
+    #[test]
+    fn a_manifest_that_stalls_after_its_headers_fails_the_check() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/manifest.json", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = [0u8; 2048];
+                let _ = s.read(&mut req);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+                // Sends no body, and holds the connection until the client drops it.
+                while s.read(&mut req).is_ok_and(|n| n > 0) {}
+            }
+        });
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let timeout = Duration::from_millis(300);
+            let _ = done.send(check_url(&agent(false), &url, "0.0.1", timeout));
+        });
+        let err = result
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the check never ended")
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("could not read the update manifest"),
+            "{err:#}"
+        );
+    }
+
     fn release_for(body: &[u8]) -> Release {
         Release {
             version: "0.3.0".into(),
@@ -750,6 +812,7 @@ mod tests {
             &url,
             &release_for(&body),
             dir.path(),
+            DOWNLOAD_IDLE,
             &AtomicBool::new(false),
             &mut |n| last = n,
         )
@@ -757,6 +820,76 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), body);
         assert_eq!(last, body.len() as u64);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// Serves `body` on localhost in ten pieces, `gap` apart, stopping after `pieces` of them
+    /// without closing the connection.
+    fn serve_slowly(body: Vec<u8>, pieces: usize, gap: Duration) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/setup.exe", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = [0u8; 2048];
+                let _ = s.read(&mut req);
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                let _ = s.write_all(head.as_bytes());
+                for piece in body.chunks(body.len().div_ceil(10)).take(pieces) {
+                    std::thread::sleep(gap);
+                    let _ = s.write_all(piece);
+                }
+                while s.read(&mut req).is_ok_and(|n| n > 0) {}
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn a_download_that_stalls_fails_and_leaves_nothing() {
+        let body = vec![7u8; 100_000];
+        let url = serve_slowly(body.clone(), 4, Duration::ZERO);
+        let dir = tempfile::tempdir().unwrap();
+        let release = release_for(&body);
+        let path = dir.path().to_path_buf();
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(download_from(
+                &agent(false),
+                &url,
+                &release,
+                &path,
+                Duration::from_secs(1),
+                &AtomicBool::new(false),
+                &mut |_| {},
+            ));
+        });
+        let err = result
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the download never ended")
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("stalled") && format!("{err:#}").contains("try again"),
+            "{err:#}"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_slow_download_that_keeps_arriving_finishes() {
+        let body = vec![7u8; 100_000];
+        // Twice the idle limit from end to end, never a quarter of it without data.
+        let url = serve_slowly(body.clone(), 10, Duration::from_millis(200));
+        let dir = tempfile::tempdir().unwrap();
+        let path = download_from(
+            &agent(false),
+            &url,
+            &release_for(&body),
+            dir.path(),
+            Duration::from_secs(1),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), body);
     }
 
     #[test]
@@ -769,6 +902,7 @@ mod tests {
             &url,
             &release_for(&body),
             dir.path(),
+            DOWNLOAD_IDLE,
             &AtomicBool::new(false),
             &mut |_| {},
         )
@@ -788,6 +922,7 @@ mod tests {
                 &short,
                 &release_for(&body),
                 dir.path(),
+                DOWNLOAD_IDLE,
                 &AtomicBool::new(false),
                 &mut |_| {}
             )
@@ -800,6 +935,7 @@ mod tests {
                 &long,
                 &release_for(&body),
                 dir.path(),
+                DOWNLOAD_IDLE,
                 &AtomicBool::new(false),
                 &mut |_| {}
             )
@@ -871,7 +1007,7 @@ mod tests {
     #[test]
     #[ignore = "needs the internet"]
     fn live_manifest_parses() {
-        let r = check_url(&agent(true), MANIFEST_URL, "0.0.1")
+        let r = check_url(&agent(true), MANIFEST_URL, "0.0.1", TIMEOUT)
             .unwrap()
             .unwrap();
         println!("{r:?}");
@@ -888,6 +1024,7 @@ mod tests {
             &url,
             &release_for(&body),
             dir.path(),
+            DOWNLOAD_IDLE,
             &AtomicBool::new(true),
             &mut |_| {},
         )

@@ -512,6 +512,77 @@ test('phone: with a saved PC to show, "Host unreachable" stays on the toolbar', 
   assert.deepEqual(errors, []);
 });
 
+test('phone: a PC that never answered is "Not reachable" in the list, not offered for pairing', { timeout: 90000 }, async (t) => {
+  const { client, errors } = await start(t, PHONE);
+  await client.addInitScript(() => {
+    localStorage.setItem('ws-hosts', JSON.stringify([{ id: 'other', origin: 'https://10.0.0.2:8443', token: 'x', name: 'OTHER' }]));
+    localStorage.setItem('ws-stream-settings', JSON.stringify({ autoconnect: false }));
+  });
+  await client.route('**/api/session', (route) => route.abort());
+  await client.reload();
+  const row = client.locator('#pc-list li', { hasText: 'Not reachable' });
+  await row.waitFor();
+  assert.equal(await client.locator('#pc-list button', { hasText: /^Pair / }).count(), 0);
+  // Trying again while it still does not answer leaves it so.
+  const asked = client.waitForEvent('requestfailed');
+  await row.locator('button').tap();
+  await asked;
+  await row.locator('button:enabled').waitFor();
+  await client.unroute('**/api/session');
+  await row.locator('button').tap();
+  await client.locator('#pc-list button', { hasText: /^Pair / }).waitFor();
+  assert.equal(await row.count(), 0);
+  assert.deepEqual(errors, []);
+});
+
+// What leaves an unpair unconfirmed.
+const UNCONFIRMED = [
+  { what: 'a 502', fail: answers(NOT_THE_HOST[0]) },
+  { what: 'no answer', fail: (route) => route.abort() },
+];
+const trusted = (client) => client.waitForFunction(() => {
+  const el = document.getElementById('stage-raw');
+  return el.checkVisibility() && /still trusts this browser.*Forget paired browsers/.test(el.textContent);
+});
+
+for (const { what, fail } of UNCONFIRMED) {
+  test(`Unpair met by ${what} says the PC still trusts this browser`, { timeout: 90000 }, async (t) => {
+    const { host, client, errors } = await start(t, DESKTOP);
+    await pair(host, client);
+    await live(client);
+    client.on('dialog', (d) => d.accept());
+    await client.route('**/api/unpair', fail);
+    await client.click('#more-toggle');
+    await client.click('#unpair');
+    await trusted(client);
+    assert.equal(await client.isVisible('#pair'), false);
+    // Still paired: it connects, and unpairing works once the PC answers.
+    await client.click('#connect');
+    await live(client);
+    await client.unroute('**/api/unpair');
+    await client.click('#more-toggle');
+    await client.click('#unpair');
+    await client.waitForSelector('#pair:not([hidden])');
+    assert.deepEqual(errors, []);
+  });
+
+  test(`removing a saved PC met by ${what} takes it off the list and says it is still trusted`, { timeout: 90000 }, async (t) => {
+    const { client, errors } = await start(t, DESKTOP);
+    await client.addInitScript(() => {
+      localStorage.setItem('ws-hosts', JSON.stringify([{ id: 'other', origin: 'https://10.0.0.2:8443', token: 'x', name: 'OTHER' }]));
+      localStorage.setItem('ws-stream-settings', JSON.stringify({ autoconnect: false }));
+    });
+    await client.route('https://10.0.0.2:8443/**', fail);
+    client.on('dialog', (d) => d.accept());
+    await client.reload();
+    await client.click('#pc-list .pc-remove');
+    await trusted(client);
+    assert.match(await client.textContent('#stage-raw'), /^Removed OTHER from this device/);
+    assert.deepEqual(await client.evaluate(() => JSON.parse(localStorage.getItem('ws-hosts'))), []);
+    assert.deepEqual(errors, []);
+  });
+}
+
 test('a failure keeps its own detail when the toolbar says something later', { timeout: 90000 }, async (t) => {
   const { host, client, errors } = await start(t, DESKTOP);
   client.on('dialog', (d) => d.accept());

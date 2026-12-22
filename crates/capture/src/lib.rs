@@ -5,6 +5,9 @@ mod bitstream;
 pub mod caps;
 #[cfg(any(windows, target_os = "linux"))]
 mod encode;
+#[cfg(any(windows, target_os = "linux"))]
+#[doc(hidden)]
+pub mod experiment;
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 mod layout;
 #[cfg(target_os = "linux")]

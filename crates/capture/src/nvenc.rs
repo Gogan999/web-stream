@@ -15,6 +15,7 @@ use ws_nvenc_sys as nv;
 use ws_proto::{VideoCodec, VideoConfig};
 
 pub(crate) use crate::encode::{EncodeTiming, Encoded, Finished};
+use crate::experiment::{Overrides, Settings};
 use crate::{CaptureError, Result};
 
 /// The graphics device NVENC reads input frames from.
@@ -256,6 +257,10 @@ pub(crate) struct NvEncoder<D: Device, M: Send + 'static> {
     output: Option<JoinHandle<()>>,
     /// What went wrong on the output thread, for the next submit to report.
     failed: Arc<Mutex<Option<String>>>,
+    overrides: Overrides,
+    /// What the preset config came back with.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    preset_settings: Settings,
 }
 
 impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
@@ -264,6 +269,17 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
         device: D,
         cfg: &VideoConfig,
         max: (u32, u32),
+        on_output: impl FnMut(Finished<M>) + Send + 'static,
+    ) -> Result<Self> {
+        Self::with_overrides(device, cfg, max, Overrides::default(), on_output)
+    }
+
+    /// [`Self::new`] for quality experiments.
+    pub(crate) fn with_overrides(
+        device: D,
+        cfg: &VideoConfig,
+        max: (u32, u32),
+        overrides: Overrides,
         on_output: impl FnMut(Finished<M>) + Send + 'static,
     ) -> Result<Self> {
         let api = api()?;
@@ -302,6 +318,8 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
             pending: None,
             output: None,
             failed: Arc::default(),
+            overrides,
+            preset_settings: Settings::default(),
         };
         this.initialize(cfg, max)?;
         for _ in 0..SLOTS {
@@ -334,10 +352,10 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
             VideoCodec::Av1 => nv::NV_ENC_CODEC_AV1_GUID,
         };
         let effort = crate::tuning::tuning(cfg);
-        self.vbv_frames = effort.vbv_frames;
-        self.keyframe_scale = effort.keyframe_scale;
+        self.vbv_frames = self.overrides.vbv_frames(effort.vbv_frames);
+        self.keyframe_scale = self.overrides.keyframe_scale(effort.keyframe_scale);
         self.fixed_qp = effort.source.then(|| source_qp(cfg.codec));
-        let preset_guid = match effort.preset {
+        let preset_guid = match self.overrides.preset(effort.preset) {
             1 => nv::NV_ENC_PRESET_P1_GUID,
             2 => nv::NV_ENC_PRESET_P2_GUID,
             3 => nv::NV_ENC_PRESET_P3_GUID,
@@ -346,7 +364,7 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
             6 => nv::NV_ENC_PRESET_P6_GUID,
             _ => nv::NV_ENC_PRESET_P7_GUID,
         };
-        let tuning = nv::NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+        let tuning = self.overrides.tuning();
 
         let mut preset = nv::NV_ENC_PRESET_CONFIG {
             version: nv::NV_ENC_PRESET_CONFIG_VER,
@@ -392,6 +410,7 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
                 )
                 .is_ok_and(|v| v > 0);
 
+        self.preset_settings = Settings::read(cfg.codec, &preset.presetCfg);
         let mut config = preset.presetCfg;
         config.gopLength = nv::NVENC_INFINITE_GOPLENGTH;
         config.frameIntervalP = 1;
@@ -460,6 +479,7 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
                 }
             }
         }
+        self.overrides.apply(cfg.codec, &mut config);
         *self.config = config;
 
         *self.init = nv::NV_ENC_INITIALIZE_PARAMS {
@@ -733,7 +753,9 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
 
         let big_keyframe = (force_idr || intra) && self.keyframe_scale > 1;
         if big_keyframe {
-            let vbv = self.vbv_frames * f64::from(self.keyframe_scale);
+            let vbv = self
+                .overrides
+                .keyframe_vbv(self.vbv_frames, self.keyframe_scale);
             if let Err(e) = self.reconfigure_rate(self.kbps(), vbv, self.keyframe_scale) {
                 tracing::debug!("larger keyframe budget refused: {e}");
             }
@@ -780,6 +802,23 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
         }
         let status = unsafe { call!(self.api, nvEncInvalidateRefFrames(self.encoder, timestamp)) };
         self.check(status, "nvEncInvalidateRefFrames")
+    }
+
+    /// What the preset returned, and what the encoder was initialized with.
+    #[cfg(windows)]
+    pub(crate) fn settings(&self, codec: VideoCodec) -> (Settings, Settings) {
+        (self.preset_settings, Settings::read(codec, &self.config))
+    }
+
+    /// [`Self::cap`] for quality experiments.
+    #[cfg(windows)]
+    pub(crate) fn capability(&self, codec: VideoCodec, cap: nv::NV_ENC_CAPS) -> Result<i32> {
+        let guid = match codec {
+            VideoCodec::H264 => nv::NV_ENC_CODEC_H264_GUID,
+            VideoCodec::H265 => nv::NV_ENC_CODEC_HEVC_GUID,
+            VideoCodec::Av1 => nv::NV_ENC_CODEC_AV1_GUID,
+        };
+        self.cap(guid, cap)
     }
 
     pub(crate) fn can_invalidate(&self) -> bool {

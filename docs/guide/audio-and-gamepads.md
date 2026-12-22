@@ -10,7 +10,7 @@ The host captures whatever plays on the PC's default output device, and
 follows it if the default changes mid-session. To capture a specific
 output instead, choose it in the host app's settings (`--audio-device`).
 
-Audio is sent as Opus at 128 kb/s in 10 ms frames by default. **Audio
+Audio is sent as Opus at 192 kb/s in 10 ms frames by default. **Audio
 quality** in the host app's settings changes this (32 to 510 kb/s,
 `--audio-kbps`; 10 or 20 ms frames, `--audio-frame-ms`), and **Audio** in
 the browser's settings overrides it for that browser. 20 ms frames sound

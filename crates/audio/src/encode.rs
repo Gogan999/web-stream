@@ -12,7 +12,16 @@ use crate::convert::{CHANNELS, SAMPLE_RATE};
 /// Samples per channel in one 10 ms frame at 48 kHz.
 pub const FRAME_SAMPLES: usize = 480;
 pub const FRAME_DURATION: Duration = Duration::from_millis(10);
-pub const DEFAULT_BITRATE: u32 = 128_000;
+pub const DEFAULT_BITRATE: u32 = 192_000;
+/// The transport's datagram size target (str0m's default MTU) and what it takes out of that before
+/// splitting a payload: the SRTP tag, then rounding down to the cipher block. RTP headers and
+/// extensions are not part of the sum; str0m adds them on top.
+pub const DATAGRAM_MTU: usize = 1150;
+const SRTP_TAG: usize = 16;
+const SRTP_BLOCK: usize = 16;
+/// The largest packet the transport sends as one. It cuts a longer one into several RTP packets,
+/// which a browser cannot put back together: Opus has no fragmentation.
+pub const MAX_PACKET_BYTES: usize = (DATAGRAM_MTU - SRTP_TAG) / SRTP_BLOCK * SRTP_BLOCK;
 /// Frame lengths the encoder accepts, in milliseconds.
 pub const FRAME_MS: [u32; 2] = [10, 20];
 /// Packet timestamps follow the sample count; they jump forward to the wall clock only when it gets
@@ -35,12 +44,19 @@ pub struct OpusFrameEncoder {
     next_sequence: u64,
     /// Capture time of the first sample of the next packet, when known.
     next_capture: Option<MicrosMono>,
-    packet: [u8; 1500],
+    /// libopus fits every frame into the buffer it is given, so this caps the bitrate (at about
+    /// 448 kb/s for 20 ms frames).
+    packet: [u8; MAX_PACKET_BYTES],
 }
 
 impl OpusFrameEncoder {
     pub fn new(bitrate: u32) -> Result<Self, AudioError> {
-        let mut encoder = Encoder::new(SAMPLE_RATE, Channels::Stereo, Application::LowDelay)?;
+        Self::with_application(bitrate, Application::LowDelay)
+    }
+
+    /// Like [`Self::new`] with another Opus application, for `examples/audio-quality`.
+    pub fn with_application(bitrate: u32, application: Application) -> Result<Self, AudioError> {
+        let mut encoder = Encoder::new(SAMPLE_RATE, Channels::Stereo, application)?;
         encoder.set_bitrate(Bitrate::Bits(bitrate as i32))?;
         encoder.set_vbr(true)?;
         encoder.set_complexity(10)?;
@@ -52,8 +68,14 @@ impl OpusFrameEncoder {
             pending_start: None,
             next_sequence: 0,
             next_capture: None,
-            packet: [0; 1500],
+            packet: [0; MAX_PACKET_BYTES],
         })
+    }
+
+    /// The codec itself, for `examples/audio-quality` to read its delay and try settings the host
+    /// leaves at their defaults.
+    pub fn codec_mut(&mut self) -> &mut Encoder {
+        &mut self.encoder
     }
 
     /// Changes the frame length (one of [`FRAME_MS`]) from the next frame on.
@@ -224,6 +246,50 @@ mod tests {
         })
         .unwrap();
         assert_eq!(frames.last().unwrap().capture_time, before + 10_000);
+    }
+
+    /// Full-scale noise, independent in each channel, between silences and hard clicks: what
+    /// pushes a VBR encoder's frames furthest above its average.
+    fn worst_case(samples: usize) -> Vec<f32> {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        (0..samples * CHANNELS)
+            .map(|i| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let noise = (state >> 40) as f32 / (1u64 << 23) as f32 - 1.0;
+                match (i / (CHANNELS * 1920)) % 3 {
+                    0 => noise,
+                    1 => noise.signum(),
+                    _ if i % 9600 < 64 => 1.0,
+                    _ => 0.0,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn no_packet_outgrows_what_the_transport_sends_whole() {
+        let audio = worst_case(48_000 / 2);
+        for ms in FRAME_MS {
+            let mut largest = 0;
+            for kbps in 32..=510 {
+                let mut enc = OpusFrameEncoder::new(kbps * 1000).unwrap();
+                enc.set_frame_ms(ms).unwrap();
+                enc.push(&audio, Instant::now(), |p| {
+                    largest = largest.max(p.data.len());
+                })
+                .unwrap();
+                assert!(
+                    largest <= MAX_PACKET_BYTES,
+                    "{largest} bytes at {kbps} kb/s {ms} ms"
+                );
+            }
+            // At 20 ms the top bitrates would be larger: the cap is what holds them.
+            if ms == 20 {
+                assert_eq!(largest, MAX_PACKET_BYTES);
+            }
+        }
     }
 
     #[test]

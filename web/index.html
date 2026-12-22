@@ -42,7 +42,7 @@
       <ul id="upload-list" class="file-list"></ul>
     </section>
   </div>
-  <button id="more-toggle" type="button" aria-expanded="false" aria-controls="more" aria-haspopup="true">Settings ▾</button>
+  <button id="more-toggle" type="button" aria-label="Settings" aria-expanded="false" aria-controls="more" aria-haspopup="true"><span class="word">Settings ▾</span><span class="icon" aria-hidden="true">⚙&#xFE0E;</span></button>
   <div id="more" class="panel" role="group" aria-label="Settings">
     <nav id="set-jump" aria-label="Jump to settings section">
       <button type="button" data-jump="set-display">Display</button>
@@ -89,8 +89,8 @@
         <p id="codec-note" class="note">How video is compressed. Leave on Auto unless the picture has problems.</p>
       </div>
       <div class="setting">
-        <label title="Lets the host lower the stream's resolution while the connection is too slow for it, and raise it again once there is room, down to this share of the size. Only when something moves on screen: a still desktop never lowers it.">Auto resolution floor <select id="min-scale" aria-describedby="min-scale-note"></select></label>
-        <p id="min-scale-note" class="note">How small a slow connection may make the picture. On: as needed. Off: never.</p>
+        <label title="Lets the PC send a smaller picture while the connection is too slow for the full size, and go back once there is room. Only when something moves on screen: a still desktop is never made smaller.">Shrink picture if slow <select id="min-scale" aria-describedby="min-scale-note"></select></label>
+        <p id="min-scale-note" class="note">How small the picture may get when the connection can't keep up.</p>
       </div>
       <div class="setting">
         <label title="How many ordinary frames' worth of data a keyframe may use. Keyframes restart the picture (on connect, or after a packet is lost for good); bigger ones look sharper straight away but take that many frames to send.">Keyframe size <select id="keyframe-scale" aria-describedby="keyframe-scale-note"></select></label>
@@ -137,7 +137,7 @@
         <label title="Share copied text with the host, both ways, while connected. Off here, or off on the host (--no-clipboard), and nothing is shared."><input type="checkbox" id="clip-enabled" aria-describedby="clip-enabled-note"> Share clipboard</label>
         <p id="clip-enabled-note" class="note">Copy text on one device, paste it on the other.</p>
       </div>
-      <p class="hint note shortcuts">Shortcuts, Ctrl+Alt+Shift with: 1–9 display · S stats · L stats level · F fullscreen · M mouse mode · Q release mouse · E send Esc</p>
+      <p class="hint note shortcuts">Shortcuts, Ctrl+Alt+Shift with: 1–9 display · S stats · L stats level · F fullscreen · O settings · M mouse mode · Q release mouse · E send Esc</p>
     </section>
     <section id="set-stats" tabindex="-1" aria-labelledby="set-stats-h">
       <h2 id="set-stats-h">Stats</h2>
@@ -213,7 +213,10 @@
     <img id="cursor2" alt="" hidden>
   </div>
   <pre id="stats" hidden></pre>
+  <div id="scrim"></div>
+  <button id="fs-settings" type="button" aria-expanded="false" aria-controls="more" title="Settings (Ctrl+Alt+Shift+O)" hidden>Settings</button>
   <div id="touchbar">
+    <button id="touch-settings" type="button" aria-expanded="false" aria-controls="more" hidden>Settings</button>
     <button id="zoom-pan" type="button" aria-pressed="false" title="On: two-finger drag moves around the zoomed view. Off: it scrolls on the host. Moving a pinch pans either way." hidden>Pan</button>
     <button id="zoom-reset" type="button" title="Zoom back out to the whole screen" hidden>Fit</button>
     <button id="kbd-toggle" type="button" aria-pressed="false" title="On-screen keyboard">Keyboard</button>

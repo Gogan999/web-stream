@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { videoPoint, wheelToDelta } from '../../js/input.js';
+import { videoPoint, wheelToDelta, InputCapture } from '../../js/input.js';
 
 test('videoPoint maps through letterboxing', () => {
   // 16:9 video in a 1000x1000 box: picture is 1000x562.5, top bar 218.75.
@@ -52,4 +52,14 @@ test('absolute points leave out bars the host drew for a display of another shap
   assert.deepEqual(videoPoint(960, 134, rect, 1920, 1080, false, display), { x: 0.5, y: 0 });
   assert.equal(videoPoint(960, 100, rect, 1920, 1080, false, display), null);
   assert.deepEqual(pictureRect(1920, 1080, { width: 3840, height: 2160 }), { x: 0, y: 0, width: 1920, height: 1080 });
+});
+
+test('nothing is active while page UI blocks input, even with the pointer on the stream', () => {
+  let blocked = false;
+  const ic = new InputCapture({ session: {}, video: {}, stage: {}, blocked: () => blocked });
+  Object.defineProperty(ic, 'locked', { value: false });
+  ic.touchActive = true;
+  assert.equal(ic.active, true);
+  blocked = true;
+  assert.equal(ic.active, false);
 });

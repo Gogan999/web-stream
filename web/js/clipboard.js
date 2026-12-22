@@ -19,6 +19,7 @@ export class ClipboardSync {
     this.enabled = this.loadPref();
     this.pending = null;
     this.lastSynced = null;
+    this.sending = null; // { text, done } until the host answers
     this.waiters = [];
     this.permission = null;
     this.watchPermission();
@@ -136,14 +137,15 @@ export class ClipboardSync {
   // Sends `text` as the host's clipboard.
   pushText(text) {
     if (!this.usable) return Promise.resolve(false);
-    if (text === this.lastSynced) return Promise.resolve(true);
+    // Still on its way: wait with the first sender, or Ctrl+V (on another channel) gets ahead.
+    if (text === this.lastSynced) return this.sending?.text === text ? this.sending.done : Promise.resolve(true);
     if (byteLength(text) > MAX_BYTES) {
       this.notify('The clipboard is too big to share (over 256 KiB)');
       return Promise.resolve(false);
     }
     this.lastSynced = text;
     this.pending = null;
-    return new Promise((resolve) => {
+    const done = new Promise((resolve) => {
       const waiter = { resolve, timer: 0 };
       waiter.timer = setTimeout(() => {
         const i = this.waiters.indexOf(waiter);
@@ -153,6 +155,13 @@ export class ClipboardSync {
       this.waiters.push(waiter);
       this.sendControl({ type: 'setClipboard', text });
     });
+    const sending = this.sending = { text, done };
+    done.then((ok) => {
+      // The host may not have it: send it again next time.
+      if (!ok && this.lastSynced === text) this.lastSynced = null;
+      if (this.sending === sending) this.sending = null;
+    });
+    return done;
   }
 
   // Before the paste keys (Ctrl+V) go to the host: a promise to wait for, or null to send them now.

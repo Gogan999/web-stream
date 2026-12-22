@@ -202,3 +202,33 @@ test('other keys are not delayed', () => {
   cap.sendKey(HID.KeyC, true);
   assert.deepEqual(log, [0x05]);
 });
+
+test('a second sender of text still on its way waits for the host too', async () => {
+  const { clip, sent } = setup({ text: 'new' });
+  clip.setAvailable(true);
+  const first = clip.pushText('new');
+  let pasted = false;
+  const paste = clip.pushText('new').then((ok) => { pasted = true; return ok; });
+  await new Promise((r) => setTimeout(r));
+  assert.equal(pasted, false, 'the keys wait');
+  assert.equal(sent.length, 1);
+  clip.onControl({ type: 'clipboardSet', ok: true });
+  assert.deepEqual(await Promise.all([first, paste]), [true, true]);
+  assert.equal(await clip.pushText('new'), true, 'once set, nothing to wait for');
+  assert.equal(sent.length, 1);
+});
+
+test('text the host refused or never acknowledged is sent again', async () => {
+  for (const [how, answer] of [['refused', (clip) => clip.onControl({ type: 'clipboardSet', ok: false })], ['timed out', () => {}]]) {
+    const { clip, sent } = setup({ text: 'new' });
+    clip.setAvailable(true);
+    const both = [clip.pushText('new'), clip.pushText('new')];
+    answer(clip);
+    assert.deepEqual(await Promise.all(both), [false, false], how);
+    assert.equal(sent.length, 1, how);
+    const again = clip.pushText('new');
+    assert.equal(sent.length, 2, how);
+    clip.onControl({ type: 'clipboardSet', ok: true });
+    assert.equal(await again, true, how);
+  }
+});

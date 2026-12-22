@@ -163,6 +163,8 @@ test('client streams from mock host, sends input and switches display', { timeou
 
   // Absolute mouse + keyboard.
   await client.selectOption('#mouse-mode', 'absolute');
+  // Nothing reaches the host while Settings is open.
+  await client.keyboard.press('Escape');
   const box = await client.locator('#video').boundingBox();
   await client.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   await client.mouse.down();
@@ -184,11 +186,11 @@ test('client streams from mock host, sends input and switches display', { timeou
   await client.waitForSelector('#clipboard', { state: 'visible' });
   await host.evaluate(() => window.__control.send(JSON.stringify({ type: 'clipboard', text: 'h\u00e9llo from the PC' })));
   await client.waitForFunction(async () => (await navigator.clipboard.readText()) === 'h\u00e9llo from the PC');
+  // From here: the click's focus sync may reach the host before Ctrl+V is even pressed.
+  const clipFrom = await host.evaluate(() => window.mockLog.length);
   await client.evaluate(() => navigator.clipboard.writeText('typed on the client \u4e16'));
   await client.waitForFunction(() => navigator.permissions.query({ name: 'clipboard-read' }).then((p) => p.state === 'granted'));
   await client.click('#video');
-  const keyEvents = () => host.evaluate(() => window.mockLog.length);
-  const clipFrom = await keyEvents();
   await client.keyboard.down('Control');
   await client.keyboard.press('KeyV');
   await client.keyboard.up('Control');

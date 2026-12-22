@@ -50,6 +50,18 @@ test('pop out turns the second monitor on', { timeout: 60000 }, async (t) => {
   assert.equal(await client.textContent('#popout'), 'Pop in');
   assert.equal(await client.evaluate(() => document.body.classList.contains('dual')), false);
 
+  // The Settings shortcut from that window frees its captured mouse. Headless Chromium grants no
+  // pointer lock to a pop-up, so the window's lock is stood in for.
+  await client.click('#more-toggle');
+  await popup.evaluate(() => {
+    window.locked = document.querySelector('video');
+    Object.defineProperty(document, 'pointerLockElement', { get: () => window.locked });
+    document.exitPointerLock = () => { window.locked = null; };
+  });
+  await popup.keyboard.press('Control+Alt+Shift+KeyO');
+  assert.equal(await popup.evaluate(() => window.locked), null);
+  assert.equal(await client.isVisible('#display2'), true);
+
   // Closing the window leaves the second monitor on, in the page.
   await popup.close();
   await client.waitForFunction(() => document.body.classList.contains('dual') && document.getElementById('video2').videoWidth === 1920);

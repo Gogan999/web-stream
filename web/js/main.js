@@ -45,6 +45,7 @@ const ui = {
   pcQuick: $('pc-quick'), pcList: $('pc-list'), pcAdd: $('pc-add'), pairOther: $('pair-other'),
   addPc: $('add-pc'), addAddress: $('add-address'), addDeviceName: $('add-device-name'), addStart: $('add-start'),
   addCode: $('add-code'), addConfirm: $('add-confirm'), addCancel: $('add-cancel'), addMsg: $('add-msg'),
+  scrim: $('scrim'), touchSettings: $('touch-settings'), fsSettings: $('fs-settings'), bar: $('bar'), touchbar: $('touchbar'),
   addTrust: $('add-trust'), addTrustHost: $('add-trust-host'), addTrustCa: $('add-trust-ca'), addTrustOpen: $('add-trust-open'),
 };
 
@@ -60,9 +61,12 @@ const zoom = new ZoomView({
   el: ui.view, stage: ui.stage,
   onChange: (on) => { ui.zoomReset.hidden = ui.zoomPan.hidden = !on; },
 });
-// Blocks Safari's whole-page pinch zoom.
+const pageZoomed = () => document.body.classList.contains('page-zoomed');
+// Safari pinch-zooms the page whatever touch-action says: not from the stream or its controls.
 for (const ev of ['gesturestart', 'gesturechange', 'gestureend']) {
-  document.addEventListener(ev, (e) => e.preventDefault(), { passive: false });
+  document.addEventListener(ev, (e) => {
+    if (!pageZoomed() && e.target.closest?.('#view, #touchbar, #keys, #scrim')) e.preventDefault();
+  }, { passive: false });
 }
 ui.zoomReset.addEventListener('click', () => zoom.reset());
 ui.zoomPan.addEventListener('click', () => {
@@ -189,7 +193,9 @@ async function connect(next = target) {
     onReleaseAll: () => softKeys.forget(),
     displaySize: () => host?.displays.find((d) => d.id === host.active) ?? null,
     displaySize2: () => displayById(host?.second),
-    zoom, onBeforePaste: () => clip.beforePaste(),
+    zoom, onBeforePaste: () => clip.beforePaste(), pageZoomed,
+    // Focus in another window (the second monitor's) is not using the open Settings.
+    blocked: () => document.body.classList.contains('more-open') && document.hasFocus(),
   });
   input.setMode(ui.mouseMode.value);
   input.start();
@@ -410,7 +416,7 @@ fillSelect(ui.codec, ['auto', ...decodable], (v) => (v === 'auto' ? 'Auto' : COD
 if (settings.codec && !decodable.includes(settings.codec)) settings.codec = null;
 fillSelect(ui.priority, settingsStore.PRIORITIES, (v) => v[0].toUpperCase() + v.slice(1));
 fillSelect(ui.keyframeScale, settingsStore.KEYFRAME_SCALES, (v) => (v === 1 ? '1x (fastest)' : v === 4 ? '4x (sharpest)' : `${v}x`));
-const MIN_SCALE_LABELS = { 0: 'On', 75: '75%', 50: '50%', 100: 'Off' };
+const MIN_SCALE_LABELS = { 0: 'As needed', 75: 'Down to 75%', 50: 'Down to 50%', 100: 'Never' };
 fillSelect(ui.minScale, [0, 75, 50, 100], (v) => MIN_SCALE_LABELS[v]);
 fillSelect(ui.audioKbps, settingsStore.AUDIO_KBPS, (v) => (v === 'host' ? 'Host setting' : `${v} kb/s`));
 fillSelect(ui.statsLevel, settingsStore.STATS_LEVELS, (v) => v[0].toUpperCase() + v.slice(1));
@@ -807,6 +813,14 @@ function setFakeFullscreen(on) {
 
 function showFullscreenState() {
   const on = !!fullscreenElement() || document.body.classList.contains('fake-fs');
+  if (document.body.classList.contains('immersive') !== on) {
+    setSettingsOpen(false);
+    document.body.classList.toggle('immersive', on);
+    // Only the stage's descendants show in fullscreen.
+    (on ? ui.stage : ui.bar).append(ui.more);
+    ui.touchSettings.hidden = !on;
+    ui.fsSettings.hidden = true;
+  }
   ui.fullscreen.textContent = on ? 'Exit fullscreen' : 'Fullscreen';
   ui.touchFullscreen.textContent = on ? 'Exit' : 'Fullscreen';
 }
@@ -928,6 +942,20 @@ function onHotkey(code) {
       return true;
     }
     case 'KeyF': toggleFullscreen(); return true;
+    case 'KeyO': {
+      const open = !document.body.classList.contains('more-open');
+      // The panel needs the pointer, held by this window or the second monitor's.
+      const held = open && [document, popout?.window.document].find((d) => d?.pointerLockElement);
+      if (held) {
+        if (held === document) releasingMouse = true;
+        held.exitPointerLock();
+      }
+      // Pressed in the second monitor's window: the panel is in this one.
+      if (open && popout && (held !== document)) window.focus();
+      setSettingsOpen(open);
+      if (open) jumpRow.querySelector('button').focus();
+      return true;
+    }
     case 'KeyM': setMouseMode(ui.mouseMode.value === 'relative' ? 'absolute' : 'relative'); return true;
     case 'KeyQ': releasingMouse = !!document.pointerLockElement; document.exitPointerLock(); return true;
     case 'KeyE': input?.tapKey(hidUsage('Escape')); return true;
@@ -969,10 +997,15 @@ ui.updateHost.addEventListener('click', () => {
 
 // Settings and Files dropdowns: a toggle opens one; a click or tap anywhere else, or Esc, closes
 // it.
+const settingsOpeners = [ui.moreToggle, ui.touchSettings, ui.fsSettings];
 function setSettingsOpen(open) {
-  if (open) setFilesOpen(false);
+  if (open) {
+    setFilesOpen(false);
+    input?.releaseAll();
+    ui.kbdInput.blur();
+  }
   document.body.classList.toggle('more-open', open);
-  ui.moreToggle.setAttribute('aria-expanded', String(open));
+  for (const el of settingsOpeners) el.setAttribute('aria-expanded', String(open));
 }
 function setFilesOpen(open) {
   if (open) setSettingsOpen(false);
@@ -988,16 +1021,60 @@ jumpRow.addEventListener('click', (e) => {
   section.focus({ preventScroll: true });
 });
 // The panels' height limit is what the toolbar leaves of the window.
-const bar = $('bar');
-new ResizeObserver(() => document.documentElement.style.setProperty('--bar-height', `${bar.offsetHeight}px`)).observe(bar);
+for (const [el, name] of [[ui.bar, '--bar-height'], [ui.touchbar, '--touchbar-height']]) {
+  new ResizeObserver(() => document.documentElement.style.setProperty(name, `${el.offsetHeight}px`)).observe(el);
+}
 // Keeps a control focused by Shift+Tab out from under the sticky row, which may wrap.
 new ResizeObserver(() => ui.more.style.setProperty('--jump-height', `${jumpRow.offsetHeight}px`)).observe(jumpRow);
-ui.moreToggle.addEventListener('click', () => setSettingsOpen(!document.body.classList.contains('more-open')));
+for (const el of settingsOpeners) el.addEventListener('click', () => setSettingsOpen(!document.body.classList.contains('more-open')));
+
+// Desktop fullscreen has no toolbar: a Settings button shows while the mouse is near the top edge.
+const FS_EDGE_PX = 60;
+const FS_LINGER_MS = 2500;
+let fsTimer = 0;
+function hideFsSettings() {
+  if (document.body.classList.contains('more-open') || ui.fsSettings.matches(':hover, :focus-visible')) {
+    fsTimer = setTimeout(hideFsSettings, FS_LINGER_MS);
+  } else {
+    ui.fsSettings.hidden = true;
+  }
+}
+ui.stage.addEventListener('pointermove', (e) => {
+  if (e.pointerType !== 'mouse' || e.clientY > FS_EDGE_PX || isTouch() || document.pointerLockElement
+      || !document.body.classList.contains('immersive')) return;
+  ui.fsSettings.hidden = false;
+  clearTimeout(fsTimer);
+  fsTimer = setTimeout(hideFsSettings, FS_LINGER_MS);
+});
+document.addEventListener('pointerlockchange', () => { if (document.pointerLockElement) ui.fsSettings.hidden = true; });
 ui.filesToggle.addEventListener('click', () => setFilesOpen(!document.body.classList.contains('files-open')));
+// Pointers that went down on the scrim. A mouse drag that starts in a panel also comes up there.
+const scrimPresses = new Set();
 document.addEventListener('pointerdown', (e) => {
-  if (!ui.more.contains(e.target) && !ui.moreToggle.contains(e.target)) setSettingsOpen(false);
+  // The scrim closes on release: gone any sooner, the rest of the press would land on the stream.
+  if (e.target === ui.scrim) {
+    scrimPresses.add(e.pointerId);
+    return;
+  }
+  // A mouse released off the scrim left its entry behind.
+  scrimPresses.delete(e.pointerId);
+  if (!ui.more.contains(e.target) && !settingsOpeners.some((el) => el.contains(e.target))) setSettingsOpen(false);
   if (!ui.files.contains(e.target) && !ui.filesToggle.contains(e.target)) setFilesOpen(false);
 }, { capture: true });
+for (const ev of ['pointerup', 'pointercancel']) {
+  ui.scrim.addEventListener(ev, (e) => {
+    if (!scrimPresses.delete(e.pointerId)) return;
+    // On a zoomed page a cancel is the browser starting to pan or pinch.
+    if (e.type === 'pointercancel' && pageZoomed()) return;
+    setTimeout(() => {
+      setSettingsOpen(false);
+      setFilesOpen(false);
+    });
+  });
+}
+// No mouse events made up after a touch: they could land on the stream once the scrim is gone.
+ui.scrim.addEventListener('touchend', (e) => e.preventDefault());
+ui.scrim.addEventListener('contextmenu', (e) => e.preventDefault());
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   if (document.body.classList.contains('more-open')) setSettingsOpen(false);
@@ -1173,11 +1250,24 @@ const softKeys = new SoftKeyboard({
   sendText: typeText,
   onPaste: (text) => { clip.pushText(text); typeText(text); },
 });
-const markTouch = () => { document.body.classList.add('touch'); showMouseLabel(); };
+// A page the user has zoomed (touch only: a desktop trackpad zoom keeps the mouse working). Read at
+// startup too, as a reload can keep the zoom.
+function showPageZoom() {
+  const zoomed = isTouch() && (window.visualViewport?.scale ?? 1) > 1.01;
+  // A finger or button already down will not be seen coming up.
+  if (zoomed && !pageZoomed()) input?.releaseAll();
+  document.body.classList.toggle('page-zoomed', zoomed);
+}
+const markTouch = () => {
+  document.body.classList.add('touch');
+  showMouseLabel();
+  showPageZoom();
+};
 if (matchMedia('(pointer: coarse)').matches) markTouch();
+showPageZoom();
 document.addEventListener('pointerdown', (e) => { if (e.pointerType === 'touch') markTouch(); }, { capture: true });
 
-for (const el of [$('touchbar'), ui.keys]) {
+for (const el of [ui.touchbar, ui.keys]) {
   for (const ev of ['pointerdown', 'mousedown']) el.addEventListener(ev, (e) => e.preventDefault());
 }
 // Opens the keyboard on click, inside the tap's user activation.
@@ -1241,6 +1331,7 @@ if (vv) {
     if (covered && (window.scrollY || vv.offsetTop)) window.scrollTo(0, 0);
   };
   vv.addEventListener('resize', fit);
+  vv.addEventListener('resize', showPageZoom);
   vv.addEventListener('scroll', fit);
 }
 

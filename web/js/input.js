@@ -51,7 +51,9 @@ export function videoPoint(clientX, clientY, rect, videoW, videoH, clamp = false
 }
 
 export class InputCapture {
-  constructor({ session, video, video2 = null, stage, onHotkey, keyTarget = null, onKeySent = null, onReleaseAll = null, displaySize = null, displaySize2 = null, zoom = null, onBeforePaste = null }) {
+  constructor({ session, video, video2 = null, stage, onHotkey, keyTarget = null, onKeySent = null, onReleaseAll = null, displaySize = null, displaySize2 = null, zoom = null, onBeforePaste = null, blocked = null, pageZoomed = null }) {
+    this.blocked = blocked; // page UI is in use: nothing goes to the host
+    this.pageZoomed = pageZoomed; // touches move the page back, not the host
     this.session = session;
     this.video = video;
     this.video2 = video2;
@@ -118,6 +120,7 @@ export class InputCapture {
 
   // Input reaches the host only while the user has clearly handed it to the stream.
   get active() {
+    if (this.blocked?.()) return false;
     return this.locked || (this.mode === 'absolute' && this.stageFocused) || this.touchActive ||
       (!!this.keyTarget && document.activeElement === this.keyTarget);
   }
@@ -134,7 +137,7 @@ export class InputCapture {
 
     // Mouse events are taken at the document; ours() keeps toolbar clicks out of the stream.
     const fromTouch = (e) => e.sourceCapabilities?.firesTouchEvents === true;
-    const ours = (e) => (this.locked || e.target === v || (!!this.video2 && e.target === this.video2)) && !fromTouch(e);
+    const ours = (e) => (this.locked || e.target === v || (!!this.video2 && e.target === this.video2)) && !fromTouch(e) && !this.pageZoomed?.() && !this.blocked?.();
     document.addEventListener('mousedown', (e) => { if (ours(e)) this.onMouseDown(e); }, opt);
     document.addEventListener('mouseup', (e) => { if (ours(e)) this.onMouseUp(e); }, opt);
     // Motion uses pointerrawupdate where it exists.
@@ -157,6 +160,7 @@ export class InputCapture {
     if ('ontouchstart' in window) {
       // Touch events where there are any.
       const each = (e, fn) => {
+        if (this.pageZoomed?.()) return;
         e.preventDefault();
         const t = performance.now();
         this.batchTouch(() => { for (const c of e.changedTouches) fn(c, t); });
@@ -167,7 +171,7 @@ export class InputCapture {
       v.addEventListener('touchend', (e) => each(e, (c, t) => this.onTouchUp(c.identifier, t)), active);
       v.addEventListener('touchcancel', () => this.gestures.cancel(), opt);
     } else {
-      const touch = (e) => e.pointerType === 'touch';
+      const touch = (e) => e.pointerType === 'touch' && !this.pageZoomed?.();
       v.addEventListener('pointerdown', (e) => {
         if (!touch(e)) return;
         e.preventDefault();

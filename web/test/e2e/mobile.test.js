@@ -39,7 +39,7 @@ test('phone: touch input, on-screen keyboard and small-screen toolbar', { timeou
   assert.equal(await client.isVisible('#touchbar'), true);
   await client.tap('#more-toggle');
   assert.equal(await client.isVisible('#priority'), true);
-  assert.equal(await client.isVisible('#bitrate'), false); // Advanced is folded
+  assert.equal(await client.isVisible('#bitrate'), true);
   await client.tap('#more-toggle');
 
   assert.equal(await client.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);

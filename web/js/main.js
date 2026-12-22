@@ -1,4 +1,4 @@
-import { Session } from './session.js';
+import { Session, CHANNELS } from './session.js';
 import { defaultSignalUrl } from './signaling.js';
 import { InputCapture } from './input.js';
 import { hidUsage } from './keymap.js';
@@ -121,7 +121,7 @@ function setHostName(name) {
   document.title = name ? `${name} - web-stream` : 'web-stream';
   if (name && target) rememberName(target, name);
 }
-// The "page vX, host vY" line in Settings > Advanced.
+// The "page vX, host vY" line in Settings > Host.
 function setHostVersion(version) {
   ui.version.textContent = version ? `Host version ${version}` : '';
   ui.version.hidden = !version;
@@ -169,6 +169,7 @@ async function connect(next = target) {
     clip.reset();
     setSasVisible(false);
     showConnected(false);
+    showDual(false);
     ui.display.disabled = true;
     syncQuickDisplay();
     tuning?.cancel();
@@ -260,6 +261,8 @@ function onControl(msg) {
     syncQuickDisplay();
     fillSecond(msg.displays, msg.second ?? null);
     if (host) {
+      // This says what the host shows now; a reply still owed may have been lost to a reconnect.
+      host.secondAsked = false;
       host.displays = msg.displays;
       host.second = msg.second ?? null;
       showDual(host.second != null);
@@ -268,6 +271,7 @@ function onControl(msg) {
       applySettings();
     }
   } else if (msg.type === 'secondDisplay' && host) {
+    host.secondAsked = false;
     host.second = msg.id ?? null;
     ui.display2.value = host.second == null ? 'off' : String(host.second);
     showDual(host.second != null);
@@ -306,6 +310,13 @@ function onControl(msg) {
     setStatus(`Host: ${msg.message}`, ui.status.dataset.state);
     if (remoteUpdate) setRemoteUpdate(true);
     if (host) {
+      // A refused second monitor gets an error and no secondDisplay reply.
+      if (host.secondAsked) {
+        host.secondAsked = false;
+        host.second = null;
+        ui.display2.value = 'off';
+        showDual(false);
+      }
       lastSent = null;
       if (host.awaitingMatch) {
         host.awaitingMatch = false;
@@ -606,7 +617,7 @@ async function autoTune() {
     const { config, summary } = await tuning.run();
     tuned = { bitrateKbps: config.bitrateKbps, quality: config.quality };
     ui.autotuneKeep.hidden = false;
-    setStatus(`${summary} (this connection only; Settings > Advanced > Keep these)`, 'connected');
+    setStatus(`${summary} (this connection only; Settings > Video > Keep these)`, 'connected');
   } catch (err) {
     if (err instanceof Cancelled) setStatus('Auto-tune stopped', session ? 'connected' : 'idle');
     else setStatus(`Auto-tune failed: ${err.message}`, session ? 'connected' : 'idle');
@@ -683,18 +694,18 @@ function showDual(on) {
   if (!on) popIn();
   document.body.classList.toggle('dual', on && !popout);
   ui.video2.hidden = !on || !!popout;
-  ui.popout.hidden = !on;
+  ui.popout.hidden = !popout && !(session && !session.closed && host?.displays.length > 1);
   cursor?.schedule();
   cursor2?.schedule();
 }
 
-// Moves the second monitor's video to a window of its own, or back.
+// Moves the second monitor's video to a window of its own, or back. False if no window opened.
 function popOut() {
-  if (popout || !session || !input) return;
+  if (popout || !session || !input) return false;
   const p = openPopout({ input, onClose: () => { if (popout === p) popIn(); } });
   if (!p) {
     setStatus('The browser blocked the pop-up window: allow pop-ups for this page', ui.status.dataset.state);
-    return;
+    return false;
   }
   popout = p;
   p.video.srcObject = ui.video2.srcObject;
@@ -705,6 +716,28 @@ function popOut() {
   ui.popout.textContent = 'Pop in';
   showDual(true);
   p.window.focus();
+  return true;
+}
+
+// Pop out with the second monitor off turns it on too. The window opens first, while the click
+// still counts for the pop-up blocker.
+function popOutSecond() {
+  if (host?.second != null) {
+    popOut();
+    return;
+  }
+  const other = host?.displays.find((d) => d.id !== host.active);
+  if (!other) return;
+  // While reconnecting the request would be dropped, leaving a blank window.
+  if (!session?.canSend(CHANNELS.CONTROL)) {
+    setStatus('Not connected yet: try Pop out again in a moment', ui.status.dataset.state);
+    return;
+  }
+  if (!popOut()) return;
+  host.second = other.id;
+  host.secondAsked = true;
+  ui.display2.value = String(other.id);
+  session.sendControl({ type: 'selectSecondDisplay', id: other.id });
 }
 
 function popIn() {
@@ -722,7 +755,7 @@ function popIn() {
   showDual(host?.second != null);
 }
 
-ui.popout.addEventListener('click', () => (popout ? popIn() : popOut()));
+ui.popout.addEventListener('click', () => (popout ? popIn() : popOutSecond()));
 
 ui.display2.addEventListener('change', () => {
   if (!session) return;
@@ -946,18 +979,19 @@ function setFilesOpen(open) {
   document.body.classList.toggle('files-open', open);
   ui.filesToggle.setAttribute('aria-expanded', String(open));
 }
-// Whether Advanced is unfolded is remembered per browser.
-const FOLDS_KEY = 'ws-settings-open';
-try {
-  const open = JSON.parse(localStorage.getItem(FOLDS_KEY) ?? 'null');
-  if (open && typeof open === 'object') {
-    for (const d of ui.more.querySelectorAll('details')) if (typeof open[d.id] === 'boolean') d.open = open[d.id];
-  }
-} catch { /* defaults from the page */ }
-ui.more.addEventListener('toggle', () => {
-  const open = Object.fromEntries([...ui.more.querySelectorAll('details')].map((d) => [d.id, d.open]));
-  try { localStorage.setItem(FOLDS_KEY, JSON.stringify(open)); } catch { }
-}, { capture: true });
+// The section shortcuts scroll the panel and move focus there, so Tab carries on from the section.
+const jumpRow = $('set-jump');
+jumpRow.addEventListener('click', (e) => {
+  const section = $(e.target.dataset.jump);
+  if (!section) return;
+  ui.more.scrollTop = section.offsetTop - jumpRow.offsetHeight;
+  section.focus({ preventScroll: true });
+});
+// The panels' height limit is what the toolbar leaves of the window.
+const bar = $('bar');
+new ResizeObserver(() => document.documentElement.style.setProperty('--bar-height', `${bar.offsetHeight}px`)).observe(bar);
+// Keeps a control focused by Shift+Tab out from under the sticky row, which may wrap.
+new ResizeObserver(() => ui.more.style.setProperty('--jump-height', `${jumpRow.offsetHeight}px`)).observe(jumpRow);
 ui.moreToggle.addEventListener('click', () => setSettingsOpen(!document.body.classList.contains('more-open')));
 ui.filesToggle.addEventListener('click', () => setFilesOpen(!document.body.classList.contains('files-open')));
 document.addEventListener('pointerdown', (e) => {

@@ -44,58 +44,132 @@
   </div>
   <button id="more-toggle" type="button" aria-expanded="false" aria-controls="more" aria-haspopup="true">Settings ▾</button>
   <div id="more" class="panel" role="group" aria-label="Settings">
-    <div class="group">
+    <nav id="set-jump" aria-label="Jump to settings section">
+      <button type="button" data-jump="set-display">Display</button>
+      <button type="button" data-jump="set-video">Video</button>
+      <button type="button" data-jump="set-audio">Audio</button>
+      <button type="button" data-jump="set-controls">Controls</button>
+      <button type="button" data-jump="set-stats">Stats</button>
+      <button type="button" data-jump="set-host">Host</button>
+    </nav>
+    <section id="set-display" tabindex="-1" aria-labelledby="set-display-h">
+      <h2 id="set-display-h">Display</h2>
       <label>Display <select id="display" disabled></select></label>
-      <label title="Show a second host display next to the first, each at its own full detail. It is another video stream, so it uses more bandwidth.">Second monitor <select id="display2" disabled></select></label>
-      <button id="popout" type="button" hidden title="Show the second monitor in a window of its own, to put on another screen. Double-click it for fullscreen. Needs pop-ups allowed.">Pop out</button>
-      <label title="Smooth keeps motion fluid and the delay low; Sharp spends more on each picture; Source is for reading and working. The connection decides the rest.">Priority <select id="priority"></select></label>
-      <label title="The biggest picture to ask for. On a slow connection the host may send less.">Max resolution <select id="resolution"></select></label>
-      <label title="The highest frame rate to ask for. A still desktop sends fewer.">Max FPS <select id="fps"></select></label>
-      <label>Mouse
-        <select id="mouse-mode">
-          <option value="relative">Game (relative)</option>
-          <option value="absolute">Desktop (absolute)</option>
-        </select>
-      </label>
-      <label title="Share copied text with the host, both ways, while connected. Off here, or off on the host (--no-clipboard), and nothing is shared."><input type="checkbox" id="clip-enabled"> Share clipboard</label>
-      <div class="row">
-        <label title="Send this browser's microphone to the host, which plays it into its virtual cable (CABLE Input unless started with --mic-device). Games pick CABLE Output as their mic."><input type="checkbox" id="mic"> Mic</label>
-        <button id="stats-toggle" type="button" aria-pressed="false">Show stats</button>
+      <div class="setting">
+        <label title="Show a second host display next to the first, each at its own full detail. It is another video stream, so it uses more bandwidth.">Second monitor <select id="display2" aria-describedby="display2-note" disabled></select></label>
+        <p id="display2-note" class="note">Shows another PC screen beside the first. Uses more data.</p>
+        <button id="popout" type="button" hidden aria-describedby="popout-note" title="Show the second monitor in a window of its own, to put on another screen. Double-click it for fullscreen. Needs pop-ups allowed.">Pop out</button>
+        <p id="popout-note" class="note">Opens the second screen in its own window, turning it on if needed.</p>
       </div>
-    </div>
-    <details id="set-advanced">
-      <summary>Advanced</summary>
-      <div class="group">
-        <h3>Video</h3>
-        <label title="Auto: the host picks the codec its GPU encodes and this device decodes best, preferring hardware decoding. H.265 and AV1 look better than H.264 at the same bitrate. Only codecs this browser can play are listed; if the host's GPU can't encode one, it streams H.264 and says so.">Codec <select id="codec"></select></label>
-        <label title="A ceiling, not a target: Auto picks a bitrate for the resolution and frame rate and the host lowers it when the connection can't carry it.">Max bitrate <select id="bitrate"></select></label>
-        <label title="Lets the host lower the stream's resolution while the connection is too slow for it, and raise it again once there is room, down to this share of the size. Only when something moves on screen: a still desktop never lowers it.">Auto resolution floor <select id="min-scale"></select></label>
-        <label title="How many ordinary frames' worth of data a keyframe may use. Keyframes restart the picture (on connect, or after a packet is lost for good); bigger ones look sharper straight away but take that many frames to send.">Keyframe size <select id="keyframe-scale"></select></label>
-        <label title="When the host drops a frame (it fell behind sending), have the encoder skip over it instead of sending a keyframe. Turn off if the picture smears or streaks after a hitch."><input type="checkbox" id="recover-drops"> Skip dropped frames</label>
-        <label title="Change the host display's resolution to fit this screen. The host must be started with --allow-resolution-change; undone on disconnect."><input type="checkbox" id="match-host"> Match host resolution</label>
-        <div class="row">
-          <button id="autotune" type="button" title="Steps through bitrates and encoder qualities and keeps the best that streams cleanly. Run it while something moves on screen. The result lasts for this connection unless you keep it.">Auto-tune (test)</button>
-          <button id="autotune-keep" type="button" hidden title="Save what auto-tune picked as this browser's Max bitrate and Priority.">Keep these</button>
-        </div>
-        <h3>Audio</h3>
-        <label title="Game audio bitrate. Higher is closer to the original; 192 kb/s and up is hard to tell apart from it.">Audio bitrate <select id="audio-kbps"></select></label>
-        <label title="Longer frames sound better at the same bitrate; 10 ms reaches you 10 ms sooner.">Audio frame <select id="audio-frame"></select></label>
-        <h3>Stats</h3>
-        <label title="Essential: warnings (reduced resolution or bitrate, slow or lossy connection, TCP fallback, dropped frames) and the key figures. Detailed: every browser and host figure. Debug: adds totals, the connection route and raw host stats.">Stats level <select id="stats-level"></select></label>
-        <h3>Host</h3>
-        <label title="Connect as soon as the page opens, when this browser is already paired. Applies to the home-screen icon too."><input type="checkbox" id="autoconnect"> Connect automatically</label>
-        <div class="row">
-          <button id="update-host" type="button" disabled title="Updates the host to the latest main and restarts it (scripts\update.ps1 on the host). Needs the tray app's &quot;let the browser update and restart this host&quot; setting.">Update host</button>
-          <button id="diag-save" type="button" hidden title="Temporary: the browser side of a WS_DIAG run (page opened with ?diag)">Save diag log</button>
-        </div>
-        <div class="row">
-          <button id="unpair" type="button" hidden>Unpair this browser</button>
-          <button id="reset-settings" type="button" title="Put every setting on this page back to its default. The host and the pairing are untouched.">Reset to defaults</button>
-        </div>
-        <p id="version" class="note" hidden></p>
-        <p class="hint note shortcuts">Shortcuts, Ctrl+Alt+Shift with: 1–9 display · S stats · L stats level · F fullscreen · M mouse mode · Q release mouse · E send Esc</p>
+      <div class="setting">
+        <label title="The biggest picture to ask for. On a slow connection the host may send less.">Max resolution <select id="resolution" aria-describedby="resolution-note"></select></label>
+        <p id="resolution-note" class="note">Largest picture to ask for. A slow connection may get less.</p>
       </div>
-    </details>
+      <div class="setting">
+        <label title="The highest frame rate to ask for. A still desktop sends fewer.">Max FPS <select id="fps" aria-describedby="fps-note"></select></label>
+        <p id="fps-note" class="note">Pictures per second. More is smoother and uses more data.</p>
+      </div>
+      <div class="setting">
+        <label title="Change the host display's resolution to fit this screen. The host must be started with --allow-resolution-change; undone on disconnect."><input type="checkbox" id="match-host" aria-describedby="match-host-note"> Match host resolution</label>
+        <p id="match-host-note" class="note">Resizes the PC's screen to fit yours until you disconnect. The PC must allow it.</p>
+      </div>
+    </section>
+    <section id="set-video" tabindex="-1" aria-labelledby="set-video-h">
+      <h2 id="set-video-h">Video</h2>
+      <div class="setting">
+        <label title="Smooth keeps motion fluid and the delay low; Sharp spends more on each picture; Source is for reading and working. The connection decides the rest.">Priority <select id="priority" aria-describedby="priority-note"></select></label>
+        <p id="priority-note" class="note">Smooth: least delay. Sharp: more detail. Source: best for text.</p>
+      </div>
+      <div class="setting">
+        <label title="A ceiling, not a target: Auto picks a bitrate for the resolution and frame rate and the host lowers it when the connection can't carry it.">Max bitrate <select id="bitrate" aria-describedby="bitrate-note"></select></label>
+        <p id="bitrate-note" class="note">Most data per second the video may use. Auto suits most connections.</p>
+      </div>
+      <div class="setting">
+        <label title="Auto: the host picks the codec its GPU encodes and this device decodes best, preferring hardware decoding. H.265 and AV1 look better than H.264 at the same bitrate. Only codecs this browser can play are listed; if the host's GPU can't encode one, it streams H.264 and says so.">Codec <select id="codec" aria-describedby="codec-note"></select></label>
+        <p id="codec-note" class="note">How video is compressed. Leave on Auto unless the picture has problems.</p>
+      </div>
+      <div class="setting">
+        <label title="Lets the host lower the stream's resolution while the connection is too slow for it, and raise it again once there is room, down to this share of the size. Only when something moves on screen: a still desktop never lowers it.">Auto resolution floor <select id="min-scale" aria-describedby="min-scale-note"></select></label>
+        <p id="min-scale-note" class="note">How small a slow connection may make the picture. On: as needed. Off: never.</p>
+      </div>
+      <div class="setting">
+        <label title="How many ordinary frames' worth of data a keyframe may use. Keyframes restart the picture (on connect, or after a packet is lost for good); bigger ones look sharper straight away but take that many frames to send.">Keyframe size <select id="keyframe-scale" aria-describedby="keyframe-scale-note"></select></label>
+        <p id="keyframe-scale-note" class="note">Bigger: sharper right after a glitch, but slower to arrive.</p>
+      </div>
+      <div class="setting">
+        <label title="When the host drops a frame (it fell behind sending), have the encoder skip over it instead of sending a keyframe. Turn off if the picture smears or streaks after a hitch."><input type="checkbox" id="recover-drops" aria-describedby="recover-drops-note"> Skip dropped frames</label>
+        <p id="recover-drops-note" class="note">Recovers faster from hiccups. Turn off if the picture smears.</p>
+      </div>
+      <div class="setting">
+        <button id="autotune" type="button" aria-describedby="autotune-note" title="Steps through bitrates and encoder qualities and keeps the best that streams cleanly. Run it while something moves on screen. The result lasts for this connection unless you keep it.">Auto-tune (test)</button>
+        <p id="autotune-note" class="note">Finds the best quality your connection handles. Keep something moving on screen.</p>
+        <button id="autotune-keep" type="button" hidden aria-describedby="autotune-keep-note" title="Save what auto-tune picked as this browser's Max bitrate and Priority.">Keep these</button>
+        <p id="autotune-keep-note" class="note">Saves the result for next time.</p>
+      </div>
+    </section>
+    <section id="set-audio" tabindex="-1" aria-labelledby="set-audio-h">
+      <h2 id="set-audio-h">Audio</h2>
+      <div class="setting">
+        <label title="Send this browser's microphone to the host, which plays it into its virtual cable (CABLE Input unless started with --mic-device). Games pick CABLE Output as their mic."><input type="checkbox" id="mic" aria-describedby="mic-note"> Mic</label>
+        <p id="mic-note" class="note">Sends this device's microphone to the PC, which needs a virtual audio cable.</p>
+      </div>
+      <div class="setting">
+        <label title="Game audio bitrate. Higher is closer to the original; 192 kb/s and up is hard to tell apart from it.">Audio bitrate <select id="audio-kbps" aria-describedby="audio-kbps-note"></select></label>
+        <p id="audio-kbps-note" class="note">Higher sounds better. Host setting uses the PC's choice.</p>
+      </div>
+      <div class="setting">
+        <label title="Longer frames sound better at the same bitrate; 10 ms reaches you 10 ms sooner.">Audio frame <select id="audio-frame" aria-describedby="audio-frame-note"></select></label>
+        <p id="audio-frame-note" class="note">Length of each piece of sound: shorter means less delay.</p>
+      </div>
+    </section>
+    <section id="set-controls" tabindex="-1" aria-labelledby="set-controls-h">
+      <h2 id="set-controls-h">Controls</h2>
+      <div class="setting">
+        <label>Mouse
+          <select id="mouse-mode" aria-describedby="mouse-mode-note">
+            <option value="relative">Game (relative)</option>
+            <option value="absolute">Desktop (absolute)</option>
+          </select>
+        </label>
+        <p id="mouse-mode-note" class="note">Game: your movements push the PC's pointer, as games expect. Desktop: it goes where you point or touch.</p>
+      </div>
+      <div class="setting">
+        <label title="Share copied text with the host, both ways, while connected. Off here, or off on the host (--no-clipboard), and nothing is shared."><input type="checkbox" id="clip-enabled" aria-describedby="clip-enabled-note"> Share clipboard</label>
+        <p id="clip-enabled-note" class="note">Copy text on one device, paste it on the other.</p>
+      </div>
+      <p class="hint note shortcuts">Shortcuts, Ctrl+Alt+Shift with: 1–9 display · S stats · L stats level · F fullscreen · M mouse mode · Q release mouse · E send Esc</p>
+    </section>
+    <section id="set-stats" tabindex="-1" aria-labelledby="set-stats-h">
+      <h2 id="set-stats-h">Stats</h2>
+      <div class="setting">
+        <button id="stats-toggle" type="button" aria-pressed="false" aria-describedby="stats-toggle-note">Show stats</button>
+        <p id="stats-toggle-note" class="note">Connection and picture figures, shown over the stream.</p>
+      </div>
+      <div class="setting">
+        <label title="Essential: warnings (reduced resolution or bitrate, slow or lossy connection, TCP fallback, dropped frames) and the key figures. Detailed: every browser and host figure. Debug: adds totals, the connection route and raw host stats.">Stats level <select id="stats-level" aria-describedby="stats-level-note"></select></label>
+        <p id="stats-level-note" class="note">Essential: warnings and key figures. The others add more.</p>
+      </div>
+    </section>
+    <section id="set-host" tabindex="-1" aria-labelledby="set-host-h">
+      <h2 id="set-host-h">Host</h2>
+      <div class="setting">
+        <label title="Connect as soon as the page opens, when this browser is already paired. Applies to the home-screen icon too."><input type="checkbox" id="autoconnect" aria-describedby="autoconnect-note"> Connect automatically</label>
+        <p id="autoconnect-note" class="note">Connects as soon as this page opens.</p>
+      </div>
+      <div class="setting">
+        <button id="update-host" type="button" disabled aria-describedby="update-host-note" title="Updates the host to the latest main and restarts it (scripts\update.ps1 on the host). Needs the tray app's &quot;let the browser update and restart this host&quot; setting.">Update host</button>
+        <p id="update-host-note" class="note">Installs the newest web-stream on the PC and restarts it. The PC must allow it.</p>
+        <button id="diag-save" type="button" hidden aria-describedby="diag-save-note" title="Temporary: the browser side of a WS_DIAG run (page opened with ?diag)">Save diag log</button>
+        <p id="diag-save-note" class="note">Downloads a troubleshooting log.</p>
+      </div>
+      <div class="setting">
+        <button id="unpair" type="button" hidden aria-describedby="unpair-note">Unpair this browser</button>
+        <p id="unpair-note" class="note">You will need a new code to connect again.</p>
+        <button id="reset-settings" type="button" aria-describedby="reset-settings-note" title="Put every setting on this page back to its default. The host and the pairing are untouched.">Reset to defaults</button>
+        <p id="reset-settings-note" class="note">Restores these settings, except Share clipboard. You stay paired.</p>
+      </div>
+      <p id="version" class="note" hidden></p>
+    </section>
   </div>
 </header>
 <form id="pair" hidden>

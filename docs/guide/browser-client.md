@@ -22,10 +22,10 @@ Connected, the toolbar holds **Connect/Disconnect** and the status, then:
 a **display** switch (only when the host has two or more displays), **Mouse**
 (Game / Desktop; Trackpad / Direct on a touch screen), **Mic** (on/off),
 **Ctrl+Alt+Del**, **Files** (only when files are offered or accepted),
-**Fullscreen** and **Settings ▾**. Settings is one flat dropdown of the
-things you change now and then; everything you set once is under its folded
-**Advanced** section (remembered). Click outside the dropdown or press Esc
-to close it.
+**Fullscreen** and **Settings ▾**. Settings is one scrolling dropdown with
+the sections **Display**, **Video**, **Audio**, **Controls**, **Stats** and
+**Host**; the row at its top jumps to each. Click outside the dropdown or
+press Esc to close it.
 
 ## Mouse and keyboard
 
@@ -56,7 +56,7 @@ All hotkeys are **Ctrl+Alt+Shift** plus:
 
 ## Stream settings
 
-Settings are remembered in this browser. **Reset to defaults** (Advanced)
+Settings are remembered in this browser. **Reset to defaults** (under Host)
 puts them all back. The host adapts the stream to the connection; these
 choices are the limits and the preference it works within.
 
@@ -79,8 +79,9 @@ In Settings:
 - **Max FPS:** the highest frame rate to ask for.
 - **Second monitor** streams another host display next to the first, each
   at its own full detail, as a second video. It needs about as much
-  bandwidth again. *Pop out* moves it to a window of its own, which you can
-  put on another screen of yours (double-click it for fullscreen; the
+  bandwidth again. *Pop out* (shown when the host has two or more displays)
+  moves it to a window of its own, turning it on first if it is off; you can
+  put that window on another screen of yours (double-click it for fullscreen; the
   browser may ask you to allow pop-ups first). Mouse, wheel and keys work in
   both. With *Mouse: Desktop*, moving across from one video to the other
   crosses between the host's monitors; in Game mode the host pointer simply
@@ -92,7 +93,7 @@ In Settings:
   [Microphone](audio-and-gamepads.md#microphone)).
 - **Show stats** toggles the overlay.
 
-In Advanced:
+Also in Settings:
 
 - **Codec:** *Auto* (the default) lets the host pick a codec its GPU encodes
   and this device decodes well, preferring hardware decoding; the menu shows

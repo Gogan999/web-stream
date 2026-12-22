@@ -26,6 +26,9 @@ sha2 = "0.10"
 [dev-dependencies]
 ws-input.workspace = true
 tempfile = "3"
+# egui_kittest turns on egui's accesskit, which egui-winit only builds with its own feature on.
+eframe = { version = "0.32", default-features = false, features = ["accesskit"] }
+egui_kittest = "0.32"
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.21"

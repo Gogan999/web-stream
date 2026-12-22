@@ -10,8 +10,10 @@ mod qr;
 #[cfg(windows)]
 mod service_watch;
 mod settings;
+mod settings_ui;
 mod setup;
 mod update_check;
+mod update_ui;
 mod upnp;
 #[cfg(windows)]
 mod win;

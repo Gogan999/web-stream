@@ -41,6 +41,10 @@ The window has six tabs.
   browser's.
 - **Activity:** recent events.
 
+If Windows has turned the monitors off after its idle timeout, a connecting
+browser wakes them, and video starts once they are back (up to about 10
+seconds). It does not wake a PC that is asleep. Linux does not wake monitors.
+
 The other tabs hold the [settings](#settings). **Network** also has the port
 test and shows the Cloudflare Tunnel and UPnP state, and **System** also has
 [updates](#updating) and the [Windows service](windows-service.md), which

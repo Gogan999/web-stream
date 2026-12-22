@@ -1,11 +1,13 @@
-//! The OS-specific pieces: input injection, game audio capture and the virtual mic; with
-//! [`use_synthetic_audio`], a beep for game audio and a level meter for the mic.
+//! The OS-specific pieces: input injection, game audio capture, the virtual mic and waking the
+//! monitors; with [`use_synthetic_audio`], a beep for game audio and a level meter for the mic.
 
 use tokio::sync::mpsc;
 use ws_audio::{LoopbackConfig, MicConfig, MicReceiver};
 use ws_input::DisplayRect;
 use ws_input::cursor::CursorState;
 use ws_proto::{AudioPacket, HostControl};
+
+use crate::wake::DisplayState;
 
 /// Synthetic game audio and mic, for test hosts.
 #[cfg(not(windows))]
@@ -25,10 +27,109 @@ fn synthetic() -> bool {
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use std::ffi::c_void;
+    use std::sync::Once;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
+    use windows::Win32::System::Power::{
+        DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, ES_DISPLAY_REQUIRED, POWERBROADCAST_SETTING,
+        PowerSettingRegisterNotification, SetThreadExecutionState,
+    };
+    use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
+    use windows::Win32::UI::WindowsAndMessaging::{DEVICE_NOTIFY_CALLBACK, PBT_POWERSETTINGCHANGE};
+    use ws_input::InputSink;
 
     pub type Sink = ws_input::WindowsInput;
     pub type Loopback = ws_audio::LoopbackCapture;
     pub type Mic = ws_audio::MicPlayback;
+
+    /// The console display state; `u32::MAX` until Windows has said.
+    static DISPLAY_STATE: AtomicU32 = AtomicU32::new(u32::MAX);
+
+    unsafe extern "system" fn power_setting(
+        _context: *const c_void,
+        kind: u32,
+        setting: *const c_void,
+    ) -> u32 {
+        if kind != PBT_POWERSETTINGCHANGE || setting.is_null() {
+            return 0;
+        }
+        let setting = setting.cast::<POWERBROADCAST_SETTING>();
+        // SAFETY: for this event Windows passes a POWERBROADCAST_SETTING.
+        let (guid, len) = unsafe { ((*setting).PowerSetting, (*setting).DataLength) };
+        if guid == GUID_CONSOLE_DISPLAY_STATE && len as usize >= size_of::<u32>() {
+            // SAFETY: `Data` starts `len` bytes of value, read without assuming alignment.
+            let value =
+                unsafe { std::ptr::read_unaligned((&raw const (*setting).Data).cast::<u32>()) };
+            DISPLAY_STATE.store(value, Ordering::Relaxed);
+        }
+        0
+    }
+
+    /// Starts following the display state, once per process.
+    pub fn watch_display_state() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            // Never unregistered, so never freed.
+            let params = Box::leak(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+                Callback: Some(power_setting),
+                Context: std::ptr::null_mut(),
+            }));
+            let mut registration = std::ptr::null_mut();
+            // SAFETY: `params` lives as long as the process and the other pointers for the call.
+            let result = unsafe {
+                PowerSettingRegisterNotification(
+                    &GUID_CONSOLE_DISPLAY_STATE,
+                    DEVICE_NOTIFY_CALLBACK,
+                    HANDLE((&raw mut *params).cast()),
+                    &mut registration,
+                )
+            };
+            if result != ERROR_SUCCESS {
+                tracing::warn!(
+                    error = result.0,
+                    "can't tell whether the monitors are on; waking them for every connection"
+                );
+            }
+        });
+    }
+
+    /// `None` when unknown.
+    pub fn display_state() -> Option<DisplayState> {
+        match DISPLAY_STATE.load(Ordering::Relaxed) {
+            0 => Some(DisplayState::Off),
+            1 => Some(DisplayState::On),
+            2 => Some(DisplayState::Dimmed),
+            _ => None,
+        }
+    }
+
+    /// Moves the pointer 1 px and back, which turns the monitors on.
+    pub fn wake_displays() {
+        // A thread of its own: following the input desktop (lock screen) moves the thread.
+        let nudge = std::thread::Builder::new()
+            .name("ws-wake".into())
+            .spawn(|| {
+                ws_desktop::follow_input_desktop();
+                let mut input = ws_input::WindowsInput::new(|_| {});
+                for dx in [1, -1] {
+                    if let Err(e) = input.mouse_move(dx, 0) {
+                        tracing::warn!("waking the monitors: {e}");
+                    }
+                }
+                // SAFETY: no pointers. Without ES_CONTINUOUS it only resets the idle timer.
+                unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED) };
+            });
+        match nudge {
+            Ok(thread) => {
+                if thread.join().is_err() {
+                    tracing::warn!("waking the monitors panicked");
+                }
+            }
+            Err(e) => tracing::warn!("waking the monitors: {e}"),
+        }
+    }
 
     pub fn input_sink(rumble: impl Fn(HostControl) + Send + Sync + 'static) -> Sink {
         ws_input::WindowsInput::new(rumble)
@@ -99,6 +200,15 @@ mod imp {
 
     /// How long the box around all displays is trusted.
     const DESKTOP_TTL: Duration = Duration::from_secs(5);
+
+    /// Monitors are only woken on Windows.
+    pub fn watch_display_state() {}
+
+    pub fn display_state() -> Option<DisplayState> {
+        Some(DisplayState::On)
+    }
+
+    pub fn wake_displays() {}
 
     pub fn input_sink(rumble: impl Fn(HostControl) + Send + Sync + 'static) -> Sink {
         crate::sas::install(ws_input::send_ctrl_alt_del);
@@ -346,6 +456,15 @@ mod imp {
 
     pub struct Loopback(BeepSource);
     pub struct Mic(#[allow(dead_code)] MicMeter);
+
+    /// Monitors are only woken on Windows.
+    pub fn watch_display_state() {}
+
+    pub fn display_state() -> Option<DisplayState> {
+        Some(DisplayState::On)
+    }
+
+    pub fn wake_displays() {}
 
     pub fn input_sink(_rumble: impl Fn(HostControl) + Send + Sync + 'static) -> Sink {
         Sink

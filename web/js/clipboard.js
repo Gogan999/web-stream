@@ -7,7 +7,7 @@ const byteLength = (s) => new TextEncoder().encode(s).length;
 
 export class ClipboardSync {
   constructor({ sendControl, onChange = () => {}, notify = () => {}, nav = globalThis.navigator,
-    doc = globalThis.document, storage = globalThis.localStorage, ackTimeoutMs = 300 } = {}) {
+    doc = globalThis.document, storage = globalThis.localStorage, ackTimeoutMs = 300, lateAnswerMs = 3000 } = {}) {
     this.sendControl = sendControl;
     this.onChange = onChange;
     this.notify = notify;
@@ -15,12 +15,13 @@ export class ClipboardSync {
     this.doc = doc;
     this.storage = storage;
     this.ackTimeoutMs = ackTimeoutMs;
+    this.lateAnswerMs = lateAnswerMs;
     this.available = false;
     this.enabled = this.loadPref();
     this.pending = null;
     this.lastSynced = null;
     this.sending = null; // { text, done } until the host answers
-    this.waiters = [];
+    this.waiters = []; // one per setClipboard not yet answered, oldest first
     this.permission = null;
     this.watchPermission();
   }
@@ -73,12 +74,24 @@ export class ClipboardSync {
       case 'clipboardSet': {
         const w = this.waiters.shift();
         if (w) { clearTimeout(w.timer); w.resolve(msg.ok !== false); }
+        // A late answer also says the host has a resend of the same text.
+        const next = this.waiters[0];
+        if (w?.settled && msg.ok !== false && next && !next.settled && next.text === w.text) this.settleEarly(next, true);
         if (msg.ok === false) this.notify('The host could not set its clipboard');
         return true;
       }
       default:
         return false;
     }
+  }
+
+  // Gives a waiter its result but leaves it queued, so that its own answer, if late, is not taken
+  // for a later one's. The host drops an answer it has no room for, so not for ever.
+  settleEarly(waiter, ok) {
+    clearTimeout(waiter.timer);
+    waiter.settled = true;
+    waiter.resolve(ok);
+    waiter.timer = setTimeout(() => this.waiters.splice(this.waiters.indexOf(waiter), 1), this.lateAnswerMs);
   }
 
   // The host's clipboard changed: put it on this one if the browser allows, else keep it for a tap.
@@ -146,12 +159,8 @@ export class ClipboardSync {
     this.lastSynced = text;
     this.pending = null;
     const done = new Promise((resolve) => {
-      const waiter = { resolve, timer: 0 };
-      waiter.timer = setTimeout(() => {
-        const i = this.waiters.indexOf(waiter);
-        if (i >= 0) this.waiters.splice(i, 1);
-        resolve(false);
-      }, this.ackTimeoutMs);
+      const waiter = { text, resolve, timer: 0, settled: false };
+      waiter.timer = setTimeout(() => this.settleEarly(waiter, false), this.ackTimeoutMs);
       this.waiters.push(waiter);
       this.sendControl({ type: 'setClipboard', text });
     });

@@ -124,6 +124,10 @@
     </section>
     <section id="set-controls" tabindex="-1" aria-labelledby="set-controls-h">
       <h2 id="set-controls-h">Controls</h2>
+      <div id="gestures" class="setting">
+        <p id="gesture-head" class="note">Touch gestures</p>
+        <dl id="gesture-list" class="gestures"></dl>
+      </div>
       <div class="setting">
         <label>Mouse
           <select id="mouse-mode" aria-describedby="mouse-mode-note">
@@ -216,6 +220,10 @@
     <img id="cursor2" alt="" hidden>
   </div>
   <pre id="stats" hidden></pre>
+  <div id="gesture-card" role="region" aria-labelledby="gesture-title" hidden>
+    <div class="head"><b id="gesture-title">Touch gestures</b><button id="gesture-ok" type="button">Got it</button></div>
+    <dl id="gesture-rows" class="gestures"></dl>
+  </div>
   <div id="scrim"></div>
   <button id="fs-settings" type="button" aria-expanded="false" aria-controls="more" title="Settings (Ctrl+Alt+Shift+O)" hidden>Settings</button>
   <div id="touchbar">

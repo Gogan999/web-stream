@@ -206,24 +206,21 @@ for (const { name, context, fake, fullscreen } of MODES) {
     assert.deepEqual(await said(client), []);
     assert.equal(await client.isVisible('#stage-connect'), false);
 
-    // Live, a press on the stream reaches the host as before. Desktop fullscreen is left out: the
-    // mouse cannot leave the stage and come back, which is how Desktop mode picks it up.
-    if (!fullscreen) {
-      await clearSent();
-      const video = await client.locator('#video').boundingBox();
-      const [x, y] = [video.x + video.width / 2, video.y + video.height / 2];
-      if (touch) await client.touchscreen.tap(x, y);
-      else {
-        await client.evaluate(() => {
-          const mode = document.getElementById('mouse-mode');
-          mode.value = 'absolute';
-          mode.dispatchEvent(new Event('change'));
-        });
-        await client.mouse.move(1, 1);
-        await client.mouse.click(x, y);
-      }
-      await host.waitForFunction(() => window.mockLog.some((e) => e.type === 'mouse-button'));
+    // Live, a press on the stream reaches the host as before.
+    await clearSent();
+    const video = await client.locator('#video').boundingBox();
+    const [x, y] = [video.x + video.width / 2, video.y + video.height / 2];
+    if (touch) await client.touchscreen.tap(x, y);
+    else {
+      await client.evaluate(() => {
+        const mode = document.getElementById('mouse-mode');
+        mode.value = 'absolute';
+        mode.dispatchEvent(new Event('change'));
+      });
+      await client.mouse.move(1, 1);
+      await client.mouse.click(x, y);
     }
+    await host.waitForFunction(() => window.mockLog.some((e) => e.type === 'mouse-button'));
 
     // The PC goes away: unreachable, told apart from unpaired.
     await disconnect();
@@ -289,6 +286,40 @@ for (const { name, context } of [MODES[0], MODES[2]]) {
     assert.equal(await client.isVisible('#stage-connect'), false);
     assert.deepEqual(await said(client), []);
     if (touch) assert.equal(await client.isEnabled('#keys-toggle'), true);
+    assert.deepEqual(errors, []);
+  });
+}
+
+// Desktop mouse mode, the pointer resting where the stage's button was: no mouseenter comes.
+for (const { name, fullscreen } of MODES.slice(2)) {
+  test(`${name}: a click works straight after connecting and reconnecting, the pointer never leaving`, { timeout: 90000 }, async (t) => {
+    const { host, client, errors } = await start(t, DESKTOP);
+    await client.addInitScript(() => localStorage.setItem('ws-stream-settings', JSON.stringify({ mouseMode: 'absolute' })));
+    await client.reload();
+    await client.waitForSelector('#pair:not([hidden])');
+    await pair(host, client);
+    await live(client);
+    assert.equal(await client.inputValue('#mouse-mode'), 'absolute');
+    if (fullscreen) {
+      await client.click('#fullscreen');
+      await client.waitForFunction(() => document.body.classList.contains('immersive'));
+    }
+    const clicks = async (what) => {
+      await host.evaluate(() => { window.mockLog.length = 0; });
+      await client.mouse.down();
+      await client.mouse.up();
+      await host.waitForFunction(() => window.mockLog.some((e) => e.type === 'mouse-button' && !e.down), null, { timeout: 5000 })
+        .catch(() => assert.fail(`${what}: no click reached the host`));
+    };
+    for (const what of ['connecting', 'reconnecting']) {
+      await client.evaluate(() => document.getElementById('connect').click());
+      await titled(client, '^Not connected$');
+      const button = await client.locator('#connect-big').boundingBox();
+      await client.mouse.click(button.x + button.width / 2, button.y + button.height / 2);
+      await live(client);
+      await host.waitForFunction(() => window.mockLog.some((e) => e.ev === 'handoff'));
+      await clicks(what);
+    }
     assert.deepEqual(errors, []);
   });
 }
@@ -465,5 +496,33 @@ test('pair form: the next step is marked, and disabled buttons look it', { timeo
   await client.waitForFunction(() => /^Can't reach the PC\./.test(document.getElementById('pair-msg').textContent));
   // Disabled controls elsewhere get the same treatment.
   assert.equal(await client.evaluate(() => getComputedStyle(document.getElementById('display')).opacity), '0.4');
+  assert.deepEqual(errors, []);
+});
+
+test('phone: with a saved PC to show, "Host unreachable" stays on the toolbar', { timeout: 90000 }, async (t) => {
+  const { client, errors } = await start(t, PHONE);
+  await client.addInitScript(() => {
+    localStorage.setItem('ws-hosts', JSON.stringify([{ id: 'other', origin: 'https://10.0.0.2:8443', token: 'x', name: 'OTHER' }]));
+    localStorage.setItem('ws-stream-settings', JSON.stringify({ autoconnect: false }));
+  });
+  await client.route('**/api/session', (route) => route.abort());
+  await client.reload();
+  await client.waitForFunction(() => document.getElementById('status').textContent === 'Host unreachable');
+  assert.equal(await client.isVisible('#status'), true);
+  assert.deepEqual(errors, []);
+});
+
+test('a failure keeps its own detail when the toolbar says something later', { timeout: 90000 }, async (t) => {
+  const { host, client, errors } = await start(t, DESKTOP);
+  client.on('dialog', (d) => d.accept());
+  await pair(host, client);
+  await live(client);
+  await host.waitForFunction(() => window.__control?.readyState === 'open');
+  await host.evaluate(() => window.__control.send(JSON.stringify({ type: 'bye', reason: 'replaced' })));
+  await titled(client, 'Another browser');
+  await client.click('#more-toggle');
+  await client.click('#reset-settings');
+  await client.waitForFunction(() => document.getElementById('status').textContent === 'Settings reset to defaults');
+  assert.match(await client.textContent('#stage-raw'), /^Disconnected: /);
   assert.deepEqual(errors, []);
 });

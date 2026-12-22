@@ -64,3 +64,15 @@ test('nothing is active while page UI blocks input, even with the pointer on the
   blocked = true;
   assert.equal(ic.active, false);
 });
+
+test('the auto-repeat of an Esc whose press was not the host\'s stays here', () => {
+  const sent = [];
+  const ic = new InputCapture({ session: { sendInput: (_, buf) => sent.push(buf) }, video: {}, stage: {} });
+  Object.defineProperty(ic, 'active', { get: () => true });
+  const esc = (repeat) => ({ code: 'Escape', key: 'Escape', repeat, preventDefault() {}, stopPropagation() {} });
+  ic.onKey(esc(true), true);
+  assert.equal(sent.length, 0);
+  ic.onKey(esc(false), true);
+  ic.onKey(esc(true), true);
+  assert.equal(sent.length, 2, 'a held Esc pressed on the stream repeats');
+});

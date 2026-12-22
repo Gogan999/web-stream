@@ -49,6 +49,10 @@ body.more-open #more, body.files-open #files { display: block; }
 #more label > select { flex: 0 1 170px; min-width: 170px; max-width: 100%; margin-left: auto; }
 #more .setting > button { align-self: flex-start; }
 .hint { color: #a8a8a8; margin: 0; }
+.gestures { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 0; font-size: 12px; line-height: 1.35; }
+.gestures dt { color: #eee; }
+.gestures dd { margin: 0; color: #aaa; }
+body:not(.touch) #gestures { display: none; }
 #files { width: 360px; }
 
 /* No live picture: what is going on and the one next step, in the middle of the stage. */
@@ -140,10 +144,22 @@ body.touch #fullscreen { display: none; }
 /* A page the user has zoomed takes its pinch and pans back everywhere, to get out again. */
 body.page-zoomed :is(#view, #video, #video2, #touchbar, #keys, #keys .fkeys, #scrim) { touch-action: auto; }
 
+/* The first touch connection's gesture list: low on the stage, clear of the middle of the picture. */
+#gesture-card { position: absolute; z-index: 1; left: max(8px, var(--sal)); right: max(8px, var(--sar)); bottom: max(8px, var(--sab)); max-width: 320px; max-height: calc(100% / 3 - 8px); margin: 0 auto; overflow-y: auto; padding: 6px 10px 10px; background: rgba(27, 27, 27, .94); border: 1px solid #555; border-radius: 8px; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
+#gesture-card.more::after { content: 'Scroll for more ↓'; position: sticky; bottom: -10px; display: block; margin: 0 -10px -10px; padding: 3px; text-align: center; font-size: 12px; color: #8bb4ff; background: #1b1b1b; border-top: 1px solid #555; }
+#gesture-card .head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px; }
+#gesture-ok { font: 14px system-ui, sans-serif; color: #fff; background: #3d4f6b; border: 1px solid #5d7399; border-radius: 6px; min-width: 64px; min-height: 44px; }
+/* Held sideways the picture is as tall as the stage: to one side of it. */
+@media (max-height: 500px) {
+  #gesture-card { right: auto; width: 270px; max-height: calc(100% - 16px); margin: 0; }
+}
+
 /* Over the stream while a panel is open: a tap or click there closes the panel and goes no further.
    In fullscreen the Files panel is not shown, so nothing to close. */
 #scrim { display: none; position: absolute; inset: 0; z-index: 1; touch-action: none; -webkit-touch-callout: none; user-select: none; -webkit-user-select: none; }
 body.connected.more-open #scrim, body.connected.files-open:not(.immersive) #scrim { display: block; }
+/* Keys and Paste type on the host: with a panel open a tap on them only closes it. */
+body.connected.more-open :is(#keys, #touch-paste), body.connected.files-open:not(.immersive) :is(#keys, #touch-paste) { pointer-events: none; }
 
 /* Desktop fullscreen: shown near the top edge. Clear of a maximized host window's own buttons. */
 #fs-settings { position: absolute; z-index: 2; top: max(6px, var(--stage-top, 0px)); right: 160px; min-height: 36px; padding: 6px 14px; }

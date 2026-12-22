@@ -26,6 +26,8 @@ for (const { name, context, fullscreen, fake, panels } of MODES) {
     await host.goto(`${base}/dev/mock-host.html`);
     await host.waitForFunction(() => window.mockLog?.some((e) => e.ev === 'signaling-open'));
     const ctx = await browser.newContext(context);
+    // The first-connection gesture card would take the presses aimed at the stream under it.
+    await ctx.addInitScript(() => localStorage.setItem('ws-gestures-seen', '1'));
     const client = await ctx.newPage();
     const errors = [];
     client.on('pageerror', (e) => errors.push(e.message));

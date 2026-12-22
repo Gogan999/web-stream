@@ -1,0 +1,357 @@
+// Settings and Files hold the keyboard and mouse while open, close on Esc and hand focus back; and
+// the list of touch gestures, in Settings and on the first touch connection.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdir } from 'node:fs/promises';
+import { chromium } from 'playwright';
+import { startDevServer } from '../lib/dev-server.js';
+
+const ARGS = ['--autoplay-policy=no-user-gesture-required', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'];
+const DESKTOP = { viewport: { width: 1280, height: 720 } };
+const touchScreen = (width, height) => ({ viewport: { width, height }, isMobile: true, hasTouch: true });
+const PHONE = touchScreen(390, 844);
+const LANDSCAPE = touchScreen(844, 390);
+// Set to a directory to keep pictures of the gesture help.
+const SHOTS = process.env.HELP_SHOTS;
+
+async function start(t, context, { fake = false, init = null } = {}) {
+  const base = await startDevServer(t);
+  const browser = await chromium.launch({ args: ARGS });
+  t.after(() => browser.close());
+  const host = await (await browser.newContext()).newPage();
+  await host.goto(`${base}/dev/mock-host.html`);
+  await host.waitForFunction(() => window.mockLog?.some((e) => e.ev === 'signaling-open'));
+  const ctx = await browser.newContext(context);
+  const client = await ctx.newPage();
+  const errors = [];
+  client.on('pageerror', (e) => errors.push(e.message));
+  if (fake) await client.addInitScript(() => { Element.prototype.requestFullscreen = () => Promise.reject(new Error('iPhone')); });
+  if (init) await client.addInitScript(init);
+  await client.goto(`${base}/`);
+  await client.waitForSelector('#pair:not([hidden])');
+  await client.click('#pair-start');
+  await host.waitForFunction(() => window.mockPairingCode);
+  await client.fill('#pair-code', await host.evaluate(() => window.mockPairingCode));
+  await client.click('#pair-confirm');
+  await live(client);
+  await host.waitForFunction(() => window.mockLog.some((e) => e.ev === 'handoff'));
+  const press = (selector) => (context.hasTouch ? client.tap(selector) : client.click(selector));
+  const clear = () => host.evaluate(() => { window.mockLog.length = 0; });
+  // What reached the host, apart from letting go of everything.
+  const sent = async () => (await host.evaluate(() => window.mockLog)).filter((e) => e.ev === 'input' && e.type !== 'release-all');
+  return { host, client, errors, press, clear, sent };
+}
+
+const live = (client) => client.waitForFunction(() => document.getElementById('stage-connect').hidden
+  && document.getElementById('video').videoWidth > 0, null, { timeout: 20000 });
+const focused = (client) => client.evaluate(() => document.activeElement.id || document.activeElement.tagName);
+const isOpen = (client, panel) => client.evaluate((c) => document.body.classList.contains(c), `${panel}-open`);
+const share = async (host, client) => {
+  await host.evaluate(() => window.mockShareFile(1, 'note.txt', 'hi'));
+  await client.waitForSelector('#files-toggle:not([hidden])', { state: 'attached' });
+};
+const enterFullscreen = async (client, press, button) => {
+  await press(button);
+  await client.waitForFunction(() => document.body.classList.contains('immersive'));
+};
+
+// Keys, Tab and Esc with a panel open: Tab walks its controls, Esc closes it, the host hears nothing.
+async function panelKeys({ client, clear, sent }, panel, where) {
+  await client.waitForTimeout(200);
+  await clear();
+  await client.keyboard.press('a');
+  const seen = new Set();
+  for (let i = 0; i < 3; i++) {
+    await client.keyboard.press('Tab');
+    assert.equal(await client.evaluate((id) => document.getElementById(id).contains(document.activeElement), panel), true, `${where}: Tab ${i + 1} is at ${await focused(client)}`);
+    seen.add(await client.evaluate(() => document.activeElement.outerHTML));
+  }
+  if (panel === 'more') assert.equal(seen.size, 3, `${where}: Tab does not move`);
+  // Both ways round.
+  const ends = await client.evaluate((id) => {
+    const controls = [...document.getElementById(id).querySelectorAll('button, select, input')]
+      .filter((el) => !el.disabled && el.getClientRects().length);
+    controls.forEach((el, i) => { el.dataset.end = i === 0 ? 'first' : i === controls.length - 1 ? 'last' : ''; });
+    controls[0].focus();
+    return controls.length;
+  }, panel);
+  const end = () => client.evaluate(() => document.activeElement.dataset.end);
+  await client.keyboard.press('Shift+Tab');
+  assert.equal(await end(), ends > 1 ? 'last' : 'first', `${where}: Shift+Tab from the first`);
+  await client.keyboard.press('Tab');
+  assert.equal(await end(), 'first', `${where}: Tab from the last`);
+  await client.keyboard.press('Escape');
+  assert.equal(await isOpen(client, panel), false, `${where}: Esc`);
+  await client.waitForTimeout(300);
+  assert.deepEqual(await sent(), [], where);
+}
+
+// With no panel open a key reaches the host.
+async function keyArrives({ host, client, clear }) {
+  await clear();
+  await client.keyboard.press('b');
+  await host.waitForFunction(() => window.mockLog.some((e) => e.type === 'key'));
+}
+
+test('desktop: Settings and Files hold the keys, close on Esc and give focus back', { timeout: 120000 }, async (t) => {
+  const page = await start(t, DESKTOP);
+  const { host, client, errors } = page;
+  await share(host, client);
+  await client.evaluate(() => {
+    const mode = document.getElementById('mouse-mode');
+    mode.value = 'absolute';
+    mode.dispatchEvent(new Event('change'));
+  });
+  // The pointer rests on the stream, so the keys are the host's until a panel takes them.
+  const restOnStage = () => client.mouse.move(200, 500);
+  for (const [panel, toggle] of [['more', 'more-toggle'], ['files', 'files-toggle']]) {
+    await client.click(`#${toggle}`);
+    await restOnStage();
+    await panelKeys(page, panel, panel);
+    assert.equal(await focused(client), toggle, `${panel}: after Esc`);
+    await client.click(`#${toggle}`);
+    await client.click(`#${toggle}`);
+    assert.equal(await isOpen(client, panel), false);
+    assert.equal(await focused(client), toggle, `${panel}: after its button`);
+  }
+  // Opened by the hotkey there is no opener: the stage.
+  await restOnStage();
+  await client.keyboard.press('Control+Alt+Shift+KeyO');
+  await panelKeys(page, 'more', 'hotkey');
+  assert.equal(await focused(client), 'stage');
+  await restOnStage();
+  await keyArrives(page);
+
+  // Fullscreen: Files is not part of it, so it closes and holds nothing.
+  await client.click('#files-toggle');
+  await client.keyboard.press('Control+Alt+Shift+KeyF');
+  await client.waitForFunction(() => document.body.classList.contains('immersive'));
+  assert.equal(await isOpen(client, 'files'), false);
+  await restOnStage();
+  await keyArrives(page);
+  await client.mouse.move(600, 10);
+  await client.click('#fs-settings');
+  // The pointer rests where the button is while Esc closes the panel.
+  const button = await client.locator('#fs-settings').boundingBox();
+  await client.mouse.move(button.x + button.width / 2, button.y + button.height / 2);
+  await panelKeys(page, 'more', 'fullscreen');
+  assert.equal(await client.isVisible('#fs-settings'), false);
+  assert.equal(await focused(client), 'stage');
+  await page.clear();
+  await client.mouse.down();
+  await client.mouse.up();
+  await host.waitForFunction(() => window.mockLog.some((e) => e.type === 'mouse-button' && !e.down), null, { timeout: 5000 });
+  assert.deepEqual(errors, []);
+});
+
+const TOUCH = [
+  { name: 'phone', context: PHONE },
+  { name: 'phone sideways', context: LANDSCAPE },
+  { name: 'iPhone fill-window', context: PHONE, fake: true, fullscreen: true },
+  { name: 'Android fullscreen', context: LANDSCAPE, fullscreen: true },
+];
+for (const { name, context, fake, fullscreen } of TOUCH) {
+  test(`${name}: after touches and the keyboard, Esc closes the panel and the host hears nothing`, { timeout: 120000 }, async (t) => {
+    const page = await start(t, context, { fake });
+    const { host, client, errors, press } = page;
+    await share(host, client);
+    await press('#gesture-ok');
+    if (fullscreen) await enterFullscreen(client, press, '#touch-fullscreen');
+    const panels = [['more', fullscreen ? 'touch-settings' : 'more-toggle'], ...(fullscreen ? [] : [['files', 'files-toggle']])];
+    const { width, height } = context.viewport;
+    for (const [panel, toggle] of panels) {
+      await client.touchscreen.tap(width / 2, height / 2);
+      await press('#kbd-toggle');
+      assert.equal(await focused(client), 'kbd-input');
+      await press(`#${toggle}`);
+      await panelKeys(page, panel, `${name} ${panel}`);
+      assert.equal(await focused(client), toggle);
+      await press(`#${toggle}`);
+      await press(`#${toggle}`);
+      assert.equal(await isOpen(client, panel), false);
+      assert.equal(await focused(client), toggle);
+
+      // A tap on the stream beside the panel closes it and brings up no keyboard.
+      await press(`#${toggle}`);
+      await client.touchscreen.tap(3, height - 40);
+      await client.waitForSelector(`#${panel}`, { state: 'hidden' });
+      assert.notEqual(await focused(client), 'kbd-input');
+    }
+    assert.deepEqual(errors, []);
+  });
+}
+
+// Keys and Paste type on the host. Where a panel leaves them in sight, a tap only closes it.
+const TYPING = [
+  { name: 'phone sideways', context: LANDSCAPE },
+  { name: 'tablet', context: touchScreen(768, 1024) },
+  { name: 'Android fullscreen', context: LANDSCAPE, fullscreen: true },
+  { name: 'iPhone fill-window', context: touchScreen(768, 1024), fake: true, fullscreen: true },
+];
+for (const { name, context, fake, fullscreen } of TYPING) {
+  test(`${name}: with a panel open, a tap on a key or Paste only closes it`, { timeout: 120000 }, async (t) => {
+    const { host, client, errors, press, clear, sent } = await start(t, context, { fake });
+    await client.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    await share(host, client);
+    await press('#gesture-ok');
+    if (fullscreen) await enterFullscreen(client, press, '#touch-fullscreen');
+    await press('#keys-toggle');
+    // The middle of each key, and of Paste, that no panel covers.
+    const exposed = () => client.evaluate(() => [...document.querySelectorAll('#keys button[data-key^="Arrow"], #keys button[data-key^="F"], #keys button[data-key="Escape"], #touch-paste')]
+      .filter((el) => el.getClientRects().length)
+      .map((el) => {
+        const b = el.getBoundingClientRect();
+        const x = b.left + b.width / 2;
+        const y = b.top + b.height / 2;
+        const top = document.elementFromPoint(x, y);
+        return { paste: el.id === 'touch-paste', x, y, covered: !!top.closest('#bar, .panel') };
+      })
+      .filter((p) => !p.covered));
+    const tried = { key: 0, paste: 0 };
+    for (const [panel, toggle] of [['more', fullscreen ? '#touch-settings' : '#more-toggle'], ...(fullscreen ? [] : [['files', '#files-toggle']])]) {
+      for (const kind of ['key', 'paste']) {
+        await client.evaluate(() => navigator.clipboard.writeText(`for ${Math.random()}`));
+        await press(toggle);
+        const target = (await exposed()).find((p) => p.paste === (kind === 'paste'));
+        if (!target) {
+          await press(toggle);
+          continue;
+        }
+        const where = `${name} ${panel} ${kind}`;
+        await client.waitForTimeout(200);
+        await clear();
+        await client.touchscreen.tap(target.x, target.y);
+        await client.waitForSelector(`#${panel}`, { state: 'hidden', timeout: 3000 });
+        await client.waitForTimeout(600);
+        assert.deepEqual(await sent(), [], where);
+        // With the panel gone the same tap types.
+        await client.touchscreen.tap(target.x, target.y);
+        await host.waitForFunction(() => window.mockLog.some((e) => e.type === 'key' && !e.down), null, { timeout: 5000 })
+          .catch(() => assert.fail(`${where}: the next tap sent nothing`));
+        tried[kind]++;
+      }
+    }
+    assert.ok(tried.key > 0, `${name}: no key was in sight`);
+    if (fullscreen) assert.ok(tried.paste > 0, `${name}: Paste was not in sight`);
+    t.diagnostic(`tried ${JSON.stringify(tried)}`);
+    assert.deepEqual(errors, []);
+  });
+}
+
+test('a first touch on a connected hybrid device brings up the card', { timeout: 90000 }, async (t) => {
+  // A touch screen whose main pointer is a mouse.
+  const init = () => {
+    const match = window.matchMedia.bind(window);
+    window.matchMedia = (q) => (q === '(pointer: coarse)' ? { matches: false } : match(q));
+  };
+  const { client, errors } = await start(t, { viewport: { width: 1280, height: 720 }, hasTouch: true }, { init });
+  assert.equal(await client.isVisible(card), false);
+  await client.touchscreen.tap(400, 300);
+  await client.waitForSelector(card, { timeout: 3000 });
+  assert.deepEqual(errors, []);
+});
+
+const card = '#gesture-card';
+const rows = (client, list) => client.$$eval(`#${list} dt`, (els) => els.map((el) => el.textContent));
+// The card is inside the window and leaves the middle third of the stage clear. On the smallest
+// phones it scrolls to fit under that.
+async function cardIsClear(client, where, scrolls = false) {
+  const bad = await client.evaluate(() => {
+    const c = document.getElementById('gesture-card').getBoundingClientRect();
+    const s = document.getElementById('stage').getBoundingClientRect();
+    const over = c.left < s.left + s.width * 2 / 3 && c.right > s.left + s.width / 3
+      && c.top < s.top + s.height * 2 / 3 && c.bottom > s.top + s.height / 3;
+    const out = c.left < 0 || c.top < 0 || c.right > innerWidth || c.bottom > innerHeight;
+    const el = document.getElementById('gesture-card');
+    return { over, out, scrolls: el.scrollHeight > el.clientHeight + 1 };
+  });
+  assert.deepEqual(bad, { over: false, out: false, scrolls }, where);
+}
+const shot = async (client, name) => {
+  if (!SHOTS) return;
+  await mkdir(SHOTS, { recursive: true });
+  await client.screenshot({ path: `${SHOTS}/${name}.png` });
+};
+
+for (const { name, context, fake, fullscreen } of [...TOUCH, { name: 'tablet', context: touchScreen(768, 1024) }, { name: 'small phone', context: touchScreen(320, 568) }]) {
+  test(`${name}: the gestures show once, and stay two taps away`, { timeout: 120000 }, async (t) => {
+    const { host, client, errors, press, clear, sent } = await start(t, context, { fake });
+    const file = name.replaceAll(' ', '-');
+    await client.waitForSelector(card);
+    if (fullscreen) await enterFullscreen(client, press, '#touch-fullscreen');
+    await client.waitForTimeout(500);
+    const small = name === 'small phone';
+    await cardIsClear(client, name, small);
+    const cued = () => client.$eval(card, (el) => getComputedStyle(el, '::after').content !== 'none');
+    assert.equal(await cued(), small, `${name}: the cue to scroll`);
+    await shot(client, `${file}-card`);
+    await clear();
+    if (small) {
+      // A swipe on the card reaches the last gesture, and the cue goes.
+      const cdp = await client.context().newCDPSession(client);
+      const box = await client.locator(card).boundingBox();
+      const [x, y] = [box.x + box.width / 3, box.y + box.height - 40];
+      for (let swipe = 0; swipe < 3; swipe++) {
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+        for (let i = 1; i <= 8; i++) await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y - i * 12 }] });
+        await client.waitForTimeout(300);
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      }
+      await client.waitForFunction(() => !document.getElementById('gesture-card').classList.contains('more'), null, { timeout: 3000 });
+      await shot(client, `${file}-card-end`);
+    }
+    // Neither the card nor its button is the stream.
+    await press('#gesture-title');
+    await press('#gesture-ok');
+    await client.waitForSelector(card, { state: 'hidden' });
+    await client.waitForTimeout(600);
+    assert.deepEqual(await sent(), []);
+
+    // Settings, then Controls.
+    await press(fullscreen ? '#touch-settings' : '#more-toggle');
+    await press('#set-jump [data-jump="set-controls"]');
+    const whole = () => client.evaluate(() => {
+      const panel = document.getElementById('more').getBoundingClientRect();
+      const list = document.getElementById('gesture-list').getBoundingClientRect();
+      return list.height > 0 && list.top >= panel.top && list.bottom <= panel.bottom + 0.5;
+    });
+    await shot(client, `${file}-settings`);
+    assert.equal(await whole(), true, `${name}: the list is not all in view`);
+    assert.ok((await rows(client, 'gesture-list')).includes('Touch and hold, then drag'));
+    await shot(client, `${file}-settings`);
+    await client.selectOption('#mouse-mode', 'absolute');
+    assert.ok((await rows(client, 'gesture-list')).includes('Touch and hold'));
+    assert.match(await client.textContent('#gesture-head'), /Direct/);
+
+    await client.reload();
+    await live(client);
+    await host.waitForTimeout(500);
+    assert.equal(await client.isVisible(card), false, 'seen before');
+    assert.deepEqual(errors, []);
+  });
+}
+
+test('phone: with storage blocked the gesture card still comes up, and can be dismissed', { timeout: 90000 }, async (t) => {
+  const init = () => {
+    for (const method of ['getItem', 'setItem']) Storage.prototype[method] = () => { throw new DOMException('blocked', 'SecurityError'); };
+  };
+  const { client, errors, press } = await start(t, PHONE, { init });
+  await client.waitForSelector(card);
+  await press('#gesture-ok');
+  await client.waitForSelector(card, { state: 'hidden' });
+  // Not again in this page, reconnecting included.
+  await press('#connect');
+  await press('#connect-big');
+  await live(client);
+  await client.waitForTimeout(500);
+  assert.equal(await client.isVisible(card), false);
+  assert.deepEqual(errors, []);
+});
+
+test('desktop: no gesture help', { timeout: 90000 }, async (t) => {
+  const { client, errors } = await start(t, DESKTOP);
+  await client.click('#more-toggle');
+  assert.equal(await client.isVisible(card), false);
+  assert.equal(await client.isVisible('#gestures'), false);
+  assert.deepEqual(errors, []);
+});

@@ -138,16 +138,23 @@ export class InputCapture {
     // Mouse events are taken at the document; ours() keeps toolbar clicks out of the stream.
     const fromTouch = (e) => e.sourceCapabilities?.firesTouchEvents === true;
     const ours = (e) => (this.locked || e.target === v || (!!this.video2 && e.target === this.video2)) && !fromTouch(e) && !this.pageZoomed?.() && !this.blocked?.();
-    document.addEventListener('mousedown', (e) => { if (ours(e)) this.onMouseDown(e); }, opt);
+    // A pointer already on the video when capture starts gets no mouseenter. A locked pointer's
+    // events say nothing about where it is.
+    const onStage = (e) => {
+      if (!ours(e)) return false;
+      if (!this.locked) this.stageFocused = true;
+      return true;
+    };
+    document.addEventListener('mousedown', (e) => { if (onStage(e)) this.onMouseDown(e); }, opt);
     document.addEventListener('mouseup', (e) => { if (ours(e)) this.onMouseUp(e); }, opt);
     // Motion uses pointerrawupdate where it exists.
     const raw = 'onpointerrawupdate' in window;
     if (raw) {
       document.addEventListener('pointerrawupdate', (e) => {
-        if (e.pointerType !== 'touch' && ours(e)) this.onMouseMove(e);
+        if (e.pointerType !== 'touch' && onStage(e)) this.onMouseMove(e);
       }, opt);
     }
-    document.addEventListener('mousemove', (e) => { if (!raw && ours(e)) this.onMouseMove(e); }, opt);
+    document.addEventListener('mousemove', (e) => { if (onStage(e) && !raw) this.onMouseMove(e); }, opt);
     document.addEventListener('wheel', (e) => { if (ours(e)) this.onWheel(e); }, { ...opt, passive: false });
     v.addEventListener('contextmenu', (e) => e.preventDefault(), opt);
     this.stage.addEventListener('mouseenter', (e) => { if (!fromTouch(e)) this.stageFocused = true; }, opt);
@@ -407,6 +414,8 @@ export class InputCapture {
     if (!usage) return;
     e.preventDefault();
     e.stopPropagation();
+    // The auto-repeat of an Esc that closed a panel.
+    if (down && e.repeat && e.code === 'Escape' && !this.heldKeys.has(usage)) return;
     if (down) this.heldKeys.add(usage);
     else if (!this.heldKeys.delete(usage)) return;
     this.sendKey(usage, down);

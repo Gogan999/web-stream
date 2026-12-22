@@ -20,6 +20,7 @@ import { StallWatchdog } from './watchdog.js';
 import { ClientReporter } from './telemetry.js';
 import { detectDecoders } from './decoders.js';
 import { stageView, phaseOf, UNSURE } from './connection.js';
+import { GESTURES } from './touch.js';
 
 const $ = (id) => document.getElementById(id);
 // First thing: the pairing link's secret leaves the address bar (and history) before anything else
@@ -47,6 +48,7 @@ const ui = {
   pcQuick: $('pc-quick'), pcList: $('pc-list'), pcAdd: $('pc-add'), pairOther: $('pair-other'),
   addPc: $('add-pc'), addAddress: $('add-address'), addDeviceName: $('add-device-name'), addStart: $('add-start'),
   addCode: $('add-code'), addConfirm: $('add-confirm'), addCancel: $('add-cancel'), addMsg: $('add-msg'),
+  gestureList: $('gesture-list'), gestureHead: $('gesture-head'), gestureCard: $('gesture-card'), gestureTitle: $('gesture-title'), gestureRows: $('gesture-rows'), gestureOk: $('gesture-ok'),
   scrim: $('scrim'), touchSettings: $('touch-settings'), fsSettings: $('fs-settings'), bar: $('bar'), touchbar: $('touchbar'),
   addTrust: $('add-trust'), addTrustHost: $('add-trust-host'), addTrustCa: $('add-trust-ca'), addTrustOpen: $('add-trust-open'),
 };
@@ -67,7 +69,7 @@ const pageZoomed = () => document.body.classList.contains('page-zoomed');
 // Safari pinch-zooms the page whatever touch-action says: not from the stream or its controls.
 for (const ev of ['gesturestart', 'gesturechange', 'gestureend']) {
   document.addEventListener(ev, (e) => {
-    if (!pageZoomed() && e.target.closest?.('#view, #touchbar, #keys, #scrim')) e.preventDefault();
+    if (!pageZoomed() && e.target.closest?.('#view, #touchbar, #keys, #gesture-card, #scrim')) e.preventDefault();
   }, { passive: false });
 }
 ui.zoomReset.addEventListener('click', () => zoom.reset());
@@ -131,6 +133,33 @@ function setPhase(phase, code = null, raw = '') {
   connection = { phase, code, raw };
   showStage();
 }
+// The gesture card comes up with the first picture on a touch screen, once per device: it counts
+// as seen as soon as it shows.
+const GESTURES_SEEN_KEY = 'ws-gestures-seen';
+let gesturesSeen = false;
+// Blocked storage throws; the card then comes up once per page load.
+try { gesturesSeen = localStorage.getItem(GESTURES_SEEN_KEY) === '1'; } catch { }
+let gestureCardUp = false;
+function showGestureCard() {
+  const live = connection.phase === 'connected' && hasPicture;
+  if (live && !gesturesSeen && document.body.classList.contains('touch')) {
+    gesturesSeen = gestureCardUp = true;
+    try { localStorage.setItem(GESTURES_SEEN_KEY, '1'); } catch { }
+  }
+  ui.gestureCard.hidden = !(live && gestureCardUp);
+}
+ui.gestureOk.addEventListener('click', () => {
+  gestureCardUp = false;
+  showGestureCard();
+});
+// Says there is more where the card has to scroll.
+function cueGestureCard() {
+  const card = ui.gestureCard;
+  card.classList.toggle('more', card.scrollHeight - card.scrollTop - card.clientHeight > 1);
+}
+ui.gestureCard.addEventListener('scroll', cueGestureCard);
+new ResizeObserver(cueGestureCard).observe(ui.gestureCard);
+
 const pcName = () => (connection.phase !== 'unpaired' && target?.name) || hosts.localName() || hosts.hostLabel(location.origin);
 function showStage() {
   const view = stageView(connection, {
@@ -141,7 +170,7 @@ function showStage() {
     ui.stageTitle.textContent = view.title;
     ui.stageDetail.textContent = view.detail;
     ui.stageDetail.hidden = !view.detail;
-    const raw = notice || view.raw;
+    const raw = view.raw || notice;
     ui.stageRaw.textContent = raw;
     ui.stageRaw.hidden = !raw;
     ui.connectBig.textContent = view.action;
@@ -163,6 +192,7 @@ function showStage() {
     ui.announce.textContent = say;
   }
   showTouchKeys();
+  showGestureCard();
 }
 // Keyboard and Keys type on the host, so they are offered only while there is one.
 function showTouchKeys() {
@@ -283,8 +313,8 @@ async function connect(next = target) {
     displaySize2: () => displayById(host?.second),
     zoom, onBeforePaste: () => clip.beforePaste(), pageZoomed,
     // An ended session takes no keys, which would otherwise be kept from the stage's button.
-    // Focus in another window (the second monitor's) is not using the open Settings.
-    blocked: () => current.closed || (document.body.classList.contains('more-open') && document.hasFocus()),
+    // Focus in another window (the second monitor's) is not using the open panel.
+    blocked: () => current.closed || (!!openPanel() && document.hasFocus()),
   });
   input.setMode(ui.mouseMode.value);
   input.start();
@@ -343,6 +373,8 @@ function disconnect() {
 function teardown() {
   userClosed = true;
   attempt++;
+  notice = '';
+  gestureCardUp = false;
   clearTimeout(interruptionTimer);
   reporter.stop();
   diag?.stop();
@@ -439,6 +471,8 @@ function onControl(msg) {
     setMic(false);
   } else if (msg.type === 'error' && typeof msg.message === 'string') {
     const text = `Host: ${msg.message}`;
+    // The host's newest words replace a failure's.
+    connection = { ...connection, raw: '' };
     setStatus(text, ui.status.dataset.state);
     // With the stage up this says why there is no picture.
     if (!ui.stageConnect.hidden && ui.announce.textContent !== text) ui.announce.textContent = text;
@@ -600,6 +634,19 @@ function showMouseLabel() {
   ui.mouseToggle.title = touch
     ? 'Trackpad: drag moves the pointer. Direct: the pointer goes where you touch.'
     : 'Game: the mouse is captured and moves relatively. Desktop: the pointer follows yours. Ctrl+Alt+Shift+M';
+  showGestures(relative ? 'trackpad' : 'direct');
+}
+// The gestures of the current touch mode, in Settings and on the card.
+function showGestures(mode) {
+  const name = mode === 'trackpad' ? 'Trackpad' : 'Direct';
+  ui.gestureHead.textContent = `Touch gestures (${name})`;
+  ui.gestureTitle.textContent = `${name} gestures`;
+  for (const list of [ui.gestureList, ui.gestureRows]) {
+    list.replaceChildren(...GESTURES[mode].flatMap(([gesture, does]) => [
+      Object.assign(document.createElement('dt'), { textContent: gesture }),
+      Object.assign(document.createElement('dd'), { textContent: does }),
+    ]));
+  }
 }
 // The toolbar's display switch lists what Settings > Display lists, and shows only for 2+ displays.
 function syncQuickDisplay() {
@@ -948,6 +995,7 @@ function showFullscreenState() {
   const on = !!fullscreenElement() || document.body.classList.contains('fake-fs');
   if (document.body.classList.contains('immersive') !== on) {
     setSettingsOpen(false);
+    setFilesOpen(false);
     document.body.classList.toggle('immersive', on);
     // Only the stage's descendants show in fullscreen.
     (on ? ui.stage : ui.bar).append(ui.more);
@@ -1136,21 +1184,40 @@ ui.updateHost.addEventListener('click', () => {
 });
 
 // Settings and Files dropdowns: a toggle opens one; a click or tap anywhere else, or Esc, closes
-// it.
+// it. While one is open the keyboard and mouse belong to it.
 const settingsOpeners = [ui.moreToggle, ui.touchSettings, ui.fsSettings];
-function setSettingsOpen(open) {
+const openPanel = () => (document.body.classList.contains('more-open') ? ui.more
+  : document.body.classList.contains('files-open') ? ui.files : null);
+// The button that opened the panel; null when a hotkey or a dropped file did.
+let panelOpener = null;
+function claimInput(opener) {
+  panelOpener = opener;
+  input?.releaseAll();
+  ui.kbdInput.blur();
+}
+function setSettingsOpen(open, opener = null) {
   if (open) {
     setFilesOpen(false);
-    input?.releaseAll();
-    ui.kbdInput.blur();
+    claimInput(opener);
   }
   document.body.classList.toggle('more-open', open);
   for (const el of settingsOpeners) el.setAttribute('aria-expanded', String(open));
 }
-function setFilesOpen(open) {
-  if (open) setSettingsOpen(false);
+function setFilesOpen(open, opener = null) {
+  // Fullscreen shows only the stage, and the Files panel is not in it.
+  open &&= !document.body.classList.contains('immersive');
+  if (open) {
+    setSettingsOpen(false);
+    claimInput(opener);
+  }
   document.body.classList.toggle('files-open', open);
   ui.filesToggle.setAttribute('aria-expanded', String(open));
+}
+// After Esc or a panel's own button. A scrim tap moves no focus.
+function focusBack(opener) {
+  // Focused, the fullscreen button would stay over the picture and take the host's clicks.
+  if (opener === ui.fsSettings) ui.fsSettings.hidden = true;
+  (opener?.getClientRects().length ? opener : ui.stage).focus({ preventScroll: true });
 }
 // The section shortcuts scroll the panel and move focus there, so Tab carries on from the section.
 const jumpRow = $('set-jump');
@@ -1166,7 +1233,13 @@ for (const [el, name] of [[ui.bar, '--bar-height'], [ui.touchbar, '--touchbar-he
 }
 // Keeps a control focused by Shift+Tab out from under the sticky row, which may wrap.
 new ResizeObserver(() => ui.more.style.setProperty('--jump-height', `${jumpRow.offsetHeight}px`)).observe(jumpRow);
-for (const el of settingsOpeners) el.addEventListener('click', () => setSettingsOpen(!document.body.classList.contains('more-open')));
+for (const el of settingsOpeners) {
+  el.addEventListener('click', () => {
+    const open = !document.body.classList.contains('more-open');
+    setSettingsOpen(open, el);
+    if (!open) focusBack(el);
+  });
+}
 
 // Desktop fullscreen has no toolbar: a Settings button shows while the mouse is near the top edge.
 const FS_EDGE_PX = 60;
@@ -1187,12 +1260,18 @@ ui.stage.addEventListener('pointermove', (e) => {
   fsTimer = setTimeout(hideFsSettings, FS_LINGER_MS);
 });
 document.addEventListener('pointerlockchange', () => { if (document.pointerLockElement) ui.fsSettings.hidden = true; });
-ui.filesToggle.addEventListener('click', () => setFilesOpen(!document.body.classList.contains('files-open')));
-// Pointers that went down on the scrim. A mouse drag that starts in a panel also comes up there.
+ui.filesToggle.addEventListener('click', () => {
+  const open = !document.body.classList.contains('files-open');
+  setFilesOpen(open, ui.filesToggle);
+  if (!open) focusBack(ui.filesToggle);
+});
+// The scrim and the bare touchbar, where a Paste that is off for an open panel lets a tap land.
+const covers = [ui.scrim, ui.touchbar];
+// Pointers that went down on one of them. A mouse drag that starts in a panel also comes up there.
 const scrimPresses = new Set();
 document.addEventListener('pointerdown', (e) => {
-  // The scrim closes on release: gone any sooner, the rest of the press would land on the stream.
-  if (e.target === ui.scrim) {
+  // They close on release: gone any sooner, the rest of the press would land on what was under them.
+  if (covers.includes(e.target)) {
     scrimPresses.add(e.pointerId);
     return;
   }
@@ -1201,24 +1280,39 @@ document.addEventListener('pointerdown', (e) => {
   if (!ui.more.contains(e.target) && !settingsOpeners.some((el) => el.contains(e.target))) setSettingsOpen(false);
   if (!ui.files.contains(e.target) && !ui.filesToggle.contains(e.target)) setFilesOpen(false);
 }, { capture: true });
-for (const ev of ['pointerup', 'pointercancel']) {
-  ui.scrim.addEventListener(ev, (e) => {
-    if (!scrimPresses.delete(e.pointerId)) return;
-    // On a zoomed page a cancel is the browser starting to pan or pinch.
-    if (e.type === 'pointercancel' && pageZoomed()) return;
-    setTimeout(() => {
-      setSettingsOpen(false);
-      setFilesOpen(false);
+for (const el of covers) {
+  for (const ev of ['pointerup', 'pointercancel']) {
+    el.addEventListener(ev, (e) => {
+      if (!scrimPresses.delete(e.pointerId)) return;
+      // On a zoomed page a cancel is the browser starting to pan or pinch.
+      if (e.type === 'pointercancel' && pageZoomed()) return;
+      setTimeout(() => {
+        setSettingsOpen(false);
+        setFilesOpen(false);
+      });
     });
-  });
+  }
+  // No click or mouse events made up after a touch: they would land on what was underneath.
+  el.addEventListener('touchend', (e) => { if (e.target === el) e.preventDefault(); });
 }
-// No mouse events made up after a touch: they could land on the stream once the scrim is gone.
-ui.scrim.addEventListener('touchend', (e) => e.preventDefault());
 ui.scrim.addEventListener('contextmenu', (e) => e.preventDefault());
 document.addEventListener('keydown', (e) => {
-  if (e.key !== 'Escape') return;
-  if (document.body.classList.contains('more-open')) setSettingsOpen(false);
-  if (document.body.classList.contains('files-open')) setFilesOpen(false);
+  const panel = openPanel();
+  if (!panel) return;
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    setSettingsOpen(false);
+    setFilesOpen(false);
+    focusBack(panelOpener);
+  } else if (e.key === 'Tab') {
+    // Round from one end of the panel to the other, and Tab into it from wherever focus was left.
+    const controls = [...panel.querySelectorAll('button, select, input')]
+      .filter((el) => !el.disabled && el.getClientRects().length);
+    const [end, next] = e.shiftKey ? [controls[0], controls.at(-1)] : [controls.at(-1), controls[0]];
+    if (document.activeElement !== end && (e.shiftKey || panel.contains(document.activeElement))) return;
+    e.preventDefault();
+    next?.focus();
+  }
 });
 
 // Files the host shares: the Files button shows how many; each row saves, cancels or says what
@@ -1402,12 +1496,13 @@ const markTouch = () => {
   document.body.classList.add('touch');
   showMouseLabel();
   showPageZoom();
+  showGestureCard();
 };
 if (matchMedia('(pointer: coarse)').matches) markTouch();
 showPageZoom();
 document.addEventListener('pointerdown', (e) => { if (e.pointerType === 'touch') markTouch(); }, { capture: true });
 
-for (const el of [ui.touchbar, ui.keys]) {
+for (const el of [ui.touchbar, ui.keys, ui.gestureCard]) {
   for (const ev of ['pointerdown', 'mousedown']) el.addEventListener(ev, (e) => e.preventDefault());
 }
 // Opens the keyboard on click, inside the tap's user activation.
@@ -1647,9 +1742,10 @@ async function checkPairing(wanted = () => true) {
     return s.paired;
   } catch {
     if (!wanted()) return false;
-    setStatus('Host unreachable', 'failed', true);
     if (!target) target = defaultTarget();
     renderPcs();
+    // With no PC to connect to, the stage says this itself.
+    setStatus('Host unreachable', 'failed', !target);
     if (!target) setPhase('unreachable');
     return false;
   }

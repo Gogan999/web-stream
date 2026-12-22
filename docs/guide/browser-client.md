@@ -41,10 +41,13 @@ a **display** switch (only when the host has two or more displays), **Mouse**
 the sections **Display**, **Video**, **Audio**, **Controls**, **Stats** and
 **Host**; the row at its top jumps to each. Click outside the dropdown or
 press Esc to close it; a click or tap on the stream only closes it, and does
-not reach the host (the **Files** list closes the same way). Narrow phones show **⚙** for Settings, and keep Mic
-(unless it is on) and Ctrl+Alt+Del out of the toolbar: they are in Settings
-and under **Keys**. At 360 px wide and below the display switch leaves it
-too (**Settings > Display**).
+not reach the host (the **Files** list closes the same way). While either is
+open, the keyboard and mouse work the panel and not the host: Tab moves
+through its controls. A game controller keeps driving the host.
+Narrow phones show **⚙** for Settings, and keep Mic (unless it is on) and
+Ctrl+Alt+Del out of the toolbar: they are in Settings and under **Keys**. At
+360 px wide and below the display switch leaves it too (**Settings >
+Display**).
 
 In fullscreen there is no toolbar. Move the mouse to the top edge to show a
 **Settings** button, or press **Ctrl+Alt+Shift+O**, which also releases a
@@ -230,6 +233,9 @@ limits below.
 - **Mouse: Direct** (Desktop) is direct touch: the cursor goes where your finger
   is. Tap clicks there, drag drags, hold or two-finger tap right-clicks,
   two-finger drag scrolls. A three-finger tap middle-clicks in both modes.
+- **Where to find the gestures:** **Settings > Controls** lists those of the
+  mode you are in. The first time you connect from a touch screen they also
+  show low on the stream until you press **Got it**.
 - **Pinch** zooms into the stream on the phone (the host's screen doesn't
   change), and moving the pinch pans. A two-finger drag still scrolls on the
   host; turn on **Pan** (shown while zoomed) to make it pan the view

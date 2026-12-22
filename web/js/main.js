@@ -89,7 +89,7 @@ let userClosed = true;
 let wakeLock = null;
 let input = null;
 let savedPcs = hosts.loadHosts();
-let localPaired = false;
+let localPaired = null; // null until the host has answered
 // The page's own PC did not answer: `localPaired` is then unknown, not false.
 let localSilent = false;
 let target = null;
@@ -1646,17 +1646,18 @@ function renderPcs() {
   showStage();
 }
 
-// The page's own PC while it is not one to connect to: not paired, or not answering.
+// The page's own PC while it is not one to connect to: not paired, or not known to be.
 function localRow() {
   const name = hosts.localName() || hosts.hostLabel(location.origin);
   const li = document.createElement('li');
   const button = document.createElement('button');
   button.type = 'button';
   button.className = 'pc-connect';
-  if (localSilent) {
+  if (localSilent || localPaired === null) {
     const title = Object.assign(document.createElement('b'), { textContent: name });
-    const state = Object.assign(document.createElement('small'), { textContent: 'Not reachable. Try again' });
+    const state = Object.assign(document.createElement('small'), { textContent: localSilent ? 'Not reachable. Try again' : 'Checking…' });
     button.append(title, state);
+    button.disabled = !localSilent;
     button.addEventListener('click', () => {
       button.disabled = true;
       state.textContent = 'Checking…';
@@ -1693,11 +1694,14 @@ async function forgetPc(t) {
   await told.catch(() => sayStillTrusted(`Removed ${t.name} from this device, but couldn't reach it`, ''));
 }
 
+const sessionLive = () => !!session && !session.closed;
+
 // An unpair the PC never confirmed.
 function sayStillTrusted(what, again) {
   const text = `${what}: it still trusts this browser. ${again}`
-    + 'On that PC, "Forget paired browsers..." on the web-stream app\'s Home tab removes every paired browser.';
-  setStatus(text, 'failed');
+    + 'On that PC, "Forget paired browsers..." on the web-stream app\'s Home tab removes all paired browsers, not only this one.';
+  // It can arrive once the user has connected again: that session's state is not a failure.
+  setStatus(text, sessionLive() ? ui.status.dataset.state : 'failed');
   ui.announce.textContent = text;
 }
 
@@ -1789,7 +1793,8 @@ async function checkPairing(wanted = () => true) {
     if (!target) target = defaultTarget();
     renderPcs();
     // With no PC to connect to, the stage says this itself.
-    setStatus('Host unreachable', 'failed', !target);
+    // A stream from another PC, started meanwhile, keeps its own status.
+    if (!sessionLive()) setStatus('Host unreachable', 'failed', !target);
     if (!target) setPhase('unreachable');
     return false;
   }
@@ -1853,8 +1858,8 @@ ui.unpair.addEventListener('click', async () => {
   try {
     await pairing.unpair();
   } catch {
-    // The panel would cover the message.
-    setSettingsOpen(false);
+    // The panel would cover the message, unless the user has moved on to a session.
+    if (!sessionLive()) setSettingsOpen(false);
     sayStillTrusted(`Couldn't reach ${name}`, 'Try Unpair again. ');
     return;
   }

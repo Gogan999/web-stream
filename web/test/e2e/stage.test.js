@@ -542,7 +542,7 @@ const UNCONFIRMED = [
 ];
 const trusted = (client) => client.waitForFunction(() => {
   const el = document.getElementById('stage-raw');
-  return el.checkVisibility() && /still trusts this browser.*Forget paired browsers/.test(el.textContent);
+  return el.checkVisibility() && /still trusts this browser.*Forget paired browsers.*not only this one/.test(el.textContent);
 });
 
 for (const { what, fail } of UNCONFIRMED) {
@@ -582,6 +582,52 @@ for (const { what, fail } of UNCONFIRMED) {
     assert.deepEqual(errors, []);
   });
 }
+
+test('an unpair that fails after reconnecting leaves the session and Settings alone', { timeout: 90000 }, async (t) => {
+  const { host, client, errors } = await start(t, DESKTOP);
+  await pair(host, client);
+  await live(client);
+  client.on('dialog', (d) => d.accept());
+  let held;
+  await client.route('**/api/unpair', (route) => { held = route; });
+  await client.click('#more-toggle');
+  const asked = client.waitForRequest('**/api/unpair');
+  await client.click('#unpair');
+  await asked;
+  await client.click('#connect');
+  await live(client);
+  await client.click('#more-toggle');
+  await held.abort();
+  await client.waitForFunction(() => /still trusts this browser/.test(document.getElementById('status').textContent));
+  assert.equal(await client.getAttribute('#status', 'data-state'), 'connected');
+  assert.equal(await client.evaluate(() => document.body.classList.contains('more-open')), true);
+  assert.equal(await client.isVisible('#pair'), false);
+  assert.deepEqual(errors, []);
+});
+
+test('phone: a PC that has not answered yet is being checked, not offered for pairing', { timeout: 90000 }, async (t) => {
+  const { client, errors } = await start(t, PHONE);
+  await client.addInitScript(() => {
+    localStorage.setItem('ws-hosts', JSON.stringify([{ id: 'other', origin: 'https://10.0.0.2:8443', token: 'x', name: 'OTHER' }]));
+    localStorage.setItem('ws-host-last', JSON.stringify('other'));
+    localStorage.setItem('ws-stream-settings', JSON.stringify({ autoconnect: false }));
+    window.__ws = 'ws://127.0.0.1:1/ws';
+  });
+  let held;
+  await client.route('**/api/session', (route) => {
+    if (route.request().url().startsWith('https://10.0.0.2')) return route.abort();
+    held = route;
+  });
+  await client.reload();
+  // Connecting and cancelling draws the list while the page's own PC is still silent.
+  await client.locator('#connect').tap();
+  const row = client.locator('#pc-list li', { hasText: 'Checking…' });
+  await row.waitFor();
+  assert.equal(await client.locator('#pc-list button', { hasText: /^Pair / }).count(), 0);
+  await held.abort();
+  await client.locator('#pc-list li', { hasText: 'Not reachable' }).waitFor();
+  assert.deepEqual(errors, []);
+});
 
 test('a failure keeps its own detail when the toolbar says something later', { timeout: 90000 }, async (t) => {
   const { host, client, errors } = await start(t, DESKTOP);

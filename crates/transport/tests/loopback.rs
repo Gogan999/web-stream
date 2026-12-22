@@ -57,7 +57,6 @@ async fn browser_peer_gets_video_and_data() {
     assert!(offer.contains("playout-delay"));
     assert!(offer.contains("H264"));
 
-    // The "browser".
     let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let local = sock.local_addr().unwrap();
     let mut rtc = Rtc::builder().build(Instant::now());
@@ -84,7 +83,6 @@ async fn browser_peer_gets_video_and_data() {
     let deadline = Instant::now() + Duration::from_secs(10);
 
     while Instant::now() < deadline {
-        // Drain the client.
         let timeout = loop {
             match rtc.poll_output().unwrap() {
                 Output::Timeout(t) => break t,
@@ -186,7 +184,6 @@ async fn browser_peer_gets_video_and_data() {
         "keyframe requests: {keyframe_requests}"
     );
 
-    // Host to browser on a channel.
     assert!(
         transport
             .send_data(channels::CONTROL, false, b"hello".to_vec())

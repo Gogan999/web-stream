@@ -1,7 +1,7 @@
 # Host options reference
 
-The host app's settings window covers the common options. Anything else
-goes in **Settings > More options** as command-line flags (quote paths that
+The host app's window covers the common options. Anything else goes in
+**System > Extra options** as command-line flags (quote paths that
 contain spaces). This page lists every flag.
 
 By default the host serves the web client built into it on TCP 8443, with

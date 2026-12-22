@@ -74,7 +74,7 @@ and its tag).
 
 Code: `crates/gui/src/update_check.rs` (check, download, verify),
 `crates/gui/src/win.rs` (hand-off), `installer/web-stream.iss` (`/RELAUNCH`).
-Everything is started by a click in the tray app (Settings > Updates, or the
+Everything is started by a click in the tray app (the **System** tab, or the
 tray's **Check for updates**); there is no automatic update. An optional
 "Look for a new version when the app starts" (off by default, saved in
 `update-prefs.json` in the data folder) does one check at start and only

@@ -35,8 +35,8 @@ pub struct Overrides {
     pub temporal_aq: Option<bool>,
     pub multi_pass: Option<MultiPass>,
     pub vbv_frames: Option<f64>,
-    /// A keyframe's VBV in frames at the target bitrate, whatever `vbv_frames` is. Production
-    /// gives it `vbv_frames` times the keyframe scale.
+    /// A keyframe's VBV in frames at the target bitrate, whatever `vbv_frames` is; 1 turns the
+    /// boost off, leaving `vbv_frames`. Production gives it `vbv_frames` times the keyframe scale.
     pub keyframe_frames: Option<u8>,
     /// Size of the decoded picture buffer.
     pub dpb_frames: Option<u32>,

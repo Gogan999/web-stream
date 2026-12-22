@@ -68,8 +68,8 @@ installed (one UAC prompt).
 
 ### Updating from the browser
 
-With **let the browser update and restart this host** turned on in the tray
-app's settings (`--allow-remote-update`), the browser's settings have
+With **Let the browser update and restart this host** turned on in the tray
+app, on the **System** tab (`--allow-remote-update`), the browser's settings have
 **Update host** under Other. It asks for confirmation and runs the same
 `update.ps1` on the host. The stream keeps running during the build; once
 it has built, the tray app starts the new build and exits, the stream drops

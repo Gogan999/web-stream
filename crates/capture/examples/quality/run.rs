@@ -20,7 +20,7 @@ use crate::clips::{self, Canvas, Scenes};
 use crate::metrics::{self, Compare, Loss, Result, Score, Scores, percentile};
 
 /// The code whose change makes a cached measurement stale.
-const SOURCES: [&str; 8] = [
+const SOURCES: [&str; 13] = [
     include_str!("run.rs"),
     include_str!("clips.rs"),
     include_str!("metrics.rs"),
@@ -29,6 +29,11 @@ const SOURCES: [&str; 8] = [
     include_str!("../../src/experiment.rs"),
     include_str!("../../src/win/experiment.rs"),
     include_str!("../../src/win/convert.rs"),
+    include_str!("../../src/win/encode.rs"),
+    include_str!("../../src/win/nvenc.rs"),
+    include_str!("../../src/win/mod.rs"),
+    include_str!("../../src/encode.rs"),
+    include_str!("../../src/layout.rs"),
 ];
 /// Seconds left out of the second set of scores, so that the opening keyframe does not count.
 const SETTLE_SECONDS: u32 = 2;

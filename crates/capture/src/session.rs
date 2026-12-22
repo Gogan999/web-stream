@@ -132,7 +132,6 @@ pub(crate) struct FrameMeta {
     pub captured: Instant,
     /// The frame skips frames from this index on.
     pub recovers_from: Option<u64>,
-    // For diagnostics.
     pub idr: bool,
     pub intra: bool,
     pub repair: bool,

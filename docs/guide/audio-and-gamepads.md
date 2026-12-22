@@ -8,19 +8,20 @@ offers both.
 
 The host captures whatever plays on the PC's default output device, and
 follows it if the default changes mid-session. To capture a specific
-output instead, choose it in the host app's settings (`--audio-device`).
+output instead, choose it under **Capture from** on the host app's **Audio &
+input** tab (`--audio-device`).
 
 Audio is sent as Opus at 192 kb/s in 10 ms frames by default. **Audio
-quality** in the host app's settings changes this (32 to 510 kb/s,
-`--audio-kbps`; 10 or 20 ms frames, `--audio-frame-ms`), and **Audio** in
-the browser's settings overrides it for that browser. 20 ms frames sound
+bitrate** (32 to 510 kb/s, `--audio-kbps`) and **Audio frames** (10 or 20 ms,
+`--audio-frame-ms`) on the same tab change this, and **Audio** in the
+browser's settings overrides it for that browser. 20 ms frames sound
 noticeably better at the same bitrate and arrive 10 ms later.
 
 ## Controllers (ViGEmBus)
 
 Browser gamepads appear on the PC as virtual Xbox 360 controllers, or as
-DualShock 4 controllers if **Gamepads** is set to DS4 in the host app's
-settings (`--gamepad ds4`). Rumble works on Xbox 360 pads.
+DualShock 4 controllers if **Gamepads** on the **Audio & input** tab is set
+to DualShock 4 (`--gamepad ds4`). Rumble works on Xbox 360 pads.
 
 This uses the ViGEmBus driver. The installer includes the signed ViGEmBus
 1.22 driver and installs it unless it is already present. To install it by
@@ -80,9 +81,9 @@ yourself:
 - A mic cable must never be the default output: game audio follows the
   default output, so the browser would hear its own mic. The host logs a
   warning if it is.
-- Another virtual cable works too: enter part of its playback device name
-  as **Browser mic** in the host app's settings (`--mic-device`); the
-  settings window lists the devices.
+- Another virtual cable works too: choose its playback device under **Play
+  into** on the **Audio & input** tab (or `--mic-device` with part of its
+  name).
 - If no device matches, the browser shows an error listing the playback
   devices the host can see, and unticks **Mic**.
 - `--no-mic` turns the mic off on the host whatever the browser asks.

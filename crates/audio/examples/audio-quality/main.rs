@@ -424,15 +424,31 @@ fn main() -> Result<(), Error> {
     };
     match out.as_str() {
         "signal" => {
-            let path = args.next().ok_or("usage: audio-quality signal <out.f32>")?;
-            return capture::write_signal(Path::new(&path));
+            let rest: Vec<String> = args.collect();
+            let [path, lead_ms, item_ms] = rest.as_slice() else {
+                return Err("usage: audio-quality signal <out.f32> <lead ms> <item ms>".into());
+            };
+            let layout = capture::Layout {
+                lead_ms: lead_ms.parse()?,
+                item_ms: item_ms.parse()?,
+            };
+            return capture::write_signal(Path::new(path), layout);
         }
         "score" => {
             let rest: Vec<String> = args.collect();
-            let [recording, kbps, frame_ms] = rest.as_slice() else {
-                return Err("usage: audio-quality score <recording.f32> <kb/s> <frame ms>".into());
+            let [recording, kbps, frame_ms, lead_ms, item_ms] = rest.as_slice() else {
+                return Err(
+                    "usage: audio-quality score <recording.f32> <kb/s> <frame ms> \
+                            <lead ms> <item ms>"
+                        .into(),
+                );
             };
-            return capture::score(Path::new(recording), kbps.parse()?, frame_ms.parse()?);
+            let layout = capture::Layout {
+                lead_ms: lead_ms.parse()?,
+                item_ms: item_ms.parse()?,
+            };
+            let (kbps, frame_ms) = (kbps.parse()?, frame_ms.parse()?);
+            return capture::score(Path::new(recording), kbps, frame_ms, layout);
         }
         _ => {}
     }

@@ -18,11 +18,11 @@ const PROBE = 4800;
 // Deep enough for a busy machine, shallow enough to have filled before the audio that is scored.
 const BUFFER_MS = 100;
 
-function signal() {
+function signal(seconds = SECONDS) {
   let seed = 1;
   const noise = () => ((seed = (seed * 48271) % 2147483647) / 2147483647) * 2 - 1;
-  const out = new Float32Array(SECONDS * RATE * 2);
-  for (let i = 0; i < SECONDS * RATE; i++) {
+  const out = new Float32Array(seconds * RATE * 2);
+  for (let i = 0; i < seconds * RATE; i++) {
     let l = 0;
     let r = 0;
     if (i >= MARKER[0] && i < MARKER[1]) {
@@ -90,4 +90,24 @@ test('game audio at the highest bitrate plays as sent', { skip: !bin && 'WS_AUDI
   const median = windows[Math.floor(windows.length / 2)];
   t.diagnostic(`median SNR ${median.toFixed(1)} dB over ${windows.length} windows, largest frame ${packets.largest} bytes`);
   assert.ok(median > 20, `median SNR ${median.toFixed(1)} dB`);
+});
+
+test('lost packets are made up once the host sends audio twice', { skip: !bin && 'WS_AUDIO_PATH_BIN not set', timeout: 240000 }, async (t) => {
+  // Long enough that the few seconds before redundancy comes on are a small part of it: a session's
+  // first reports do not count.
+  const sent = signal(40);
+  const play = (mode, rate) => playThroughBrowser(bin, sent, { kbps: 192, frameMs: 10, leadMs: LEAD_S * 1000, bufferMs: BUFFER_MS, mode, loss: { rate, seed: 5 } });
+  const events = (r) => r.stats.concealmentEvents - r.atLead.concealmentEvents;
+  const wire = (r) => r.relayed.bytes / r.relayed.packets;
+
+  const clean = await play('auto', 0);
+  assert.ok(!clean.log.includes('redundant=true'), 'redundancy came on with nothing lost');
+  const plain = await play('plain', 0.05);
+  const protectedRun = await play('auto', 0.05);
+  t.diagnostic(`concealment events: ${events(plain)} plain, ${events(protectedRun)} with redundancy; ` +
+    `bytes a packet: ${wire(clean).toFixed(0)} clean, ${wire(protectedRun).toFixed(0)} with redundancy`);
+  assert.ok(protectedRun.log.includes('redundant=true'), 'the loss never turned redundancy on');
+  assert.ok(wire(protectedRun) > 1.5 * wire(clean), 'the packets did not carry a second frame');
+  assert.ok(events(plain) > 20, `only ${events(plain)} concealment events to make up`);
+  assert.ok(events(protectedRun) < events(plain) / 2, `${events(protectedRun)} of ${events(plain)} left`);
 });

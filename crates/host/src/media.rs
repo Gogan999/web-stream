@@ -2,7 +2,7 @@
 //! transport connects, stops them when it disconnects, and answers the browser's `control`
 //! messages.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,9 +34,7 @@ use crate::uploads::{self, UploadMsg, UploadSession};
 
 /// Encoded frames waiting for the hop to the transport.
 const FRAME_QUEUE: usize = 1;
-/// About 320 ms of 10 ms Opus packets. Audio is tiny; a queue shorter than a
-/// scheduling hiccup turns each hiccup into an audible dropout, while the
-/// browser's jitter buffer absorbs a burst far better than a gap.
+/// About 320 ms of 10 ms packets: a queue shorter than a scheduling hiccup drops audio.
 const AUDIO_QUEUE: usize = 32;
 const CONTROL_QUEUE: usize = 64;
 /// A pipeline that stopped by itself is restarted after this pause.
@@ -144,6 +142,7 @@ pub async fn run(
         second: None,
         mic_enabled: false,
         audio: (opts.audio_kbps, opts.audio_frame_ms),
+        audio_redundant: Arc::default(),
         opts,
         control_tx,
         clipboard,
@@ -317,6 +316,9 @@ struct Media {
     mic_enabled: bool,
     /// Game audio bitrate (kb/s) and Opus frame length (ms).
     audio: (u32, u32),
+    /// Set while the transport sends audio twice, so that every capture keeps frames small enough
+    /// for two to fit a packet.
+    audio_redundant: Arc<AtomicBool>,
     control_tx: mpsc::Sender<HostControl>,
     /// The shared clipboard; `None` when it is off (`--no-clipboard`) or this session cannot open
     /// the Windows clipboard.
@@ -483,6 +485,7 @@ impl Media {
                 let sent = std::mem::take(&mut *self.sent.lock().expect("sent stats lock"));
                 self.check_scale(&s, &sent);
                 self.check_bottleneck(&s, &sent);
+                follow_redundancy(&self.audio_redundant, &s);
                 self.report_stats(&s, sent);
             }
             TransportEvent::ChannelOpen(c) => {
@@ -590,6 +593,7 @@ impl Media {
                 device: self.opts.audio_device.clone(),
                 bitrate: self.audio.0 * 1000,
                 frame_ms: self.audio.1,
+                redundant: self.audio_redundant.clone(),
             };
             match block_in_place(|| platform::start_loopback(config, tx)) {
                 Ok(capture) => {
@@ -700,6 +704,7 @@ impl Media {
         self.cursor_target.send_replace(CursorTarget::default());
         self.mic_enabled = false;
         self.audio = (self.opts.audio_kbps, self.opts.audio_frame_ms);
+        self.audio_redundant.store(false, Ordering::Relaxed);
         *self.sent.lock().expect("sent stats lock") = SentFrames::default();
         self.transport.clear_input_sink();
         if let Some(old) = self.parked.take() {
@@ -2029,6 +2034,10 @@ fn worth_changing(current: u32, target: u32) -> bool {
     f64::from(target.abs_diff(current)) >= f64::from(current) * step
 }
 
+fn follow_redundancy(flag: &AtomicBool, stats: &TransportStats) {
+    flag.store(stats.redundant_audio, Ordering::Relaxed);
+}
+
 /// Encoder bitrate for a bandwidth estimate, capped by the configured rate.
 fn target_kbps(bwe_bps: u64, max_kbps: u32) -> u32 {
     let kbps = (bwe_bps as f64 * BWE_HEADROOM / 1000.0) as u64;
@@ -2047,6 +2056,21 @@ fn computer_name() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_capture_follows_whether_the_transport_sends_audio_twice() {
+        let flag = AtomicBool::new(false);
+        // Loss alone does not count: the transport knows whether the receiver takes RED.
+        let mut stats = TransportStats {
+            egress_loss: Some(0.2),
+            ..Default::default()
+        };
+        follow_redundancy(&flag, &stats);
+        assert!(!flag.load(Ordering::Relaxed));
+        stats.redundant_audio = true;
+        follow_redundancy(&flag, &stats);
+        assert!(flag.load(Ordering::Relaxed));
+    }
+
     #[test]
     fn clipboard_text_is_not_logged() {
         let secret = "hunter2-correct-horse";

@@ -1,5 +1,7 @@
 //! Slices 48 kHz stereo into 10 ms (or 20 ms) frames and encodes each one with Opus.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -22,6 +24,9 @@ const SRTP_BLOCK: usize = 16;
 /// The largest packet the transport sends as one. It cuts a longer one into several RTP packets,
 /// which a browser cannot put back together: Opus has no fragmentation.
 pub const MAX_PACKET_BYTES: usize = (DATAGRAM_MTU - SRTP_TAG) / SRTP_BLOCK * SRTP_BLOCK;
+/// The largest frame while each packet also carries the one before it (RFC 2198 RED): two of them
+/// and RED's 5 header bytes fit [`MAX_PACKET_BYTES`]. The transport sends a larger one only once.
+pub const MAX_REDUNDANT_FRAME_BYTES: usize = (MAX_PACKET_BYTES - 5) / 2;
 /// Frame lengths the encoder accepts, in milliseconds.
 pub const FRAME_MS: [u32; 2] = [10, 20];
 /// Packet timestamps follow the sample count; they jump forward to the wall clock only when it gets
@@ -44,6 +49,8 @@ pub struct OpusFrameEncoder {
     next_sequence: u64,
     /// Capture time of the first sample of the next packet, when known.
     next_capture: Option<MicrosMono>,
+    /// Set while packets go out twice; see [`Self::follow_redundancy`].
+    redundant: Arc<AtomicBool>,
     /// libopus fits every frame into the buffer it is given, so this caps the bitrate (at about
     /// 448 kb/s for 20 ms frames).
     packet: [u8; MAX_PACKET_BYTES],
@@ -68,6 +75,7 @@ impl OpusFrameEncoder {
             pending_start: None,
             next_sequence: 0,
             next_capture: None,
+            redundant: Arc::default(),
             packet: [0; MAX_PACKET_BYTES],
         })
     }
@@ -76,6 +84,12 @@ impl OpusFrameEncoder {
     /// leaves at their defaults.
     pub fn codec_mut(&mut self) -> &mut Encoder {
         &mut self.encoder
+    }
+
+    /// Keeps frames within [`MAX_REDUNDANT_FRAME_BYTES`] whenever `redundant` is set, which
+    /// lowers the bitrate if it was above about 220 kb/s with 20 ms frames (440 with 10 ms).
+    pub fn follow_redundancy(&mut self, redundant: Arc<AtomicBool>) {
+        self.redundant = redundant;
     }
 
     /// Changes the frame length (one of [`FRAME_MS`]) from the next frame on.
@@ -127,7 +141,14 @@ impl OpusFrameEncoder {
             self.pending.extend_from_slice(&samples[at..at + take]);
             at += take;
             if self.pending.len() == frame_len {
-                let len = self.encoder.encode_float(&self.pending, &mut self.packet)?;
+                let room = if self.redundant.load(Ordering::Relaxed) {
+                    MAX_REDUNDANT_FRAME_BYTES
+                } else {
+                    MAX_PACKET_BYTES
+                };
+                let len = self
+                    .encoder
+                    .encode_float(&self.pending, &mut self.packet[..room])?;
                 let wall = micros_mono(self.pending_start.take().unwrap_or(captured_at));
                 let capture_time = self.stamp(wall, self.frame_samples);
                 emit(AudioPacket {
@@ -268,28 +289,64 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn no_packet_outgrows_what_the_transport_sends_whole() {
+    /// Encodes worst-case audio at every bitrate and frame length, checking that each packet
+    /// decodes to a whole frame and is at most `limit` bytes; returns the largest at 20 ms.
+    fn every_packet_is_at_most(limit: usize, redundant: bool) -> usize {
         let audio = worst_case(48_000 / 2);
+        let flag = Arc::new(AtomicBool::new(redundant));
+        let mut out = vec![0f32; 960 * CHANNELS];
+        let mut largest_20ms = 0;
         for ms in FRAME_MS {
-            let mut largest = 0;
             for kbps in 32..=510 {
                 let mut enc = OpusFrameEncoder::new(kbps * 1000).unwrap();
                 enc.set_frame_ms(ms).unwrap();
+                enc.follow_redundancy(flag.clone());
+                let mut dec = opus::Decoder::new(48_000, opus::Channels::Stereo).unwrap();
                 enc.push(&audio, Instant::now(), |p| {
-                    largest = largest.max(p.data.len());
+                    let len = p.data.len();
+                    assert!(len <= limit, "{len} bytes at {kbps} kb/s {ms} ms");
+                    let decoded = dec.decode_float(&p.data, &mut out, false).unwrap();
+                    assert_eq!(decoded, ms as usize * 48, "at {kbps} kb/s {ms} ms");
+                    if ms == 20 {
+                        largest_20ms = largest_20ms.max(len);
+                    }
                 })
                 .unwrap();
-                assert!(
-                    largest <= MAX_PACKET_BYTES,
-                    "{largest} bytes at {kbps} kb/s {ms} ms"
-                );
-            }
-            // At 20 ms the top bitrates would be larger: the cap is what holds them.
-            if ms == 20 {
-                assert_eq!(largest, MAX_PACKET_BYTES);
             }
         }
+        largest_20ms
+    }
+
+    #[test]
+    fn no_packet_outgrows_what_the_transport_sends_whole() {
+        // At 20 ms the top bitrates would be larger: the cap is what holds them.
+        let largest = every_packet_is_at_most(MAX_PACKET_BYTES, false);
+        assert_eq!(largest, MAX_PACKET_BYTES);
+    }
+
+    #[test]
+    fn under_redundancy_two_frames_fit_one_packet() {
+        let largest = every_packet_is_at_most(MAX_REDUNDANT_FRAME_BYTES, true);
+        assert_eq!(largest, MAX_REDUNDANT_FRAME_BYTES);
+        const { assert!(2 * MAX_REDUNDANT_FRAME_BYTES + 5 <= MAX_PACKET_BYTES) };
+    }
+
+    #[test]
+    fn redundancy_changes_nothing_while_off_and_takes_effect_on_the_next_frame() {
+        let audio = worst_case(960);
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut enc = OpusFrameEncoder::new(510_000).unwrap();
+        enc.set_frame_ms(20).unwrap();
+        enc.follow_redundancy(flag.clone());
+        let mut sizes = vec![];
+        for on in [false, true, false] {
+            flag.store(on, Ordering::Relaxed);
+            enc.push(&audio, Instant::now(), |p| sizes.push(p.data.len()))
+                .unwrap();
+        }
+        assert!(sizes[0] > MAX_REDUNDANT_FRAME_BYTES);
+        assert!(sizes[1] <= MAX_REDUNDANT_FRAME_BYTES);
+        assert!(sizes[2] > MAX_REDUNDANT_FRAME_BYTES);
     }
 
     #[test]

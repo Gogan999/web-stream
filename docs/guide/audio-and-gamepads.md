@@ -17,6 +17,11 @@ bitrate** (32 to 510 kb/s, `--audio-kbps`) and **Audio frames** (10 or 20 ms,
 browser's settings overrides it for that browser. 20 ms frames sound
 noticeably better at the same bitrate and arrive 10 ms later.
 
+While the connection is losing packets, a browser that supports it is sent
+every piece of audio twice; above about 220 kb/s (440 with 10 ms frames) the
+bitrate is lowered to make room, since gaps are more audible than the lower
+bitrate. This turns itself off about 30 seconds after the losses stop.
+
 ## Controllers (ViGEmBus)
 
 Browser gamepads appear on the PC as virtual Xbox 360 controllers, or as

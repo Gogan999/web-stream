@@ -6,6 +6,9 @@
 //! downwards and -10 dB/Bark upwards, lowered by 12 dB) and floored at the absolute threshold of
 //! hearing, taking a full-scale sine as 96 dB SPL. It has no temporal masking, no tonality estimate
 //! and no binaural model.
+//!
+//! The threshold in quiet forgives any error below it, which assumes playback at the level above and
+//! no louder, so absolute NMR reads optimistic. Compare runs with each other rather than with 0 dB.
 
 use std::f64::consts::PI;
 

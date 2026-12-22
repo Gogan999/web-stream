@@ -11,10 +11,6 @@ use crate::material::{self, Rng};
 use crate::metrics::{Reference, Scores};
 use crate::{Error, SCORE_HEADER, columns};
 
-/// What goes out before the material, at a setting every receiver plays: silence, soft noise for
-/// the jitter buffer to settle on, the marker to line up by, silence.
-pub const LEAD_MS: usize = 12_000;
-const MARKER: std::ops::Range<usize> = 11_000 * 48..11_200 * 48;
 const TAIL: usize = 48_000;
 const BLOCK: usize = 24_000;
 /// The excerpt of a block its offset is found with.
@@ -22,22 +18,48 @@ const PROBE: usize = 4_800;
 const SEARCH: isize = 1_500;
 /// Searched when nothing near the last offset matches well.
 const WIDE_SEARCH: isize = 24_000;
+/// An audible gap: 10 ms windows this far under the level sent, where something was to be heard.
+const GAP_WINDOW: usize = 480;
 
-fn lead() -> Vec<f32> {
-    let mut rng = Rng::new(11);
-    (0..LEAD_MS * 48)
-        .flat_map(|i| {
-            let level = if MARKER.contains(&i) {
-                0.4
-            } else if (500 * 48..11_000 * 48).contains(&i) {
-                0.02
-            } else {
-                0.0
-            };
-            let v = (rng.uniform() * level) as f32;
-            [v, v]
-        })
-        .collect()
+/// The shape of a signal: what goes out before the material, at a setting every receiver plays
+/// (silence, soft noise for the jitter buffer to settle on, the marker to line up by, silence), and
+/// how much of each item follows.
+#[derive(Debug, Clone, Copy)]
+pub struct Layout {
+    pub lead_ms: usize,
+    pub item_ms: usize,
+}
+
+impl Layout {
+    fn marker(self) -> std::ops::Range<usize> {
+        (self.lead_ms - 1_000) * 48..(self.lead_ms - 800) * 48
+    }
+
+    fn lead(self) -> Vec<f32> {
+        let mut rng = Rng::new(11);
+        let marker = self.marker();
+        (0..self.lead_ms * 48)
+            .flat_map(|i| {
+                let level = if marker.contains(&i) {
+                    0.4
+                } else if (500 * 48..marker.start).contains(&i) {
+                    0.02
+                } else {
+                    0.0
+                };
+                let v = (rng.uniform() * level) as f32;
+                [v, v]
+            })
+            .collect()
+    }
+
+    fn items(self) -> Vec<material::Item> {
+        let mut items = material::generated();
+        for item in &mut items {
+            item.samples.truncate(self.item_ms * 48 * 2);
+        }
+        items
+    }
 }
 
 fn read(path: &Path) -> Result<Vec<f32>, Error> {
@@ -48,15 +70,14 @@ fn read(path: &Path) -> Result<Vec<f32>, Error> {
 }
 
 /// Writes the signal to send: the lead, the generated items, a second of silence.
-pub fn write_signal(path: &Path) -> Result<(), Error> {
-    let mut signal = lead();
-    for item in material::generated() {
+pub fn write_signal(path: &Path, layout: Layout) -> Result<(), Error> {
+    let mut signal = layout.lead();
+    for item in layout.items() {
         signal.extend(item.samples);
     }
     signal.resize(signal.len() + TAIL * 2, 0.0);
     let bytes: Vec<u8> = signal.iter().flat_map(|v| v.to_le_bytes()).collect();
     std::fs::write(path, bytes)?;
-    println!("LEAD_MS {LEAD_MS}");
     Ok(())
 }
 
@@ -118,19 +139,38 @@ fn median(all: &[Scores]) -> Scores {
     }
 }
 
-pub fn score(recording: &Path, kbps: u32, frame_ms: u32) -> Result<(), Error> {
+/// Runs of audible gap in `got` against `reference`, and their total length in windows.
+fn gaps(reference: &[f32], got: &[f32]) -> (u32, u32) {
+    let power = |w: &[f32]| w.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / w.len() as f64;
+    let (mut runs, mut windows, mut inside) = (0, 0, false);
+    for (r, g) in reference
+        .chunks(GAP_WINDOW * 2)
+        .zip(got.chunks(GAP_WINDOW * 2))
+    {
+        // -50 dBFS, and 15 dB under what was sent.
+        let gap = power(r) > 1e-5 && power(g) < power(r) * 0.0316;
+        runs += u32::from(gap && !inside);
+        windows += u32::from(gap);
+        inside = gap;
+    }
+    (runs, windows)
+}
+
+pub fn score(recording: &Path, kbps: u32, frame_ms: u32, layout: Layout) -> Result<(), Error> {
     let got = read(recording)?;
     let got_mono = mono(&got);
-    let lead_mono = mono(&lead());
+    let lead_mono = mono(&layout.lead());
+    let marker = layout.marker();
     let (mut offset, marker_match) = best_offset(
-        &lead_mono[MARKER],
+        &lead_mono[marker.clone()],
         &got_mono,
-        MARKER.start,
-        -(MARKER.start as isize)..=got_mono.len() as isize,
+        marker.start,
+        -(marker.start as isize)..=got_mono.len() as isize,
     );
 
-    let items = material::generated();
-    let mut at = LEAD_MS * 48;
+    let items = layout.items();
+    let mut at = layout.lead_ms * 48;
+    let (mut gap_runs, mut gap_windows) = (0, 0);
     let (mut moves, mut unmatched, mut blocks) = (0, 0, 0);
     let mut through_browser = vec![];
     let mut browser_blocks = vec![];
@@ -175,6 +215,9 @@ pub fn score(recording: &Path, kbps: u32, frame_ms: u32) -> Result<(), Error> {
         }
         through_browser.push(Reference::new(item.samples.clone()).score(&aligned));
         block_scores(&item.samples, &aligned, &mut browser_blocks);
+        let (runs, windows) = gaps(&item.samples, &aligned);
+        gap_runs += runs;
+        gap_windows += windows;
         at += reference_mono.len();
     }
 
@@ -223,6 +266,14 @@ pub fn score(recording: &Path, kbps: u32, frame_ms: u32) -> Result<(), Error> {
         "{:<12} {}  (mean of whole items, disturbances and all)",
         "mean",
         columns(&Scores::mean(&through_browser))
+    );
+    let all = Scores::mean(&browser_blocks);
+    println!(
+        "RESULT {{\"nmr_db\":{:.3},\"snr_db\":{:.3},\"median_nmr_db\":{:.3},\"gaps\":{gap_runs},\"gap_ms\":{}}}",
+        all.nmr_db,
+        all.snr_db,
+        median(&browser_blocks).nmr_db,
+        gap_windows * 10
     );
     Ok(())
 }

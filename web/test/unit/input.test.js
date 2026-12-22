@@ -32,7 +32,8 @@ test('pairing error messages', () => {
   assert.match(pairingError(423, { error: 'locked' }), /Pair a device/);
   assert.match(pairingError(409, { error: 'busy' }), /Another device is pairing right now; try again in a minute/);
   assert.match(pairingError(410, {}), /Request code/);
-  assert.match(pairingError(500), /Pairing failed \(500\)/);
+  assert.match(pairingError(404), /Pairing failed \(404\)/);
+  assert.match(pairingError(500), /Can't reach the PC \(500\)/);
 });
 
 import { pictureScale } from '../../js/input.js';

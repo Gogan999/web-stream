@@ -1,0 +1,469 @@
+// What the stage says while there is no live picture, on a phone, an iPhone's fill-window mode and a
+// desktop: each state's message and button, one announcement each, and nothing sent to the host.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdir } from 'node:fs/promises';
+import net from 'node:net';
+import { chromium } from 'playwright';
+import { spawnDevServer } from '../lib/dev-server.js';
+
+const ARGS = ['--autoplay-policy=no-user-gesture-required', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'];
+const PHONE = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true };
+const DESKTOP = { viewport: { width: 1280, height: 720 } };
+const MODES = [
+  { name: 'phone', context: PHONE },
+  { name: 'iPhone fill-window', context: PHONE, fake: true },
+  { name: 'desktop', context: DESKTOP },
+  { name: 'desktop fullscreen', context: DESKTOP, fullscreen: true },
+];
+// Set to a directory to keep a picture of each state.
+const SHOTS = process.env.STAGE_SHOTS;
+
+// A server that takes connections and never answers, so a socket stays connecting.
+async function deadEnd(t) {
+  const sockets = [];
+  const server = net.createServer((s) => sockets.push(s));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => {
+    for (const s of sockets) s.destroy();
+    server.close();
+  });
+  return `ws://127.0.0.1:${server.address().port}/ws`;
+}
+
+async function start(t, context, fake = false) {
+  const { base, server } = await spawnDevServer(t);
+  const browser = await chromium.launch({ args: ARGS });
+  t.after(() => browser.close());
+  const host = await (await browser.newContext()).newPage();
+  await host.goto(`${base}/dev/mock-host.html`);
+  await host.waitForFunction(() => window.mockLog?.some((e) => e.ev === 'signaling-open'));
+  const ctx = await browser.newContext(context);
+  const client = await ctx.newPage();
+  const errors = [];
+  client.on('pageerror', (e) => errors.push(e.message));
+  await client.addInitScript((fake) => {
+    if (fake) Element.prototype.requestFullscreen = () => Promise.reject(new Error('iPhone'));
+    // window.__ws sends the page's sockets elsewhere.
+    const Orig = window.WebSocket;
+    window.WebSocket = class extends Orig {
+      constructor(url, protocols) { super(window.__ws ?? url, protocols); }
+    };
+    const Pc = window.RTCPeerConnection;
+    window.__pcs = [];
+    window.RTCPeerConnection = function (...a) { const pc = new Pc(...a); window.__pcs.push(pc); return pc; };
+    window.RTCPeerConnection.prototype = Pc.prototype;
+    // Everything a screen reader is told.
+    window.__said = [];
+    addEventListener('DOMContentLoaded', () => {
+      const live = document.getElementById('announce');
+      new MutationObserver(() => window.__said.push(live.textContent)).observe(live, { childList: true });
+    });
+  }, fake);
+  await client.goto(`${base}/`);
+  await client.waitForSelector('#pair:not([hidden])');
+  return { base, server, browser, host, ctx, client, errors };
+}
+
+async function pair(host, client) {
+  await client.click('#pair-start');
+  await host.waitForFunction(() => window.mockPairingCode);
+  await client.fill('#pair-code', await host.evaluate(() => window.mockPairingCode));
+  await client.click('#pair-confirm');
+}
+
+const live = (client) => client.waitForFunction(() => document.getElementById('stage-connect').hidden
+  && document.getElementById('video').videoWidth > 0, null, { timeout: 20000 });
+const titled = (client, title) => client.waitForFunction((t) => {
+  const el = document.getElementById('stage-title');
+  return el.checkVisibility() && new RegExp(t).test(el.textContent);
+}, title, { timeout: 30000 });
+// Emptying the region says nothing.
+const said = async (client) => (await client.evaluate(() => window.__said)).filter(Boolean);
+const forget = (client) => client.evaluate(() => { window.__said.length = 0; });
+
+// The message is what is on top where it is drawn, inside the window, and the page has one next step.
+async function shows(client, name, title, button, shot) {
+  await titled(client, title);
+  assert.equal(await client.textContent('#connect-big'), button, name);
+  const bad = await client.evaluate(() => ['stage-title', 'connect-big', 'stage-detail'].filter((id) => {
+    const el = document.getElementById(id);
+    if (!el.checkVisibility()) return false;
+    const b = el.getBoundingClientRect();
+    const top = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+    return !el.contains(top) || b.left < 0 || b.right > innerWidth || b.top < 0 || b.bottom > innerHeight;
+  }));
+  assert.deepEqual(bad, [], name);
+  if (SHOTS) {
+    await mkdir(SHOTS, { recursive: true });
+    await client.screenshot({ path: `${SHOTS}/${shot}.png` });
+  }
+}
+
+// Reports a connection state the network did not produce; null goes back to the real one.
+const connectionState = (client, state) => client.evaluate((state) => {
+  const pc = window.__pcs.at(-1);
+  if (state) Object.defineProperty(pc, 'connectionState', { configurable: true, get: () => state });
+  else delete pc.connectionState;
+  pc.onconnectionstatechange();
+}, state);
+
+for (const { name, context, fake, fullscreen } of MODES) {
+  test(`${name}: every state is on the stage, said once, with its next step`, { timeout: 180000 }, async (t) => {
+    const { host, client, errors, server } = await start(t, context, fake);
+    const touch = !!context.hasTouch;
+    const press = (selector) => (touch ? client.tap(selector) : client.click(selector));
+    const file = name.replaceAll(' ', '-');
+    const see = (title, button, shot) => shows(client, `${name}: ${shot}`, title, button, `${file}-${shot}`);
+    const sent = async () => (await host.evaluate(() => window.mockLog)).filter((e) => e.ev === 'input');
+    const clearSent = () => host.evaluate(() => { window.mockLog.length = 0; });
+    const keysOffered = () => client.evaluate(() => ['kbd-toggle', 'keys-toggle'].map((id) => document.getElementById(id))
+      .map((el) => (el.checkVisibility() ? (el.disabled ? 'disabled' : 'on') : 'gone')));
+
+    if (SHOTS) await client.screenshot({ path: `${SHOTS}/${file}-pair-form.png` });
+    assert.match((await said(client)).at(-1), /isn't paired/);
+    await pair(host, client);
+    await live(client);
+    assert.match((await said(client)).at(-1), /^Connected to /);
+
+    if (fake || fullscreen) {
+      await press(touch ? '#touch-fullscreen' : '#fullscreen');
+      await client.waitForFunction(() => document.body.classList.contains('immersive'));
+    }
+    if (touch) assert.deepEqual(await keysOffered(), ['on', 'on']);
+    const disconnect = async () => {
+      if (!fake && !fullscreen) await press('#connect');
+      else await client.evaluate(() => document.getElementById('connect').click());
+    };
+
+    // Not connected.
+    await forget(client);
+    await disconnect();
+    await see('^Not connected$', 'Connect', 'idle');
+    assert.deepEqual(await said(client), ['Not connected']);
+    assert.deepEqual(await keysOffered(), ['gone', 'gone']);
+
+    // Connecting, to a socket that never answers; Cancel while it is pending.
+    const nowhere = await deadEnd(t);
+    await client.evaluate((url) => { window.__ws = url; }, nowhere);
+    await forget(client);
+    await press('#connect-big');
+    await see('^Connecting to ', 'Cancel', 'connecting');
+    assert.equal((await said(client)).length, 1);
+    await press('#connect-big');
+    await see('^Not connected$', 'Connect', 'cancelled');
+    // The rejected start of the cancelled session changes nothing.
+    await client.waitForTimeout(500);
+    assert.equal(await client.textContent('#status'), 'Not connected');
+    assert.deepEqual(errors, []);
+    await client.evaluate(() => { window.__ws = null; });
+
+    // An interruption that outlasts the grace: the host lets go, then the message covers the frozen
+    // picture, said once.
+    await press('#connect-big');
+    await live(client);
+    await host.waitForFunction(() => window.mockLog.some((e) => e.ev === 'handoff'));
+    await forget(client);
+    await clearSent();
+    const began = Date.now();
+    await connectionState(client, 'disconnected');
+    assert.equal(await client.isVisible('#stage-connect'), false, 'not at once');
+    await see('interrupted', 'Disconnect', 'interrupted');
+    assert.ok(Date.now() - began >= 1900, 'after the grace');
+    await host.waitForFunction(() => window.mockLog.some((e) => e.type === 'release-all'));
+    assert.deepEqual(await said(client), ['Connection interrupted. Waiting for it to return…']);
+    if (touch) assert.deepEqual(await keysOffered(), ['disabled', 'disabled']);
+    // Retrying is shown at once.
+    await client.evaluate((url) => { window.__ws = url; }, nowhere);
+    await connectionState(client, 'failed');
+    assert.match(await client.textContent('#stage-title'), /Trying again/);
+    await see('Trying again', 'Disconnect', 'reconnecting');
+    await client.evaluate(() => { window.__ws = null; });
+    await clearSent();
+    await press('#connect-big');
+    await see('^Not connected$', 'Connect', 'reconnect-cancelled');
+    await client.waitForTimeout(400);
+    assert.deepEqual((await sent()).filter((e) => e.type !== 'release-all'), []);
+
+    // Ended by the host.
+    for (const [reason, title, shot] of [['host_shutdown', 'shut down', 'ended-shutdown'], ['replaced', 'Another browser', 'ended-replaced']]) {
+      await press('#connect-big');
+      await live(client);
+      await host.waitForFunction(() => window.__control?.readyState === 'open');
+      await forget(client);
+      await host.evaluate((reason) => window.__control.send(JSON.stringify({ type: 'bye', reason })), reason);
+      await see(title, 'Connect again', shot);
+      assert.equal((await said(client)).length, 1, shot);
+      assert.match(await client.textContent('#stage-raw'), /^Disconnected: /);
+    }
+    // Informational messages on the toolbar are neither states nor announced.
+    await press('#connect-big');
+    await live(client);
+    await host.waitForFunction(() => window.__control?.readyState === 'open');
+    await forget(client);
+    await host.evaluate(() => window.__control.send(JSON.stringify({ type: 'error', message: 'just so you know' })));
+    await client.waitForFunction(() => /just so you know/.test(document.getElementById('status').textContent));
+    assert.deepEqual(await said(client), []);
+    assert.equal(await client.isVisible('#stage-connect'), false);
+
+    // Live, a press on the stream reaches the host as before. Desktop fullscreen is left out: the
+    // mouse cannot leave the stage and come back, which is how Desktop mode picks it up.
+    if (!fullscreen) {
+      await clearSent();
+      const video = await client.locator('#video').boundingBox();
+      const [x, y] = [video.x + video.width / 2, video.y + video.height / 2];
+      if (touch) await client.touchscreen.tap(x, y);
+      else {
+        await client.evaluate(() => {
+          const mode = document.getElementById('mouse-mode');
+          mode.value = 'absolute';
+          mode.dispatchEvent(new Event('change'));
+        });
+        await client.mouse.move(1, 1);
+        await client.mouse.click(x, y);
+      }
+      await host.waitForFunction(() => window.mockLog.some((e) => e.type === 'mouse-button'));
+    }
+
+    // The PC goes away: unreachable, told apart from unpaired.
+    await disconnect();
+    server.kill();
+    await new Promise((r) => (server.exitCode === null && server.signalCode === null ? server.once('exit', r) : r()));
+    await forget(client);
+    await press('#connect-big');
+    await see("^Can't reach ", 'Try again', 'unreachable');
+    assert.equal((await said(client)).length, 2, JSON.stringify(await said(client)));
+    assert.match((await said(client)).at(-1), /same network or tunnel/);
+    await forget(client);
+    await press('#connect-big');
+    await client.waitForFunction(() => window.__said.some((s) => /^Can't reach/.test(s)));
+    assert.deepEqual(errors, []);
+  });
+}
+
+for (const { name, context } of [MODES[0], MODES[2]]) {
+  test(`${name}: a PC that forgot this browser leads to pairing, from fill-window too`, { timeout: 90000 }, async (t) => {
+    const { host, ctx, client, errors } = await start(t, context, !!context.hasTouch);
+    const press = (selector) => (context.hasTouch ? client.tap(selector) : client.click(selector));
+    await pair(host, client);
+    await live(client);
+    await press(context.hasTouch ? '#touch-fullscreen' : '#fullscreen');
+    await client.waitForFunction(() => document.body.classList.contains('immersive'));
+    await client.evaluate(() => document.getElementById('connect').click());
+    await ctx.clearCookies();
+    await press('#connect-big');
+    await client.waitForSelector('#pair:not([hidden])', { timeout: 20000 });
+    await client.waitForFunction(() => !document.fullscreenElement && !document.body.classList.contains('immersive'));
+    assert.equal(await client.isVisible('#pair-start'), true);
+    assert.match((await said(client)).at(-1), /isn't paired/);
+    assert.deepEqual(errors, []);
+  });
+}
+
+for (const { name, context } of [MODES[0], MODES[2]]) {
+  test(`${name}: an interruption that mends itself is not mentioned and takes no click`, { timeout: 90000 }, async (t) => {
+    const { host, client, errors } = await start(t, context);
+    const touch = !!context.hasTouch;
+    await pair(host, client);
+    await live(client);
+    await host.waitForFunction(() => window.mockLog.some((e) => e.ev === 'handoff'));
+    if (!touch) {
+      await client.evaluate(() => {
+        const mode = document.getElementById('mouse-mode');
+        mode.value = 'absolute';
+        mode.dispatchEvent(new Event('change'));
+      });
+      await client.mouse.move(1, 1);
+    }
+    await forget(client);
+    await connectionState(client, 'disconnected');
+    await client.waitForTimeout(500);
+    assert.equal(await client.isVisible('#stage-connect'), false);
+    await host.evaluate(() => { window.mockLog.length = 0; });
+    const video = await client.locator('#video').boundingBox();
+    const [x, y] = [video.x + video.width / 2, video.y + video.height / 2];
+    await (touch ? client.touchscreen.tap(x, y) : client.mouse.click(x, y));
+    await host.waitForFunction(() => window.mockLog.some((e) => e.type === 'mouse-button' && !e.down));
+    await connectionState(client, null);
+    await client.waitForTimeout(2500);
+    assert.equal(await client.isVisible('#stage-connect'), false);
+    assert.deepEqual(await said(client), []);
+    if (touch) assert.equal(await client.isEnabled('#keys-toggle'), true);
+    assert.deepEqual(errors, []);
+  });
+}
+
+// What a tunnel or a sign-in wall answers while the PC behind it is off.
+const NOT_THE_HOST = [
+  { what: '502', status: 502, body: '<h1>Bad gateway</h1>' },
+  { what: 'an HTML 401', status: 401, body: '<h1>Sign in</h1>' },
+];
+const answers = ({ status, body }) => (route) => route.fulfill({ status, contentType: 'text/html', body, headers: { 'access-control-allow-origin': '*' } });
+
+for (const wall of NOT_THE_HOST) {
+  test(`${wall.what} from in front of this page's PC is unreachable, not unpaired`, { timeout: 90000 }, async (t) => {
+    const { host, client, errors } = await start(t, DESKTOP);
+    await pair(host, client);
+    await live(client);
+    await client.click('#connect');
+    await client.route('**/api/session', answers(wall));
+    await client.evaluate((url) => { window.__ws = url; }, 'ws://127.0.0.1:1/ws');
+    await client.click('#connect-big');
+    await titled(client, "^Can't reach ");
+    assert.equal(await client.isVisible('#pair'), false);
+    await client.reload();
+    await titled(client, "^Can't reach ");
+    assert.equal(await client.isVisible('#pair'), false);
+    // The PC is back: the pairing is as it was.
+    await client.unroute('**/api/session');
+    await client.click('#connect-big');
+    await live(client);
+    assert.deepEqual(errors, []);
+  });
+
+  test(`${wall.what} from in front of a saved PC keeps its token`, { timeout: 90000 }, async (t) => {
+    const { host, client, errors, browser } = await start(t, DESKTOP);
+    const other = (await spawnDevServer(t)).base.replace('127.0.0.1', 'localhost');
+    const otherHost = await (await browser.newContext()).newPage();
+    await otherHost.goto(`${other}/dev/mock-host.html`);
+    await otherHost.waitForFunction(() => window.mockLog?.some((e) => e.ev === 'signaling-open'));
+    await client.click('#pair-other');
+    await client.fill('#add-address', other);
+    await client.click('#add-start');
+    await otherHost.waitForFunction(() => window.mockPairingCode);
+    await client.fill('#add-code', await otherHost.evaluate(() => window.mockPairingCode));
+    await client.click('#add-confirm');
+    await live(client);
+    const saved = () => client.evaluate(() => JSON.parse(localStorage.getItem('ws-hosts')));
+    const [{ token }] = await saved();
+    await client.click('#connect');
+    await client.route(`${other}/api/session`, answers(wall));
+    await client.evaluate((url) => { window.__ws = url; }, 'ws://127.0.0.1:1/ws');
+    await client.click('#connect-big');
+    await titled(client, "^Can't reach ");
+    assert.equal(await client.isVisible('#add-pc'), false);
+    assert.equal((await saved())[0].token, token);
+    // The host's own "not paired" does forget it.
+    await client.route(`${other}/api/session`, (route) => route.fulfill({ status: 401, contentType: 'application/json', body: '{"paired":false}', headers: { 'access-control-allow-origin': '*' } }));
+    await client.click('#connect-big');
+    await client.waitForSelector('#add-pc:not([hidden])');
+    assert.ok(!(await saved())[0].token);
+    assert.deepEqual(errors, []);
+  });
+}
+
+// The page's own PC does not answer as it opens; "Try again" is then held until `answer` is called.
+for (const [what, answer] of [['answers', (route) => route.continue()], ['fails', (route) => route.abort()]]) {
+  test(`Cancel during "Checking the PC…" holds when the check then ${what}`, { timeout: 90000 }, async (t) => {
+    const { host, client, errors } = await start(t, DESKTOP);
+    await pair(host, client);
+    await live(client);
+    await client.route('**/api/session', (route) => route.abort());
+    await client.reload();
+    await titled(client, "^Can't reach ");
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    await client.route('**/api/session', async (route) => {
+      await gate;
+      await answer(route);
+    });
+    await client.click('#connect-big');
+    await titled(client, '^Checking the PC');
+    await client.click('#connect-big');
+    await titled(client, '^Not connected$');
+    release();
+    await client.waitForTimeout(1500);
+    assert.equal(await client.textContent('#stage-title'), 'Not connected');
+    assert.equal(await client.textContent('#status'), 'Not connected');
+    assert.equal(await client.textContent('#connect'), 'Connect');
+    assert.deepEqual(errors, []);
+  });
+}
+
+test('phone: the toolbar leaves the state to the stage, and the PC is named once', { timeout: 90000 }, async (t) => {
+  const { host, client, errors } = await start(t, PHONE);
+  assert.equal(await client.isVisible('#status'), true, 'the pairing form has only the toolbar');
+  await pair(host, client);
+  await live(client);
+  assert.equal(await client.isVisible('#status'), true);
+  await client.tap('#connect');
+  await titled(client, '^Not connected$');
+  assert.equal(await client.isVisible('#status'), false);
+  assert.equal(await client.isVisible('#pc-list'), true);
+  assert.equal(await client.isVisible('#stage-host'), false);
+  assert.deepEqual(errors, []);
+});
+
+test('phone: a host error sent while waiting for the picture is shown, and read once', { timeout: 90000 }, async (t) => {
+  const { host, client, errors } = await start(t, PHONE);
+  // No picture arrives: the stage stays up over a connected session.
+  await client.evaluate(() => Object.defineProperty(document.getElementById('video'), 'videoWidth', { get: () => 0 }));
+  await pair(host, client);
+  await titled(client, 'Waiting for the picture');
+  await client.waitForFunction(() => document.getElementById('status').textContent === 'Connected');
+  assert.equal(await client.isVisible('#status'), false, 'the stage says it');
+  await forget(client);
+  const message = 'video is not available: no encoder for H.265 on this GPU, and H.264 failed to start (NV_ENC_ERR_UNSUPPORTED_PARAM)';
+  const send = () => host.evaluate((message) => window.__control.send(JSON.stringify({ type: 'error', message })), message);
+  await send();
+  await send();
+  await client.waitForSelector('#stage-raw', { state: 'visible' });
+  await client.waitForTimeout(500);
+  assert.equal(await client.textContent('#stage-raw'), `Host: ${message}`);
+  assert.equal(await client.isVisible('#status'), true);
+  const cut = await client.evaluate(() => {
+    const el = document.getElementById('stage-raw');
+    const box = el.getBoundingClientRect();
+    return el.scrollWidth > el.clientWidth || box.left < 0 || box.right > innerWidth || box.bottom > innerHeight;
+  });
+  assert.equal(cut, false);
+  assert.deepEqual(await said(client), [`Host: ${message}`]);
+  if (SHOTS) await client.screenshot({ path: `${SHOTS}/phone-host-error.png` });
+  // The next state starts clean.
+  await client.tap('#connect');
+  await titled(client, '^Not connected$');
+  assert.equal(await client.isVisible('#stage-raw'), false);
+  assert.equal(await client.isVisible('#status'), false);
+  assert.deepEqual(errors, []);
+});
+
+test('a drop while the route is still being checked is not overwritten by "Connected"', { timeout: 90000 }, async (t) => {
+  const { host, client, errors } = await start(t, DESKTOP);
+  await pair(host, client);
+  await live(client);
+  await client.evaluate(() => {
+    const pc = window.__pcs.at(-1);
+    pc.onconnectionstatechange();
+    Object.defineProperty(pc, 'connectionState', { configurable: true, get: () => 'disconnected' });
+    pc.onconnectionstatechange();
+  });
+  await titled(client, 'Connection interrupted');
+  assert.equal(await client.textContent('#status'), 'Connection interrupted…');
+  assert.deepEqual(errors, []);
+});
+
+test('pair form: the next step is marked, and disabled buttons look it', { timeout: 60000 }, async (t) => {
+  const { host, client, errors } = await start(t, PHONE);
+  const look = () => client.evaluate(() => ['pair-start', 'pair-confirm'].map((id) => {
+    const el = document.getElementById(id);
+    const style = getComputedStyle(el);
+    return [el.classList.contains('primary'), el.disabled, style.opacity, style.cursor];
+  }));
+  assert.deepEqual(await look(), [[true, false, '1', 'default'], [false, true, '0.4', 'not-allowed']]);
+  await client.tap('#pair-start');
+  await host.waitForFunction(() => window.mockPairingCode);
+  assert.deepEqual(await look(), [[false, false, '1', 'default'], [true, false, '1', 'default']]);
+  assert.equal(await client.locator('#pair-msg.failed').count(), 0);
+  const code = await host.evaluate(() => window.mockPairingCode);
+  await client.fill('#pair-code', code === '000000' ? '111111' : '000000');
+  await client.tap('#pair-confirm');
+  await client.waitForSelector('#pair-msg.failed');
+  assert.match(await client.textContent('#pair-msg'), /Wrong code, 2 attempts left\. Check/);
+  if (SHOTS) await client.screenshot({ path: `${SHOTS}/pair-form-wrong-code.png` });
+  await client.route('**/api/pair/start', (route) => route.abort());
+  await client.tap('#pair-start');
+  await client.waitForFunction(() => /^Can't reach the PC\./.test(document.getElementById('pair-msg').textContent));
+  // Disabled controls elsewhere get the same treatment.
+  assert.equal(await client.evaluate(() => getComputedStyle(document.getElementById('display')).opacity), '0.4');
+  assert.deepEqual(errors, []);
+});

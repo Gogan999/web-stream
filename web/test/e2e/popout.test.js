@@ -3,17 +3,11 @@
 // or the host can't stream the second monitor.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
-
-const port = 23000 + Math.floor(Math.random() * 500);
-const base = `http://127.0.0.1:${port}`;
+import { startDevServer } from '../lib/dev-server.js';
 
 test('pop out turns the second monitor on', { timeout: 60000 }, async (t) => {
-  const server = spawn(process.execPath, [fileURLToPath(new URL('../../dev/server.mjs', import.meta.url)), String(port)], { stdio: ['ignore', 'pipe', 'inherit'] });
-  t.after(() => server.kill());
-  await new Promise((r) => server.stdout.once('data', r));
+  const base = await startDevServer(t);
 
   const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'] });
   t.after(() => browser.close());

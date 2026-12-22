@@ -11,6 +11,8 @@ const CONTROLS = 'button, select, input:not([type="hidden"]):not([type="file"]),
 const OPENERS = { more: '#more-toggle', files: '#files-toggle', keys: '#keys-toggle' };
 // Offered only in some states (a shared file, a finished auto-tune, ...): shown by the test.
 const STATE_DEPENDENT = ['pc-quick', 'clipboard', 'display-quick', 'sas', 'files-toggle', 'to-host', 'autotune-keep', 'diag-save', 'unpair', 'zoom-reset', 'zoom-pan', 'touch-paste', 'keys-sas', 'touch-settings'];
+// Type on the host: not offered until connected.
+const NEEDS_SESSION = ['kbd-toggle', 'keys-toggle'];
 // Need a host: shown only when not connected. Connected, they must be on screen by themselves.
 const NEEDS_HOST = ['popout'];
 // Disabled when not connected, and why: enabled by the test then. Anything else that is disabled
@@ -123,6 +125,10 @@ for (const { name, roots, context } of VIEWPORTS) {
         await setConnected(connected).catch(named);
         at = `${where}, closing panels`;
         await toClosedState().catch(named);
+        if (!connected && (NEEDS_SESSION.includes(c.id) || c.panel === 'keys')) {
+          assert.equal(await client.isVisible(`#${c.root} ${c.id ? `#${c.id}` : 'button'} >> nth=0`), false, `${where} is offered`);
+          continue;
+        }
         await offerAll(connected);
         clicks = 0;
         const target = client.locator(`#${c.root}`).locator(CONTROLS).nth(c.i);

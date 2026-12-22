@@ -21,7 +21,7 @@
 <header id="bar">
   <button id="connect" type="button">Connect</button>
   <select id="pc-quick" aria-label="PC" title="Switch to another saved PC" hidden></select>
-  <span id="status" data-state="idle">Not connected</span>
+  <span id="status" data-state="idle" data-echo>Not connected</span>
   <span class="spacer"></span>
   <button id="clipboard" type="button" hidden title="Send this device's clipboard to the host. When the host has copied something new that this browser could not store yet, it reads Copy from PC: press it to store it here.">Clipboard</button>
   <select id="display-quick" aria-label="Display" title="Switch the host display (Ctrl+Alt+Shift+1-9)" hidden></select>
@@ -157,9 +157,9 @@
         <p id="autoconnect-note" class="note">Connects as soon as this page opens.</p>
       </div>
       <div class="setting">
-        <button id="update-host" type="button" disabled aria-describedby="update-host-note" title="Updates the host to the latest main and restarts it (scripts\update.ps1 on the host). Needs the tray app's &quot;let the browser update and restart this host&quot; setting.">Update host</button>
+        <button id="update-host" type="button" disabled aria-describedby="update-host-note" title="Updates the host to the latest main and restarts it (scripts\update.ps1 on the host). Needs the tray app's &quot;Let the browser update and restart this host&quot; setting.">Update host</button>
         <p id="update-host-note" class="note">Installs the newest web-stream on the PC and restarts it. The PC must allow it.</p>
-        <button id="diag-save" type="button" hidden aria-describedby="diag-save-note" title="Temporary: the browser side of a WS_DIAG run (page opened with ?diag)">Save diag log</button>
+        <button id="diag-save" type="button" hidden aria-describedby="diag-save-note" title="The browser side of a WS_DIAG run (page opened with ?diag)">Save diag log</button>
         <p id="diag-save-note" class="note">Downloads a troubleshooting log.</p>
       </div>
       <div class="setting">
@@ -199,7 +199,10 @@
 </form>
 <main id="stage" tabindex="-1">
   <div id="stage-connect">
+    <h2 id="stage-title">Not connected</h2>
+    <p id="stage-detail" hidden></p>
     <button id="connect-big" type="button">Connect</button>
+    <p id="stage-raw" hidden></p>
     <p id="stage-host" hidden></p>
     <section id="pcs" aria-label="Saved PCs">
       <ul id="pc-list"></ul>
@@ -219,8 +222,8 @@
     <button id="touch-settings" type="button" aria-expanded="false" aria-controls="more" hidden>Settings</button>
     <button id="zoom-pan" type="button" aria-pressed="false" title="On: two-finger drag moves around the zoomed view. Off: it scrolls on the host. Moving a pinch pans either way." hidden>Pan</button>
     <button id="zoom-reset" type="button" title="Zoom back out to the whole screen" hidden>Fit</button>
-    <button id="kbd-toggle" type="button" aria-pressed="false" title="On-screen keyboard">Keyboard</button>
-    <button id="keys-toggle" type="button" aria-pressed="false" title="Esc, Tab, Ctrl, Alt, Win, arrows">Keys</button>
+    <button id="kbd-toggle" type="button" aria-pressed="false" title="On-screen keyboard" hidden>Keyboard</button>
+    <button id="keys-toggle" type="button" aria-pressed="false" title="Esc, Tab, Ctrl, Alt, Win, arrows" hidden>Keys</button>
     <button id="touch-paste" type="button" title="Paste this device's clipboard on the host" hidden>Paste</button>
     <button id="touch-fullscreen" type="button">Fullscreen</button>
   </div>
@@ -248,5 +251,6 @@
   </div>
   <textarea id="kbd-input" tabindex="-1" aria-label="On-screen keyboard input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="enter"></textarea>
 </main>
+<p id="announce" role="status"></p>
 </body>
 </html>

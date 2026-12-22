@@ -17,7 +17,22 @@ limits noted under [Phones and tablets](#phones-and-tablets).
   The browser may warn about the certificate the first time; that is
   expected and explained in Getting started.
 
-Not connected, a large **Connect** button sits in the middle of the page.
+While there is no live picture, the middle of the page says why and holds the
+next step, fullscreen included:
+
+| It says | Button |
+|---|---|
+| Not connected | **Connect** |
+| Connecting to the PC | **Cancel** |
+| Connected, waiting for the picture | **Disconnect** |
+| Connection interrupted, waiting for it to return (after 2 seconds) | **Disconnect** |
+| Connection lost, trying again | **Disconnect** |
+| The connection failed, or the PC ended the session, with what to do about it | **Connect again** |
+| Can't reach the PC: check it is on and on this network or tunnel | **Try again** |
+| This browser isn't paired with the PC | **Pair this browser** (without saved PCs the pairing form opens by itself) |
+
+Leaving fullscreen is automatic when the pairing form has to be shown.
+
 Connected, the toolbar holds **Connect/Disconnect** and the status, then:
 a **display** switch (only when the host has two or more displays), **Mouse**
 (Game / Desktop; Trackpad / Direct on a touch screen), **Mic** (on/off),
@@ -201,7 +216,9 @@ limits below.
 - The Settings dropdown spans a narrow screen and its controls are
   finger-sized. Buttons over the stream (top right) stay available in
   fullscreen: **Settings** (fullscreen only), **Fit** (while zoomed),
-  **Keyboard**, **Keys** and **Fullscreen**.
+  **Keyboard**, **Keys** and **Fullscreen**. **Keyboard** and **Keys** appear
+  once connected, and are greyed out while the connection is interrupted or
+  being retried.
 - Pinching the toolbar, Settings, or the pairing and connect screens zooms
   the page. While the page is zoomed, touches on the stream only move the
   page and nothing is sent to the host: pinch back out to carry on.

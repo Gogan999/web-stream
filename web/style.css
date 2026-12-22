@@ -19,6 +19,7 @@ body { display: flex; flex-direction: column; height: 100vh; height: var(--app-h
 :is(#bar, .panel) button[aria-pressed="true"] { background: #3d4f6b; }
 :is(#bar, .panel) input[type="checkbox"] { margin: 0 2px 0 0; vertical-align: middle; }
 #more-toggle .icon { display: none; }
+button:disabled, select:disabled, input:disabled { opacity: .4; cursor: not-allowed; }
 #status[data-state="connected"] { color: #7c7; }
 #status[data-state="connecting"] { color: #cc7; }
 #status[data-state="failed"] { color: #e77; }
@@ -50,13 +51,24 @@ body.more-open #more, body.files-open #files { display: block; }
 .hint { color: #a8a8a8; margin: 0; }
 #files { width: 360px; }
 
-/* Not connected: one large Connect button in the middle of the stage. */
+/* No live picture: what is going on and the one next step, in the middle of the stage. */
 #stage-connect { position: absolute; inset: 0; z-index: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; justify-content: safe center; gap: 12px; padding: 16px max(16px, var(--sar)) max(16px, var(--sab)) max(16px, var(--sal)); }
 #stage-connect > * { flex-shrink: 0; }
+/* Under the buttons over the stream, where there are any. */
+body:is(.touch, .fake-fs) #stage-connect { padding-top: calc(var(--stage-top, 0px) + var(--touchbar-height, 0px) + 12px); }
+/* With a session up, the message lies over the stream: only what it shows takes presses. */
+body.connected #stage-connect { pointer-events: none; background: rgba(0, 0, 0, .65); }
+body.connected #stage-connect > * { pointer-events: auto; }
+body.connected #stage-host { display: none; }
+#stage-title, #stage-detail, #stage-raw { margin: 0; max-width: 420px; text-align: center; overflow-wrap: anywhere; }
+#stage-title { font-size: 18px; font-weight: 600; color: #eee; }
+#stage-detail { font-size: 15px; line-height: 1.4; color: #ccc; }
+#stage-raw { font-size: 12px; color: #999; }
+/* Read out by screen readers, not shown. */
+#announce { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 #connect-big { font: 600 20px system-ui, sans-serif; color: #fff; background: #3d4f6b; border: 1px solid #5d7399; border-radius: 8px; padding: 14px 40px; min-height: 52px; }
 #connect-big:hover { background: #4a5e80; }
 #stage-host { margin: 0; color: #aaa; font-size: 15px; text-align: center; overflow-wrap: anywhere; }
-body.connected #stage-connect, body.fake-fs #stage-connect { display: none; }
 .file-list { list-style: none; margin: 0; padding: 0; align-self: stretch; display: flex; flex-direction: column; gap: 8px; }
 .file-list li { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; align-items: center; }
 .file-list .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -86,7 +98,9 @@ body.dual #video, body.dual #video2 { flex: 1 1 0; min-width: 0; width: auto; }
 #pair label, #add-pc label { display: flex; flex-direction: column; gap: 4px; }
 #pair input, #pair button, #add-pc input, #add-pc button { font: inherit; color: #eee; background: #2b2b2b; border: 1px solid #444; padding: 6px 8px; }
 #pair-code, #add-code { font-size: 20px; letter-spacing: 6px; }
-#pair-msg, #add-msg { color: #e77; min-height: 1em; margin: 0; }
+#pair-msg, #add-msg { color: #ccc; min-height: 1em; margin: 0; }
+#pair-msg.failed, #add-msg.failed { color: #e77; }
+#pair button.primary, #add-pc button.primary { color: #fff; background: #3d4f6b; border-color: #8bb4ff; }
 #add-pc .row { display: flex; gap: 8px; }
 #add-pc .row button { flex: 1; }
 .hint-block { margin: 0; padding: 8px; border: 1px solid #5a4a20; background: #2a2414; color: #ddc; line-height: 1.4; }
@@ -143,6 +157,8 @@ body.fake-fs #bar { display: none; }
   /* A phone's toolbar: shorter buttons, and the status takes a line of its own if it must. */
   #bar { flex-wrap: wrap; gap: 4px; }
   #status { flex: 1 1 60px; }
+  /* What the stage already says. Unpaired or adding, there is no stage. */
+  body.staged:not(.unpaired):not(.adding) #status[data-echo] { visibility: hidden; }
   #bar .spacer { display: none; }
   #mouse-toggle .lead, #more-toggle .word { display: none; }
   #more-toggle .icon { display: inline; }

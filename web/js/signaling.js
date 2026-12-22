@@ -24,7 +24,7 @@ export class Signaling extends EventTarget {
       const ws = new WebSocket(this.url, protocolsFor(this.token));
       this.ws = ws;
       ws.onopen = () => resolve();
-      ws.onerror = () => reject(new Error('Could not reach host (or not paired)'));
+      ws.onerror = () => reject(new Error('Could not reach host'));
       ws.onclose = (e) => this.dispatchEvent(new CustomEvent('close', { detail: e }));
       ws.onmessage = (e) => {
         let msg;

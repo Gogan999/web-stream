@@ -149,6 +149,94 @@ test('desktop: Settings and Files hold the keys, close on Esc and give focus bac
   assert.deepEqual(errors, []);
 });
 
+// The panels are gone and Tab is the pairing form's.
+async function formHasKeys(client, form, field) {
+  await client.waitForSelector(`#${form}:not([hidden])`);
+  for (const panel of ['more', 'files']) assert.equal(await isOpen(client, panel), false, `${panel} under ${form}`);
+  await client.focus(`#${field}`);
+  await client.keyboard.press('Tab');
+  const next = await focused(client);
+  assert.notEqual(next, field, 'Tab does not move');
+  assert.equal(await client.evaluate((id) => document.getElementById(id).contains(document.activeElement), form), true, `Tab is at ${next}`);
+  await client.keyboard.press('Shift+Tab');
+  assert.equal(await focused(client), field, 'Shift+Tab does not come back');
+}
+
+// Pairs again without the pointer; no panel comes back and the host hears the keys.
+async function pairByKeyboard(page) {
+  const { host, client } = page;
+  await host.evaluate(() => { window.mockPairingCode = null; });
+  await client.focus('#pair-start');
+  await client.keyboard.press('Enter');
+  await host.waitForFunction(() => window.mockPairingCode);
+  await client.waitForSelector('#pair-code:focus');
+  await client.keyboard.type(await host.evaluate(() => window.mockPairingCode));
+  await client.keyboard.press('Enter');
+  await live(client);
+  for (const panel of ['more', 'files']) assert.equal(await isOpen(client, panel), false, `${panel} after pairing`);
+  await client.evaluate(() => {
+    const mode = document.getElementById('mouse-mode');
+    mode.value = 'absolute';
+    mode.dispatchEvent(new Event('change'));
+  });
+  await client.mouse.move(200, 500);
+  await keyArrives(page);
+}
+
+const revoke = async (host) => {
+  await host.waitForFunction(() => window.__control?.readyState === 'open');
+  await host.evaluate(() => window.__control.send(JSON.stringify({ type: 'bye', reason: 'revoked' })));
+};
+
+test('unpairing from Settings closes it, and the pairing form has the keys', { timeout: 90000 }, async (t) => {
+  const page = await start(t, DESKTOP);
+  const { client, errors } = page;
+  client.on('dialog', (d) => d.accept());
+  await client.click('#more-toggle');
+  await client.click('#unpair');
+  await formHasKeys(client, 'pair', 'device-name');
+  await pairByKeyboard(page);
+  assert.deepEqual(errors, []);
+});
+
+for (const [panel, toggle] of [['more', 'more-toggle'], ['files', 'files-toggle']]) {
+  test(`a revoke with ${panel} open closes it, and the pairing form has the keys`, { timeout: 90000 }, async (t) => {
+    const page = await start(t, DESKTOP);
+    const { host, client, errors } = page;
+    await share(host, client);
+    await client.click(`#${toggle}`);
+    assert.equal(await isOpen(client, panel), true);
+    await client.context().clearCookies();
+    await revoke(host);
+    await formHasKeys(client, 'pair', 'device-name');
+    await pairByKeyboard(page);
+    assert.deepEqual(errors, []);
+  });
+}
+
+test('Add a PC for a saved PC that revoked closes the open panel and takes the keys', { timeout: 90000 }, async (t) => {
+  const { client, errors } = await start(t, DESKTOP);
+  const other = (await startDevServer(t)).replace('127.0.0.1', 'localhost');
+  const host = await (await client.context().browser().newContext()).newPage();
+  await host.goto(`${other}/dev/mock-host.html`);
+  await host.waitForFunction(() => window.mockLog?.some((e) => e.ev === 'signaling-open'));
+  await client.click('#connect');
+  await client.click('#pc-add');
+  await client.fill('#add-address', other);
+  await client.click('#add-start');
+  await host.waitForFunction(() => window.mockPairingCode);
+  await client.fill('#add-code', await host.evaluate(() => window.mockPairingCode));
+  await client.click('#add-confirm');
+  await live(client);
+  await client.click('#more-toggle');
+  await client.route(`${other}/api/session`, (route) => route.fulfill({ status: 401, contentType: 'application/json', body: '{"paired":false}', headers: { 'access-control-allow-origin': '*' } }));
+  await revoke(host);
+  await client.waitForSelector('#add-pc:not([hidden])');
+  assert.equal(await focused(client), 'add-address');
+  await formHasKeys(client, 'add-pc', 'add-address');
+  assert.deepEqual(errors, []);
+});
+
 const TOUCH = [
   { name: 'phone', context: PHONE },
   { name: 'phone sideways', context: LANDSCAPE },

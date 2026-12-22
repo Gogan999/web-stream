@@ -509,6 +509,9 @@ test('phone: with a saved PC to show, "Host unreachable" stays on the toolbar', 
   await client.reload();
   await client.waitForFunction(() => document.getElementById('status').textContent === 'Host unreachable');
   assert.equal(await client.isVisible('#status'), true);
+  // It is about the page's own PC, not the one on the stage.
+  assert.equal(await client.isVisible('#stage-title'), true);
+  assert.doesNotMatch(await client.textContent('#stage-connect'), /Host unreachable/);
   assert.deepEqual(errors, []);
 });
 

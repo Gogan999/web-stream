@@ -116,11 +116,12 @@ let remoteUpdate = false;
 // and fullscreen has no toolbar.
 let notice = '';
 // `echo`: the stage already says this, so a narrow screen drops it from the toolbar (style.css).
-function setStatus(text, state, echo = false) {
+// `aside`: not about the PC on the stage, so the stage leaves it out.
+function setStatus(text, state, echo = false, aside = false) {
   ui.status.textContent = text;
   ui.status.dataset.state = state;
   ui.status.toggleAttribute('data-echo', echo);
-  if (echo) return;
+  if (echo || aside) return;
   notice = text;
   showStage();
 }
@@ -1753,8 +1754,17 @@ ui.pcQuick.addEventListener('change', () => {
 // Pairing this page's own host: the host sets an HttpOnly cookie once the code is confirmed.
 let pairingId = null;
 
+// A pairing form takes the keys, so no panel may stay open under it.
+function closePanels() {
+  setSettingsOpen(false);
+  setFilesOpen(false);
+}
+
 function setPairForm(on) {
-  if (on) hideAddPc();
+  if (on) {
+    closePanels();
+    hideAddPc();
+  }
   document.body.classList.toggle('unpaired', on);
   ui.pair.hidden = !on;
   if (!on && connection.phase === 'unpaired') setPhase('idle');
@@ -1794,7 +1804,7 @@ async function checkPairing(wanted = () => true) {
     renderPcs();
     // With no PC to connect to, the stage says this itself.
     // A stream from another PC, started meanwhile, keeps its own status.
-    if (!sessionLive()) setStatus('Host unreachable', 'failed', !target);
+    if (!sessionLive()) setStatus('Host unreachable', 'failed', !target, isRemote(target));
     if (!target) setPhase('unreachable');
     return false;
   }
@@ -1886,6 +1896,7 @@ let adding = null;
 function showAddPc(address = '', message = '') {
   leaveFullscreen();
   setPairForm(false);
+  closePanels();
   document.body.classList.add('adding');
   ui.addPc.hidden = false;
   ui.addAddress.value = address ? hosts.hostLabel(address) : ui.addAddress.value;

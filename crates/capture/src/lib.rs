@@ -596,9 +596,9 @@ impl VideoPipeline {
         }
     }
 
-    /// Encodes only the keyframes asked for (and a new pipeline's first frame), or everything
-    /// again: the next frame then refers to the last keyframe.
-    pub fn set_held(&self, held: bool) {
+    /// Encodes only the keyframes asked for (and a new pipeline's first frame) for at most `held`,
+    /// or everything again: the next frame then refers to the last keyframe.
+    pub fn set_held(&self, held: Option<std::time::Duration>) {
         match self.inner {
             #[cfg(any(windows, target_os = "linux"))]
             Pipeline::Platform(ref p) => p.set_held(held),

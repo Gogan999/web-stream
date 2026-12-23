@@ -63,7 +63,7 @@
 //! **Measurement switch:** `WS_G50_PARK=old` (read once) keeps parked video encoding, as before.
 //! The capture's `encode_pause` diag lines show each pause and resume.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -245,6 +245,7 @@ pub async fn run(
         transfers: None,
         peer: 0,
         transfer_device: String::new(),
+        live_device: None,
         peers: peers.clone(),
         transitions: 0,
         sent: Arc::default(),
@@ -519,6 +520,8 @@ struct Media {
     peer: u64,
     /// The device `transfers` and `previous_bwe` belong to.
     transfer_device: String,
+    /// The device the running media was started for.
+    live_device: Option<String>,
     peers: PeerCount,
     /// Connected and Disconnected events handled, for [`Transport::set_input_sink`].
     transitions: u64,
@@ -706,6 +709,7 @@ impl Media {
         }
         let old = ws_capture::ttff_old();
         tracing::info!("browser connected; starting media");
+        self.live_device = Some(self.transfer_device.clone());
         self.start_opening();
         let rumble = {
             let tx = self.control_tx.clone();
@@ -787,8 +791,12 @@ impl Media {
                 live.video = Some(video);
                 self.apply_bitrate(true);
                 // Last, so the keyframe asked for above is the one the pause ends with, at the
-                // bitrate just set. Without a pause (`WS_G50_PARK=old`) this does nothing.
+                // bitrate just set. Without a pause (`WS_G50_PARK=old`) this does nothing. Another
+                // device than the one that left starts without an estimate, so with a hold.
                 if let Some(video) = self.lane_video(0) {
+                    if self.opening {
+                        video.pipeline.set_held(Some(OPENING));
+                    }
                     video.pipeline.set_paused(false);
                 }
                 if self.video_outdated() {
@@ -1075,9 +1083,9 @@ impl Media {
         tracing::info!("picking up the capture opened for this connection");
         self.attach_video(0, &video.pipeline);
         if self.opening {
-            video.pipeline.set_held(true);
+            video.pipeline.set_held(Some(OPENING));
         }
-        gate.open();
+        gate.open(ws_proto::mono_now());
         video.pipeline.request_keyframe();
         self.keyframe_covered = true;
         let config = video.config.clone();
@@ -1240,9 +1248,13 @@ impl Media {
         self.unsent.clear();
         // Before the video is parked, or it would come back held.
         self.end_opening("disconnected");
-        if let Some(bps) = self.last_bwe.take() {
+        if let Some(bps) = self.last_bwe.take()
+            // Not if another device's connection has taken over already (`Media::sync_peer`).
+            && self.live_device.as_ref() == Some(&self.transfer_device)
+        {
             self.previous_bwe = Some((bps, Instant::now()));
         }
+        self.live_device = None;
         self.rebuild_pending = false;
         self.keyframe_covered = false;
         self.waking = None;
@@ -1572,7 +1584,7 @@ impl Media {
         }
         ws_diag::diag!("opening", "over why={why} bwe={:?}", self.last_bwe);
         if let Some(video) = self.lane_video(0) {
-            video.pipeline.set_held(false);
+            video.pipeline.set_held(None);
         }
     }
 
@@ -2738,16 +2750,20 @@ fn prewarm_fits(opened: &VideoConfig, wanted: Option<&VideoConfig>) -> bool {
 /// connection (skipped) nor frames the browser can't decode yet (dropped as broken, and counted as
 /// lost). Old-arm and ordinary pipelines have none.
 #[derive(Debug, Clone, Default)]
-struct Gate(Arc<AtomicBool>);
+struct Gate(Arc<AtomicU64>);
 
 impl Gate {
-    fn open(&self) {
-        self.0.store(true, Ordering::Relaxed);
+    /// Opens at `now` ([`ws_proto::mono_now`]; 0 is shut).
+    fn open(&self, now: u64) {
+        self.0.store(now.max(1), Ordering::Relaxed);
     }
 
-    /// Whether a frame may pass, given whether the frames before it were `held`.
-    fn passes(&self, held: &mut bool, keyframe: bool) -> bool {
-        if *held && self.0.load(Ordering::Relaxed) && keyframe {
+    /// Whether a frame whose encode started at `encode_start` may pass, given whether the frames
+    /// before it were `held`. A keyframe already in the encoder when the gate opened may not: the
+    /// one asked for on opening follows it, and a slow link should not get both.
+    fn passes(&self, held: &mut bool, keyframe: bool, encode_start: u64) -> bool {
+        let opened = self.0.load(Ordering::Relaxed);
+        if *held && opened != 0 && keyframe && encode_start >= opened {
             *held = false;
         }
         !*held
@@ -2770,7 +2786,7 @@ async fn forward_video(
     while let Some(mut frame) = frames.recv().await {
         if let Some(gate) = &gate {
             let was_held = held;
-            if !gate.passes(&mut held, frame.keyframe) {
+            if !gate.passes(&mut held, frame.keyframe, frame.encode_start_time) {
                 held_frames += 1;
                 continue;
             }
@@ -3072,18 +3088,20 @@ mod tests {
         let gate = Gate::default();
         let mut held = true;
         // Before the connection, even a keyframe is held back.
-        assert!(!gate.passes(&mut held, true));
-        assert!(!gate.passes(&mut held, false));
-        gate.open();
+        assert!(!gate.passes(&mut held, true, 100));
+        assert!(!gate.passes(&mut held, false, 100));
+        gate.open(100);
         // In use, but the browser can't decode from a P-frame.
-        assert!(!gate.passes(&mut held, false));
-        assert!(gate.passes(&mut held, true));
-        assert!(gate.passes(&mut held, false));
+        assert!(!gate.passes(&mut held, false, 100));
+        // One that was in the encoder already: the keyframe asked for on opening comes next.
+        assert!(!gate.passes(&mut held, true, 99));
+        assert!(gate.passes(&mut held, true, 100));
+        assert!(gate.passes(&mut held, false, 100));
         // A clone is the same gate (the parked pipeline and its forwarding task share it).
         let shared = Gate::default();
         let mut held = true;
-        shared.clone().open();
-        assert!(shared.passes(&mut held, true));
+        shared.clone().open(100);
+        assert!(shared.passes(&mut held, true, 100));
     }
 
     #[test]

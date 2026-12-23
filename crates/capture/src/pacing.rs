@@ -86,7 +86,8 @@
 //! right behind it would share a slow link with the transport's start-up probes and fill its
 //! queue, and many pictures don't compress far enough at full size to let that queue drain again.
 //! [`Scheduler::set_held`] lets keyframes through and nothing else, so that picture stands alone
-//! until the host knows more. Unlike after a pause, the browser has the keyframe the next frame
+//! until the host knows more. The host says how long at most, so a hold ends even if the host is
+//! busy when it should let go. Unlike after a pause, the browser has the keyframe the next frame
 //! refers to, so letting go does not cost another one.
 //!
 //! # Measurement switches (GOAL-50, G-D14)
@@ -575,6 +576,15 @@ impl RateBudget {
         self.bits_per_sec = f64::from(kbps.max(1)) * 1000.0;
     }
 
+    /// Takes a higher rate from `now` on, for what is already owed too.
+    fn raise_rate(&mut self, now: Instant, kbps: u32) {
+        if f64::from(kbps) * 1000.0 > self.bits_per_sec {
+            self.owed = self.owed_at(now);
+            self.at = Some(now);
+            self.set_rate(kbps);
+        }
+    }
+
     fn owed_at(&self, now: Instant) -> f64 {
         let drained = self
             .at
@@ -659,8 +669,8 @@ pub(crate) struct Scheduler {
     idr_next: bool,
     /// Since when nothing is encoded, whatever is asked for ([`Self::set_paused`]).
     paused: Option<Instant>,
-    /// Only keyframes are encoded ([`Self::set_held`]).
-    held: bool,
+    /// Until when only keyframes are encoded ([`Self::set_held`]).
+    held: Option<Instant>,
 }
 
 impl Scheduler {
@@ -686,13 +696,14 @@ impl Scheduler {
             repair_requested: false,
             idr_next: true,
             paused: None,
-            held: false,
+            held: None,
         }
     }
 
-    /// Holds everything but keyframes back, or lets it go again (see the module docs).
-    pub(crate) fn set_held(&mut self, held: bool) {
-        self.held = held;
+    /// Holds everything but keyframes back for at most `held`, or lets it go again (see the module
+    /// docs).
+    pub(crate) fn set_held(&mut self, now: Instant, held: Option<Duration>) {
+        self.held = held.map(|d| now + d);
     }
 
     /// Stops encoding, or starts it again with a keyframe of the newest image, at once (see the
@@ -723,6 +734,14 @@ impl Scheduler {
     pub(crate) fn pace_by_bitrate(mut self, kbps: u32) -> Self {
         self.budget = Some(RateBudget::new(kbps));
         self
+    }
+
+    /// A new bitrate was asked for. The encoder gets it with the next encode; a higher one counts
+    /// from now, since what is owed at the old one may be what that encode waits for.
+    pub(crate) fn bitrate_asked(&mut self, now: Instant, kbps: u32) {
+        if let Some(b) = &mut self.budget {
+            b.raise_rate(now, kbps);
+        }
     }
 
     /// The bitrate to spend changed.
@@ -804,13 +823,13 @@ impl Scheduler {
     }
 
     /// Whether a hold keeps back what would be encoded next.
-    fn holds(&self) -> bool {
-        self.held && !self.keyframe_requested && !self.idr_next
+    fn holds(&self, now: Instant) -> bool {
+        self.held.is_some_and(|until| now < until) && !self.keyframe_requested && !self.idr_next
     }
 
     /// Whether [`Self::poll`] would return a job now.
     pub(crate) fn due(&self, now: Instant) -> bool {
-        if !self.has_image || self.paused.is_some() || self.holds() {
+        if !self.has_image || self.paused.is_some() || self.holds(now) {
             return false;
         }
         let paced = match self.pending {
@@ -876,7 +895,7 @@ impl Scheduler {
 
     /// How long to wait for the next desktop update.
     pub(crate) fn wait(&self, now: Instant) -> Duration {
-        if self.paused.is_some() || self.holds() {
+        if self.paused.is_some() || self.holds(now) {
             // Never zero, however overdue the held image is: the capture thread would spin. Short
             // enough that the resume, which the thread sees only between waits, is not held up.
             return self.pacer.interval.min(IDLE_REPEAT);
@@ -886,7 +905,10 @@ impl Scheduler {
         }
         let wait = self.pacer.wait(now, self.pending.is_some());
         match &self.budget {
-            Some(b) if !b.ready(now) => wait.max(b.wait(now)).max(Duration::from_millis(1)),
+            // Not all of a long wait at once: commands are only seen between waits.
+            Some(b) if !b.ready(now) => wait
+                .max(b.wait(now))
+                .clamp(Duration::from_millis(1), IDLE_REPEAT),
             _ => wait,
         }
     }
@@ -902,7 +924,7 @@ impl Scheduler {
         let wait = self.wait(now);
         if self.pending.is_none()
             || self.paused.is_some()
-            || self.holds()
+            || self.holds(now)
             || wait.is_zero()
             || !self.pacer.exact_wake()
         {
@@ -1848,7 +1870,7 @@ mod tests {
     #[test]
     fn a_hold_lets_only_keyframes_through_and_does_not_spin() {
         let (mut s, t0) = still_desktop(true);
-        s.set_held(true);
+        s.set_held(t0, Some(Duration::from_secs(5)));
         s.request_keyframe();
         let job = s.poll(t0).expect("the keyframe asked for");
         assert!(job.idr);
@@ -1870,17 +1892,63 @@ mod tests {
             }
         }
         // Released, the newest image goes at once and refers to the keyframe.
-        s.set_held(false);
+        s.set_held(now, None);
         let job = s.poll(now).expect("due at once");
         assert!(!job.idr);
         assert_eq!(job.captured, now);
     }
 
     #[test]
+    fn a_hold_nobody_ends_runs_out() {
+        let (mut s, t0) = still_desktop(true);
+        s.set_held(t0, Some(Duration::from_millis(500)));
+        let t1 = t0 + Duration::from_millis(400);
+        s.new_image(t1);
+        assert_eq!(s.poll(t1), None);
+        let t2 = t0 + Duration::from_millis(500);
+        assert!(!s.poll(t2).expect("the hold is over").idr);
+    }
+
+    /// A repair asked for during the hold waits for its end, without the thread spinning on it.
+    #[test]
+    fn a_repair_waits_for_the_end_of_a_hold() {
+        let (mut s, t0) = still_desktop(true);
+        s.set_held(t0, Some(Duration::from_millis(500)));
+        s.request_repair();
+        let t1 = t0 + Duration::from_millis(200);
+        assert_eq!(s.poll(t1), None);
+        assert!(s.wait(t1) > Duration::ZERO);
+        s.set_held(t1, None);
+        assert!(!s.poll(t1).expect("the repair").idr);
+    }
+
+    /// Source quality: the first picture is spent at the opening's low rate, and must not hold up
+    /// what follows once the link turns out to be fast.
+    #[test]
+    fn a_raised_bitrate_frees_a_source_scheduler_after_a_hold() {
+        let t0 = Instant::now();
+        let mut s = Scheduler::with_modes(60, Modes::DEFAULT).pace_by_bitrate(1_500);
+        s.set_held(t0, Some(Duration::from_millis(500)));
+        s.new_image(t0);
+        let job = s.poll(t0).expect("the first picture");
+        s.encoded(t0, job, true);
+        s.frame_done(t0, 300_000);
+        let t1 = t0 + Duration::from_millis(100);
+        s.new_image(t1);
+        s.set_held(t1, None);
+        assert_eq!(s.poll(t1), None, "2.4 Mbit owed at 1.5 Mb/s");
+        assert!(s.wait(t1) <= IDLE_REPEAT, "commands are seen");
+        s.bitrate_asked(t1, 50_000);
+        let t2 = t1 + Duration::from_millis(50);
+        s.new_image(t2);
+        assert!(s.poll(t2).is_some());
+    }
+
+    #[test]
     fn the_first_frame_of_a_held_pipeline_goes_out() {
         let t0 = Instant::now();
         let mut s = Scheduler::with_modes(60, Modes::DEFAULT);
-        s.set_held(true);
+        s.set_held(t0, Some(Duration::from_secs(5)));
         s.new_image(t0);
         assert!(s.poll(t0).expect("the first image").idr);
     }

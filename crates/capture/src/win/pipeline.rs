@@ -385,6 +385,7 @@ impl Session {
             Command::Recover(from) => self.recover_from(from),
             Command::Bitrate(kbps) => {
                 self.bitrate.request(kbps);
+                self.sched.bitrate_asked(Instant::now(), kbps);
                 // A congestion cut must not wait out a backed-off idle repeat on a still
                 // desktop (up to a second): it goes in with the next encode.
                 if self.bitrate.urgent_cut_pending() {
@@ -392,7 +393,7 @@ impl Session {
                 }
             }
             Command::Pause(paused) => self.sched.set_paused(Instant::now(), paused),
-            Command::Hold(held) => self.sched.set_held(held),
+            Command::Hold(held) => self.sched.set_held(Instant::now(), held),
             Command::Resize(width, height, reply) => {
                 let result = self.resize(width, height);
                 if let Err(e) = &result {

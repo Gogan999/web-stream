@@ -542,6 +542,28 @@ impl Session {
                 );
                 return None;
             }
+            Event::MediaEgressStats(s) if s.mid == self.audio => {
+                // The receiver's own count of audio packets lost, which only audio loss moves;
+                // see [`Redundancy::audio_lost`]. It is as fresh as the last RTCP report for the
+                // stream: `max_seq` moves when a new one arrives.
+                let lost = s.remote.as_ref().map(|r| r.packets_lost);
+                ws_diag::diag!(
+                    "audio_egress",
+                    "nacks={} packets={} bytes={} loss={:?} rtt_ms={:?} lost={:?} max_seq={:?} report={}",
+                    s.nacks,
+                    s.packets,
+                    s.bytes,
+                    s.loss,
+                    s.rtt.map(|r| r.as_millis()),
+                    lost,
+                    s.remote.as_ref().map(|r| *r.maximum_sequence_number),
+                    self.redundancy.reports()
+                );
+                let was = self.redundant_audio();
+                self.redundancy.audio_lost(lost);
+                self.note_redundancy(was, "audio_lost", None, lost);
+                return None;
+            }
             Event::ChannelOpen(id, _) => {
                 let label = self.label(id)?;
                 if label == channels::FILE {
@@ -570,10 +592,7 @@ impl Session {
                 let bwe = s.bwe_tx.map(|b| b.as_u64());
                 let was = self.redundant_audio();
                 self.redundancy.update(s.egress_loss_fraction);
-                let on = self.redundant_audio();
-                if on != was {
-                    tracing::info!(on, loss = ?s.egress_loss_fraction, "redundant audio");
-                }
+                let on = self.note_redundancy(was, "report", s.egress_loss_fraction, None);
                 TransportEvent::Stats(TransportStats {
                     rtt: s.rtt,
                     egress_loss: s.egress_loss_fraction,
@@ -585,6 +604,27 @@ impl Session {
             }
             _ => return None,
         })
+    }
+
+    /// Logs a change in whether game audio goes out twice, after `cause` updated [`Redundancy`] with
+    /// the mixed `loss` or the receiver's audio `lost` count; returns whether it does now.
+    fn note_redundancy(
+        &self,
+        was: bool,
+        cause: &str,
+        loss: Option<f32>,
+        lost: Option<u64>,
+    ) -> bool {
+        let on = self.redundant_audio();
+        if on != was {
+            ws_diag::diag!(
+                "red",
+                "on={on} cause={cause} report={} loss={loss:?} lost={lost:?}",
+                self.redundancy.reports()
+            );
+            tracing::info!(on, ?loss, ?lost, cause, "redundant audio");
+        }
+        on
     }
 
     fn label(&self, id: ChannelId) -> Option<&'static str> {
@@ -712,6 +752,56 @@ mod tests {
             }
             assert_eq!(session.redundant_audio(), takes_red);
         }
+    }
+
+    #[test]
+    fn the_receivers_audio_loss_count_reaches_the_gate() {
+        let audio_stats = |mid, lost: Option<u64>| {
+            Event::MediaEgressStats(str0m::stats::MediaEgressStats {
+                mid,
+                rid: None,
+                bytes: 1000,
+                packets: 100,
+                firs: 0,
+                plis: 0,
+                nacks: 0,
+                rtt: None,
+                loss: None,
+                timestamp: Instant::now(),
+                remote: lost.map(|packets_lost| str0m::stats::RemoteIngressStats {
+                    jitter: 0,
+                    maximum_sequence_number: 100.into(),
+                    packets_lost,
+                }),
+            })
+        };
+        let now = Instant::now();
+        let address = "127.0.0.1:9".parse().unwrap();
+        let candidate = Candidate::host(address, "udp").unwrap();
+        let (mut session, offer) =
+            Session::offer(&TransportConfig::default(), &[candidate], now).unwrap();
+        let mut peer = RtcConfig::new()
+            .clear_codecs()
+            .enable_h264(true)
+            .enable_opus(true, true)
+            .build(now);
+        let offer = str0m::change::SdpOffer::from_sdp_string(&offer).unwrap();
+        let answer = peer.sdp_api().accept_offer(offer).unwrap();
+        session.accept_answer(&answer.to_sdp_string()).unwrap();
+        session.redundancy = Redundancy::shipped();
+        let audio = session.audio;
+        assert!(session.translate(audio_stats(audio, None)).is_none());
+        assert!(session.translate(audio_stats(audio, Some(0))).is_none());
+        assert!(!session.redundant_audio(), "a clean link");
+        // A video stream's count is not the audio's.
+        let video = session.video[0];
+        session.translate(audio_stats(video, Some(5)));
+        assert!(!session.redundant_audio());
+        session.translate(audio_stats(audio, Some(1)));
+        assert!(
+            session.redundant_audio(),
+            "audio loss while the session settles"
+        );
     }
 
     #[test]

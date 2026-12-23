@@ -29,11 +29,22 @@
 //! client's cache policy changes (`no-cache` would make browsers revalidate), which is a separate
 //! decision because it lets client files sit in the browser's disk cache.
 //!
+//! What that saves, from `cargo test -p ws-signaling --test web_assets cold_page_load_bytes --
+//! --nocapture` (response bodies only, against `web/` as of G7):
+//! - A first visit: the page's own 32 requests, `sw.js`, then the service worker's install, which
+//!   fetches its 33-entry `SHELL` again because `no-store` left nothing in the HTTP cache. 66
+//!   requests: 552,203 B identity, 187,091 B gzip (-66.1%).
+//! - The set GOAL-50 E8's baseline counted, every file `crates/host/build.rs` embeds once each (31
+//!   text files and the PNGs): 289,679 B at the baseline, 289,744 B identity today, 114,216 B gzip
+//!   (-60.6%), against the 144,840 B target. The PNGs, about 32 KB, are sent as they are.
+//!
 //! Measurement switch (GOAL-50, G-D14): `WS_G50_GZIP=old`, read once per process, restores the
 //! previous behaviour exactly: identity bodies, no ETag, `ServeDir` for `--web-root`. With
 //! `WS_DIAG` on, every web-client response logs a `web_req` line (bytes on the wire, encoding,
 //! status) in both modes, and each compression logs a `web_pack` line, so both arms of a paired
-//! run can be summed per page load.
+//! run can be summed per page load. Tests whose result depends on the mode pass it in
+//! (`router_with` inside the crate, the hidden `SignalingServer::router_with_gzip` from `tests/`),
+//! so the switch left set in a shell can't change their results.
 
 use std::collections::HashMap;
 use std::io::Write as _;

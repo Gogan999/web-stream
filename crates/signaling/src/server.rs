@@ -333,6 +333,16 @@ impl SignalingServer {
         router(self.shared.clone(), self.extra.clone())
     }
 
+    /// [`Self::router`] with the web client's measurement switch given here (`true` for gzip and
+    /// ETags, `false` for `WS_G50_GZIP=old`) instead of read from the environment, so a test of
+    /// either behaviour gives the same answer whatever the shell running it has set. For tests
+    /// only: the switch goes away with the measurement, and so will this.
+    #[doc(hidden)]
+    pub fn router_with_gzip(&self, gzip: bool) -> Router {
+        let mode = if gzip { Mode::Gzip } else { Mode::Old };
+        router_with(self.shared.clone(), self.extra.clone(), mode)
+    }
+
     pub async fn serve(self) -> Result<(), Error> {
         let addr = self.shared.config.bind;
         let app = router(self.shared.clone(), self.extra);

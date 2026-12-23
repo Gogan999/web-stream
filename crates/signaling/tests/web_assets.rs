@@ -1,6 +1,13 @@
 //! The web client over a real socket: gzip when the browser accepts it, identity when not, ETags
 //! and `304`s, with the server's security headers on every answer. Also counts what a cold page
 //! load of the real `web/` client costs on the wire (GOAL-50 E8); run with `--nocapture` to see it.
+//! It prints two totals, identity against gzip: a first visit (the page's fetches, `sw.js`, and the
+//! service worker's install fetching its `SHELL` again), and every embedded file once, the set the
+//! E8 baseline of 289,679 B counted, so before and after compare like for like. The figures are in
+//! the `assets` module docs.
+//!
+//! Every server here is built with gzip passed in, not read from `WS_G50_GZIP`, so a shell that
+//! has the switch set for a measurement does not change what these tests see.
 
 use std::collections::BTreeSet;
 use std::io::Read as _;
@@ -75,9 +82,11 @@ fn gunzip(z: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The server with gzip on. The switch is passed, not read from `WS_G50_GZIP`, so these checks
+/// hold even in a shell that has it set to `old` for a measurement.
 async fn serve(config: SignalingConfig) -> SocketAddr {
     let (server, _events) = SignalingServer::new(config).unwrap();
-    let router = server.router();
+    let router = server.router_with_gzip(true);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -217,32 +226,150 @@ fn web_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web")
 }
 
-/// Every local `href`/`src` in `index.html`, and the scripts those import (`'./x.js'`), as URL
-/// paths: what the page itself fetches on a cold load.
+/// Whether `c` can be part of a JavaScript identifier (ASCII is enough for the client).
+fn ident(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '$'
+}
+
+/// Every module specifier in `text`, in either quote style: static imports and re-exports
+/// (`import … from '…'`, `export … from "…"`, `import '…'`) and dynamic `import('…')`. A dynamic
+/// import of anything but a plain string fails the test, because a count that can't follow it
+/// would come out short without saying so.
+fn specifiers(text: &str, file: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for keyword in ["import", "from"] {
+        for (at, _) in text.match_indices(keyword) {
+            // Not part of a longer name (`imports`, `fromage`) or a property (`Array.from`,
+            // `import.meta`).
+            let before = text[..at].chars().next_back();
+            let rest = &text[at + keyword.len()..];
+            if before.is_some_and(|c| ident(c) || c == '.')
+                || rest.chars().next().is_some_and(|c| ident(c) || c == '.')
+            {
+                continue;
+            }
+            let rest = rest.trim_start();
+            let (dynamic, rest) = match rest.strip_prefix('(') {
+                Some(arg) if keyword == "import" => (true, arg.trim_start()),
+                _ => (false, rest),
+            };
+            let Some(quote) = rest
+                .chars()
+                .next()
+                .filter(|c| matches!(c, '\'' | '"' | '`'))
+            else {
+                assert!(
+                    !dynamic,
+                    "{file}: import() of a computed specifier: import({}",
+                    rest.chars().take(40).collect::<String>()
+                );
+                continue;
+            };
+            let spec = &rest[1..];
+            let spec = &spec[..spec.find(quote).unwrap_or(spec.len())];
+            assert!(
+                !(dynamic && spec.contains("${")),
+                "{file}: import() of a template: {spec}"
+            );
+            out.push(spec.to_string());
+        }
+    }
+    out
+}
+
+#[test]
+fn finds_every_import_form() {
+    let js = "import { a } from './a.js';\n\
+              import {\n  b,\n} from \"./b.js\";\n\
+              import './side.js';\n\
+              export * from '../up.js';\n\
+              const c = await import(\"./c.js\");\n\
+              const d = import( `./d.js` );\n\
+              const e = Array.from(x); import.meta.url; // imports from nowhere\n";
+    assert_eq!(
+        specifiers(js, "t.js"),
+        [
+            "./side.js",
+            "./c.js",
+            "./d.js",
+            "./a.js",
+            "./b.js",
+            "../up.js"
+        ]
+    );
+    let resolved: Vec<_> = specifiers(js, "t.js")
+        .iter()
+        .filter_map(|s| resolve("/js/", s))
+        .collect();
+    assert_eq!(resolved[5], "/up.js");
+    assert_eq!(resolve("/js/", "https://x.test/y.js"), None);
+    assert_eq!(resolve("/js/", "pkg"), None);
+    let computed = std::panic::catch_unwind(|| specifiers("import(name)", "t.js"));
+    assert!(computed.is_err());
+}
+
+/// `spec` as a URL path, relative to the directory `dir` (`/js/`), or `None` if it names another
+/// origin or a bare package name, which the browser would not fetch from the host.
+fn resolve(dir: &str, spec: &str) -> Option<String> {
+    let spec = spec.split(['?', '#']).next().unwrap();
+    let mut parts: Vec<&str> = if spec.starts_with("./") || spec.starts_with("../") {
+        dir.split('/').filter(|p| !p.is_empty()).collect()
+    } else if spec.starts_with('/') && !spec.starts_with("//") {
+        Vec::new()
+    } else {
+        return None;
+    };
+    for part in spec.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
+/// What the page itself fetches on a cold load, as URL paths: `/`, every local `href`/`src` in
+/// `index.html` (either quote style), and every module those scripts import, transitively, by
+/// static or dynamic import.
 fn page_requests(web: &Path) -> Vec<String> {
     let html = std::fs::read_to_string(web.join("index.html")).unwrap();
     let mut out = vec!["/".to_string()];
-    for attr in ["href=\"", "src=\""] {
+    for attr in ["href=", "src="] {
         for part in html.split(attr).skip(1) {
-            let url = part.split('"').next().unwrap();
-            if !url.contains(':') && !url.starts_with('#') {
-                out.push(format!("/{}", url.trim_start_matches("./")));
+            let Some(quote) = part.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+                panic!("index.html: unquoted {attr}{}", &part[..part.len().min(40)]);
+            };
+            let url = part[1..].split(quote).next().unwrap();
+            if !url.starts_with('#') && !url.contains(':') {
+                out.extend(resolve("/", &format!("./{url}")));
             }
         }
     }
-    let mut seen: BTreeSet<String> = out.iter().cloned().collect();
+    // An inline `<script type=module>` would import too.
+    out.extend(
+        specifiers(&html, "index.html")
+            .iter()
+            .filter_map(|s| resolve("/", s)),
+    );
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    out.retain(|p| seen.insert(p.clone()));
     let mut queue: Vec<String> = out.iter().filter(|p| p.ends_with(".js")).cloned().collect();
     while let Some(script) = queue.pop() {
-        let text = std::fs::read_to_string(web.join(&script[1..])).unwrap();
+        let text = std::fs::read_to_string(web.join(&script[1..]))
+            .unwrap_or_else(|e| panic!("{script}: {e}"));
         let dir = &script[..script.rfind('/').unwrap() + 1];
-        for part in text.split("'./").skip(1) {
-            let Some(name) = part.split('\'').next().filter(|n| n.ends_with(".js")) else {
-                continue;
-            };
-            let path = format!("{dir}{name}");
+        for path in specifiers(&text, &script)
+            .iter()
+            .filter_map(|s| resolve(dir, s))
+        {
             if seen.insert(path.clone()) {
-                out.push(path.clone());
-                queue.push(path);
+                if path.ends_with(".js") {
+                    queue.push(path.clone());
+                }
+                out.push(path);
             }
         }
     }
@@ -262,6 +389,88 @@ fn shell_requests(web: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Every file `crates/host/build.rs` embeds, once each: the set GOAL-50 E8's baseline of
+/// 289,679 B counted (31 text files and the PNGs, by size on disk).
+fn embedded_set(web: &Path) -> Vec<String> {
+    let mut out: Vec<String> = ["index.html", "style.css", "manifest.webmanifest", "sw.js"]
+        .iter()
+        .map(|n| format!("/{n}"))
+        .collect();
+    for (dir, ext) in [("js", "js"), ("icons", "png")] {
+        let mut names: Vec<String> = std::fs::read_dir(web.join(dir))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == ext))
+            .map(|p| format!("/{dir}/{}", p.file_name().unwrap().to_str().unwrap()))
+            .collect();
+        names.sort();
+        out.extend(names);
+    }
+    out
+}
+
+/// GOAL-50 E8's baseline: the embedded set, identity, before this change.
+const E8_BASELINE: usize = 289_679;
+
+#[derive(Default, Clone, Copy)]
+struct Tally {
+    files: usize,
+    identity: usize,
+    gzip: usize,
+    /// `gzip` plus each response's status line and headers.
+    gzip_wire: usize,
+}
+
+impl std::ops::Add for Tally {
+    type Output = Tally;
+    fn add(self, o: Tally) -> Tally {
+        Tally {
+            files: self.files + o.files,
+            identity: self.identity + o.identity,
+            gzip: self.gzip + o.gzip,
+            gzip_wire: self.gzip_wire + o.gzip_wire,
+        }
+    }
+}
+
+/// Fetches every path in both encodings, checks gzip decodes to the identity body, prints a line
+/// per file and a total under `label`.
+async fn count(addr: SocketAddr, label: &str, paths: &[String]) -> Tally {
+    let mut b = Tally::default();
+    for path in paths {
+        let id = get(addr, path, &[]).await;
+        let gz = get(addr, path, &[("Accept-Encoding", CHROME_AE)]).await;
+        assert_eq!((id.status, gz.status), (200, 200), "{path}");
+        let decoded = match gz.header("content-encoding") {
+            Some("gzip") => gunzip(&gz.body),
+            _ => gz.body.clone(),
+        };
+        assert_eq!(decoded, id.body, "{path}");
+        b.files += 1;
+        b.identity += id.body.len();
+        b.gzip += gz.body.len();
+        b.gzip_wire += gz.body.len() + gz.head.len() + 4;
+        println!(
+            "{label:>10} {path:<28} identity {:>7} gzip {:>7}",
+            id.body.len(),
+            gz.body.len()
+        );
+    }
+    report(label, b);
+    b
+}
+
+fn report(label: &str, b: Tally) {
+    println!(
+        "{label}: {} requests, identity {} B, gzip {} B ({:+.1}%), gzip with response heads {} B",
+        b.files,
+        b.identity,
+        b.gzip,
+        100.0 * (b.gzip as f64 / b.identity as f64 - 1.0),
+        b.gzip_wire
+    );
+}
+
 #[tokio::test]
 async fn cold_page_load_bytes() {
     let data = tempfile::tempdir().unwrap();
@@ -272,46 +481,26 @@ async fn cold_page_load_bytes() {
     let addr = serve(config).await;
 
     let page = page_requests(&web);
-    let shell = shell_requests(&web);
-    let mut totals = Vec::new();
-    for (label, paths) in [
-        ("page", page.clone()),
-        ("sw.js", vec!["/sw.js".to_string()]),
-        ("sw install", shell.clone()),
-    ] {
-        let (mut identity, mut gzip, mut gzip_wire) = (0, 0, 0);
-        for path in &paths {
-            let id = get(addr, path, &[]).await;
-            let gz = get(addr, path, &[("Accept-Encoding", CHROME_AE)]).await;
-            assert_eq!((id.status, gz.status), (200, 200), "{path}");
-            let decoded = match gz.header("content-encoding") {
-                Some("gzip") => gunzip(&gz.body),
-                _ => gz.body.clone(),
-            };
-            assert_eq!(decoded, id.body, "{path}");
-            identity += id.body.len();
-            gzip += gz.body.len();
-            gzip_wire += gz.body.len() + gz.head.len() + 4;
-            println!(
-                "{label:>10} {path:<28} identity {:>7} gzip {:>7}",
-                id.body.len(),
-                gz.body.len()
-            );
-        }
-        println!(
-            "{label:>10} total: {} files, identity {identity} B, gzip {gzip} B ({:.1}%), \
-             gzip with response heads {gzip_wire} B",
-            paths.len(),
-            100.0 * gzip as f64 / identity as f64
-        );
-        totals.push((identity, gzip));
-    }
-    let identity: usize = totals.iter().map(|t| t.0).sum();
-    let gzip: usize = totals.iter().map(|t| t.1).sum();
-    println!(
-        "cold load (page + sw.js + sw install): identity {identity} B, gzip {gzip} B ({:.1}%)",
-        100.0 * gzip as f64 / identity as f64
-    );
     assert!(page.iter().any(|p| p == "/js/main.js"), "{page:?}");
-    assert!(gzip < identity);
+    let shell = shell_requests(&web);
+
+    // A first visit: the page's own fetches, then the service worker's registration (sw.js) and
+    // install (SHELL, fetched again because `no-store` left nothing in the HTTP cache).
+    let cold = count(addr, "page", &page).await
+        + count(addr, "sw.js", &["/sw.js".to_string()]).await
+        + count(addr, "sw install", &shell).await;
+    report("cold load (page + sw.js + sw install)", cold);
+
+    // Like-for-like with the E8 baseline, which summed the embedded files once each.
+    let set = embedded_set(&web);
+    let e8 = count(addr, "E8 set", &set).await;
+    println!(
+        "E8 baseline {E8_BASELINE} B identity; now identity {} B, gzip {} B ({:+.1}% against the \
+         baseline)",
+        e8.identity,
+        e8.gzip,
+        100.0 * (e8.gzip as f64 / E8_BASELINE as f64 - 1.0)
+    );
+    assert!(set.len() > 30, "{set:?}");
+    assert!(cold.gzip < cold.identity && e8.gzip < e8.identity);
 }

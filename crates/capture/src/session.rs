@@ -21,6 +21,8 @@ pub(crate) enum Command {
     Bitrate(u32),
     /// Stop encoding (`true`) or start again with a keyframe; capture goes on.
     Pause(bool),
+    /// Encode only keyframes, or everything again.
+    Hold(bool),
 }
 
 /// Frames further back than this are not invalidated one by one; a keyframe is sent instead.
@@ -95,6 +97,10 @@ impl PipelineHandle {
 
     pub(crate) fn set_paused(&self, paused: bool) {
         self.send(Command::Pause(paused));
+    }
+
+    pub(crate) fn set_held(&self, held: bool) {
+        self.send(Command::Hold(held));
     }
 }
 

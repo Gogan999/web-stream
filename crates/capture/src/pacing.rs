@@ -80,6 +80,15 @@
 //! encode history starts over with it: 15 s in the freeze cap's mean would let the first idle
 //! repeats of the new connection back off past the browser's freeze threshold.
 //!
+//! # Holding (GOAL-50 lever L1, G-D27)
+//!
+//! A new connection's first picture goes out before anything is known about the link. More frames
+//! right behind it would share a slow link with the transport's start-up probes and fill its
+//! queue, and many pictures don't compress far enough at full size to let that queue drain again.
+//! [`Scheduler::set_held`] lets keyframes through and nothing else, so that picture stands alone
+//! until the host knows more. Unlike after a pause, the browser has the keyframe the next frame
+//! refers to, so letting go does not cost another one.
+//!
 //! # Measurement switches (GOAL-50, G-D14)
 //!
 //! Both changes can be turned back, so one binary runs both arms of a paired comparison. The
@@ -650,6 +659,8 @@ pub(crate) struct Scheduler {
     idr_next: bool,
     /// Since when nothing is encoded, whatever is asked for ([`Self::set_paused`]).
     paused: Option<Instant>,
+    /// Only keyframes are encoded ([`Self::set_held`]).
+    held: bool,
 }
 
 impl Scheduler {
@@ -675,7 +686,13 @@ impl Scheduler {
             repair_requested: false,
             idr_next: true,
             paused: None,
+            held: false,
         }
+    }
+
+    /// Holds everything but keyframes back, or lets it go again (see the module docs).
+    pub(crate) fn set_held(&mut self, held: bool) {
+        self.held = held;
     }
 
     /// Stops encoding, or starts it again with a keyframe of the newest image, at once (see the
@@ -786,9 +803,14 @@ impl Scheduler {
         }
     }
 
+    /// Whether a hold keeps back what would be encoded next.
+    fn holds(&self) -> bool {
+        self.held && !self.keyframe_requested && !self.idr_next
+    }
+
     /// Whether [`Self::poll`] would return a job now.
     pub(crate) fn due(&self, now: Instant) -> bool {
-        if !self.has_image || self.paused.is_some() {
+        if !self.has_image || self.paused.is_some() || self.holds() {
             return false;
         }
         let paced = match self.pending {
@@ -854,7 +876,7 @@ impl Scheduler {
 
     /// How long to wait for the next desktop update.
     pub(crate) fn wait(&self, now: Instant) -> Duration {
-        if self.paused.is_some() {
+        if self.paused.is_some() || self.holds() {
             // Never zero, however overdue the held image is: the capture thread would spin. Short
             // enough that the resume, which the thread sees only between waits, is not held up.
             return self.pacer.interval.min(IDLE_REPEAT);
@@ -874,12 +896,13 @@ impl Scheduler {
     /// A wait that ends when a held frame goes (at its ready time, or when the wait for a fresher
     /// frame gives up) is cut [`WAKE_MARGIN`] short and its last part slept, so the frame goes on
     /// time rather than up to a timer tick late. Any other wait (for the next image, for an idle
-    /// repeat, while paused, or with the switch set to `old`) is rounded up to whole milliseconds
+    /// repeat, while paused or held, or with the switch set to `old`) is rounded up to whole milliseconds
     /// as before.
     pub(crate) fn wake(&self, now: Instant) -> Wake {
         let wait = self.wait(now);
         if self.pending.is_none()
             || self.paused.is_some()
+            || self.holds()
             || wait.is_zero()
             || !self.pacer.exact_wake()
         {
@@ -1818,6 +1841,46 @@ mod tests {
         s.set_paused(t0, false);
         assert_eq!(s.poll(t0), None);
         assert!(s.wait(t0) > Duration::ZERO);
+        s.new_image(t0);
+        assert!(s.poll(t0).expect("the first image").idr);
+    }
+
+    #[test]
+    fn a_hold_lets_only_keyframes_through_and_does_not_spin() {
+        let (mut s, t0) = still_desktop(true);
+        s.set_held(true);
+        s.request_keyframe();
+        let job = s.poll(t0).expect("the keyframe asked for");
+        assert!(job.idr);
+        s.encoded(t0, job, true);
+        let mut now = t0;
+        for i in 0..72 {
+            now += Duration::from_secs_f64(1.0 / 144.0);
+            s.new_image(now);
+            assert_eq!(s.poll(now), None);
+            assert_eq!(s.wait(now), s.pacer.interval());
+            assert_eq!(s.wake(now), Wake::Frame(17));
+            if i == 36 {
+                // The browser lost the first one.
+                s.request_keyframe();
+                assert_eq!(s.wait(now), Duration::ZERO);
+                let job = s.poll(now).expect("another keyframe");
+                assert!(job.idr);
+                s.encoded(now, job, true);
+            }
+        }
+        // Released, the newest image goes at once and refers to the keyframe.
+        s.set_held(false);
+        let job = s.poll(now).expect("due at once");
+        assert!(!job.idr);
+        assert_eq!(job.captured, now);
+    }
+
+    #[test]
+    fn the_first_frame_of_a_held_pipeline_goes_out() {
+        let t0 = Instant::now();
+        let mut s = Scheduler::with_modes(60, Modes::DEFAULT);
+        s.set_held(true);
         s.new_image(t0);
         assert!(s.poll(t0).expect("the first image").idr);
     }

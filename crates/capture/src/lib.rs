@@ -595,6 +595,17 @@ impl VideoPipeline {
             Pipeline::Synthetic(ref p) => p.set_paused(paused),
         }
     }
+
+    /// Encodes only the keyframes asked for (and a new pipeline's first frame), or everything
+    /// again: the next frame then refers to the last keyframe.
+    pub fn set_held(&self, held: bool) {
+        match self.inner {
+            #[cfg(any(windows, target_os = "linux"))]
+            Pipeline::Platform(ref p) => p.set_held(held),
+            #[cfg(feature = "synthetic")]
+            Pipeline::Synthetic(ref p) => p.set_held(held),
+        }
+    }
 }
 
 /// See [`VideoPipeline::control`].

@@ -392,6 +392,7 @@ impl Session {
                 }
             }
             Command::Pause(paused) => self.sched.set_paused(Instant::now(), paused),
+            Command::Hold(held) => self.sched.set_held(held),
             Command::Resize(width, height, reply) => {
                 let result = self.resize(width, height);
                 if let Err(e) = &result {

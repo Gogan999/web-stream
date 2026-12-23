@@ -150,6 +150,8 @@ enum Command {
     Recover(u64),
     Bitrate(u32),
     Pause(bool),
+    /// Encode only keyframes, or everything again.
+    Hold(bool),
 }
 
 pub(crate) struct PipelineHandle {
@@ -242,6 +244,10 @@ impl PipelineHandle {
 
     pub(crate) fn set_paused(&self, paused: bool) {
         self.send(Command::Pause(paused));
+    }
+
+    pub(crate) fn set_held(&self, held: bool) {
+        self.send(Command::Hold(held));
     }
 }
 
@@ -425,6 +431,7 @@ impl Session {
             }
             Command::Bitrate(kbps) => self.bitrate.request(kbps),
             Command::Pause(paused) => self.sched.set_paused(Instant::now(), paused),
+            Command::Hold(held) => self.sched.set_held(held),
             Command::Resize(width, height, reply) => {
                 if (width, height) != (self.config.width, self.config.height) {
                     self.config.width = width;

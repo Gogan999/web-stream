@@ -27,12 +27,15 @@
 //! The encoder probe runs when the host starts (`ws_capture::warm_encoders`).
 //!
 //! Video that is ready the moment the transport connects is sent before anything is known about
-//! the link. The transport's estimate starts at 10 Mb/s and needs a few hundred milliseconds of
-//! feedback to come down; the old order spent them opening the capture. Encoding at that first
-//! guess put 1.3-1.8 Mbit on a 2-4 Mb/s link in the first 250 ms, and the queue it built took the
-//! estimate down to a few hundred kb/s for the next half minute. So for the first [`OPENING`] of
-//! a connection with no recent estimate to start from, the encoder runs as if the link were
-//! [`OPENING_BPS`] ([`Media::opening`]).
+//! the link. The transport's estimate starts at 10 Mb/s, and on a slower link it takes a few hundred
+//! milliseconds of start-up probes, which fill the link's queue, to come down; the old order spent
+//! them opening the capture. Video sent along with the probes kept that queue full: at 2 Mb/s the
+//! delay stood at 320 ms for up to ten seconds, whatever bitrate the encoder was given, since a busy
+//! picture at full size does not compress below the link's rate. So a connection with no recent
+//! estimate to start from gets its first picture alone, encoded as if the link were
+//! [`OPENING_BPS`], and the frames after it wait ([`VideoPipeline::set_held`]) until an estimate
+//! above the first guess says the link is fast, about 100 ms, or for [`OPENING`], when the old order
+//! sent its first frame ([`Media::opening`], G-D27).
 //!
 //! Monitors that are asleep are woken when the transport connects, and video waits for them
 //! ([`wake`]). Nothing is opened ahead of the connection unless Windows says the monitors are on,
@@ -105,8 +108,8 @@ const BITRATE_STEP_UP: f64 = 0.1;
 /// Decreases follow sooner.
 const BITRATE_STEP_DOWN: f64 = 0.02;
 const MIN_KBPS: u32 = 500;
-/// How long a new connection is encoded for [`OPENING_BPS`] at most: about what the old order took
-/// to open the capture, by when the first feedback has corrected the estimate.
+/// How long the frames after a new connection's first picture wait at most: about what the old order
+/// took to open the capture, by when the start-up probes are over.
 const OPENING: Duration = Duration::from_millis(500);
 /// The link assumed until then, in bits per second.
 const OPENING_BPS: u64 = 2_000_000;
@@ -1071,6 +1074,9 @@ impl Media {
         }
         tracing::info!("picking up the capture opened for this connection");
         self.attach_video(0, &video.pipeline);
+        if self.opening {
+            video.pipeline.set_held(true);
+        }
         gate.open();
         video.pipeline.request_keyframe();
         self.keyframe_covered = true;
@@ -1232,11 +1238,12 @@ impl Media {
     fn stop(&mut self) {
         self.control_open = false;
         self.unsent.clear();
+        // Before the video is parked, or it would come back held.
+        self.end_opening("disconnected");
         if let Some(bps) = self.last_bwe.take() {
             self.previous_bwe = Some((bps, Instant::now()));
         }
         self.rebuild_pending = false;
-        self.opening = false;
         self.keyframe_covered = false;
         self.waking = None;
         self.autoscale.reset();
@@ -1546,7 +1553,7 @@ impl Media {
         !ws_capture::ttff_old() && self.kept_estimate().is_none()
     }
 
-    /// Holds the encoder to [`OPENING_BPS`] for the first [`OPENING`] of a connection.
+    /// Starts the opening of a connection, which lasts [`OPENING`] at most (see the module docs).
     fn start_opening(&mut self) {
         self.opening = self.opens_blind();
         if self.opening {
@@ -1555,6 +1562,17 @@ impl Media {
                 tokio::time::sleep(OPENING).await;
                 let _ = tx.send(Later::Opened { session }).await;
             });
+        }
+    }
+
+    /// Lets the frames after the first picture go, if they still wait.
+    fn end_opening(&mut self, why: &str) {
+        if !std::mem::take(&mut self.opening) {
+            return;
+        }
+        ws_diag::diag!("opening", "over why={why} bwe={:?}", self.last_bwe);
+        if let Some(video) = self.lane_video(0) {
+            video.pipeline.set_held(false);
         }
     }
 
@@ -1680,6 +1698,9 @@ impl Media {
 
     fn target_bitrate(&mut self, bps: u64) {
         self.last_bwe = Some(bps);
+        if bps > new_link_bps() {
+            self.end_opening("fast");
+        }
         self.apply_bitrate(false);
     }
 
@@ -2143,8 +2164,8 @@ impl Media {
                 }
             }
             Later::Opened { session } => {
-                if session == self.session && std::mem::take(&mut self.opening) {
-                    ws_diag::diag!("opening", "over bwe={:?}", self.last_bwe);
+                if session == self.session && self.opening {
+                    self.end_opening("time");
                     self.apply_bitrate(false);
                 }
             }

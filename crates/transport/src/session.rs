@@ -384,9 +384,10 @@ impl Session {
         self.red_negotiated && self.force_redundancy.unwrap_or(self.redundancy.on())
     }
 
-    pub fn write_audio(&mut self, packet: &AudioPacket, now: Instant) {
+    /// Whether it was handed to str0m.
+    pub fn write_audio(&mut self, packet: &AudioPacket, now: Instant) -> bool {
         if !self.connected {
-            return;
+            return false;
         }
         // Under RED str0m splits a frame one byte sooner; such a frame goes out once. It drops the
         // second copy itself when the two do not fit together.
@@ -395,22 +396,31 @@ impl Session {
         let wrap = self.redundant_audio() && packet.data.len() <= MAX_RED_PRIMARY;
         self.rtc.direct_api().set_red_send(self.audio, wrap);
         let Some(writer) = self.rtc.writer(self.audio) else {
-            return;
+            return false;
         };
         let Some(pt) = writer
             .payload_params()
             .find(|p| p.spec().codec == Codec::Opus)
             .map(|p| p.pt())
         else {
-            return;
+            return false;
         };
+        // From the packet's own capture time, so across an Opus DTX gap (no packets for up to
+        // 400 ms of silence) the RTP timestamp jumps by the samples left out while the sequence
+        // numbers str0m assigns stay consecutive: RFC 7587's DTX, which the browser plays as
+        // comfort noise rather than loss. Under RED str0m copies the packet written before this
+        // one, so after a gap the copy is the gap's last packet (often the 1-byte DTX one), and
+        // it leaves the copy out when the gap is too long for RED's 14-bit offset (over about
+        // 341 ms); `tests/audio_dtx.rs` holds both.
         let rtp_time =
             MediaTime::from_micros(packet.capture_time).rebase(Frequency::FORTY_EIGHT_KHZ);
         let age = Duration::from_micros(ws_proto::mono_now().saturating_sub(packet.capture_time));
         let wallclock = now.checked_sub(age).unwrap_or(now);
         if let Err(e) = writer.write(pt, wallclock, rtp_time, packet.data.to_vec()) {
             tracing::debug!("audio write: {e}");
+            return false;
         }
+        true
     }
 
     /// `Ok(false)` when the channel's buffer is full; wait for [`TransportEvent::ChannelLow`].

@@ -565,6 +565,7 @@ impl Transport {
                         last_estimate: None,
                         first_send: FirstSend::default(),
                         force_redundancy: None,
+                        audio_sent: (0, 0),
                     };
                     if ready_tx.send(Ok(())).is_err() {
                         return;
@@ -853,6 +854,9 @@ struct Driver {
     first_send: FirstSend,
     /// [`Transport::force_audio_redundancy`], for this and later sessions.
     force_redundancy: Option<bool>,
+    /// Opus packets and payload bytes written since the last stats, for the diag log (GOAL-50
+    /// E9: packets per second in silence).
+    audio_sent: (u64, u64),
 }
 
 /// When the current connection came up and which lanes have sent a frame on it since, for the
@@ -888,9 +892,12 @@ impl Driver {
         mut audio: mpsc::Receiver<AudioPacket>,
     ) {
         let shared = self.shared.clone();
-        let _timer = timer::FineTimer::new();
+        let mut timer = timer::SessionTimer::new();
         loop {
             let deadline = self.drain();
+            // After the drain, which may have ended the session, and before the sleep that needs
+            // the resolution.
+            timer.sync(self.session.is_some());
             tokio::select! {
                 cmd = cmds.recv() => match cmd {
                     Some(Cmd::Shutdown) => {
@@ -969,7 +976,10 @@ impl Driver {
                 }
                 Some(pkt) = audio.recv() => {
                     if let Some(s) = &mut self.session {
-                        s.write_audio(&pkt, Instant::now());
+                        if s.write_audio(&pkt, Instant::now()) {
+                            self.audio_sent.0 += 1;
+                            self.audio_sent.1 += pkt.data.len() as u64;
+                        }
                     }
                 }
                 _ = tokio::time::sleep_until(deadline.into()) => {
@@ -1032,9 +1042,10 @@ impl Driver {
                 }
                 TransportEvent::Stats(mut stats) => {
                     stats.trouble = self.shared.trouble.take();
+                    let (audio_pkts, audio_bytes) = std::mem::take(&mut self.audio_sent);
                     diag!(
                         "transport_stats",
-                        "rtt_ms={:?} loss={:?} bwe={:?} bytes_tx={} trouble={:?}",
+                        "rtt_ms={:?} loss={:?} bwe={:?} bytes_tx={} trouble={:?} audio_pkts={audio_pkts} audio_bytes={audio_bytes}",
                         stats.rtt.map(|r| r.as_millis()),
                         stats.egress_loss,
                         stats.bwe,

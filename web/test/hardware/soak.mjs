@@ -19,6 +19,12 @@
 // are measured from that moment, so the window includes the adaptation to the new link, as a user
 // whose network gets worse sees it. Then everything is closed and the next run starts after --gap.
 //
+// With --capacity the link's rate then follows a script through the window, so a run can hold a drop
+// and a recovery. What it measures is C7: the host's size steps down and up, the ones it took back
+// (reversals and flaps, diaglog.mjs sizeSteps), and how long after each rise of the link the first
+// step up came. A drop to a size and a return after the link recovered are both right, so one
+// reversal per recovery is not a fault; a flap is.
+//
 // Order: for each repetition, for each profile, every arm in turn (A B A B ...), so slow drift of
 // the machine (clocks, temperature, background work) spreads over the arms instead of landing on
 // one. The proxy's random generator is seeded seedBase + rep * 100 + profileIndex: the same for
@@ -55,6 +61,14 @@
 //                       is unlimited; the loss is random, both ways; the RTT is added as half each way;
 //                       queueMs is the bottleneck's buffer (default 300). Default
 //                       "4000:3:20,2000:0:20,8000:0:20,4000:1:20,0:3:20"
+//   --capacity LIST     change every profile's rate during the window: "kbps@seconds,...", the rate from
+//                       that many seconds into the window on (0 is unlimited). The profile's own rate
+//                       holds until the first entry; its loss, RTT and queue stay. For the picture to
+//                       step up again the default minScale must be lowered, the window must be long
+//                       enough (a step up waits 10 s or more, scale.rs, after the estimate has grown),
+//                       and the last rate high enough: 1080p60 needs an estimate of about 10 Mb/s. e.g.
+//                       --profiles 20000:0:20 --capacity 2000@20,20000@50 --seconds 140
+//                       --settings '{"minScale":0}'
 //   --arms LIST         "name=<host args>[|ENV=V ...];name2=..." host args separated by spaces, then
 //                       optional environment for that host after a |. Default one arm, "base=".
 //                       e.g. "base=;rt=|WS_GPU_PRIORITY=realtime"
@@ -86,7 +100,7 @@ import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { startImpairment } from '../lib/impair.js';
+import { parseCapacity, playCapacity, startImpairment } from '../lib/impair.js';
 import { percentile, summarize } from '../lib/metrics.js';
 import { hostCounters, parseLog } from './diaglog.mjs';
 
@@ -127,6 +141,7 @@ export function parseArgs(argv) {
     switch (flag) {
       case '--out': o.out = val(); break;
       case '--profiles': o.profiles = val(); break;
+      case '--capacity': o.capacity = val(); break;
       case '--arms': o.arms = val(); break;
       case '--runs': o.runs = number(); break;
       case '--seconds': o.seconds = number(); break;
@@ -154,6 +169,14 @@ export function parseArgs(argv) {
   o.height = h;
   if (!(o.runs >= 1) || !(o.seconds > 0) || !(o.lead >= 0) || !(o.gap >= 0)) throw new Error('--runs >= 1, --seconds > 0, --lead and --gap >= 0');
   o.profileList = parseProfiles(o.profiles);
+  if (o.capacity != null) {
+    const capacity = parseCapacity(o.capacity);
+    const late = capacity.find((s) => s.atS >= o.seconds);
+    if (late) throw new Error(`--capacity: ${late.rateKbps}@${late.atS} is not inside the ${o.seconds} s window`);
+    // In the label, so the runs' folders and the summary's groups say which script they ran.
+    const label = capacity.map((s) => `${s.rateKbps}@${s.atS}`).join('-');
+    o.profileList = o.profileList.map((p) => ({ ...p, label: `${p.label}-cap${label}`, capacity }));
+  }
   o.armList = parseArms(o.arms);
   if (o.displays) {
     o.positions = o.displays.split(';').map((p) => p.split(',').map(Number));
@@ -345,6 +368,20 @@ export function audioP95(perSecond) {
   return { ajbP95: p95('ajbMs'), ajbTargetP95: p95('ajbTargetMs') };
 }
 
+// For each rise of the link's capacity in the window, how long until the host's first step up in
+// size, before the capacity changed again or the window ended; null when there was none (also right
+// when the picture was never shrunk). `capacity` is what playCapacity applied, `steps` the size
+// steps from the host's log. A rate of 0 is unlimited, so going to it is a rise.
+export function upStepDelays(capacity, steps, to) {
+  const rate = (c) => c.rateKbps || Infinity;
+  return capacity.flatMap((c, i) => {
+    if (i === 0 || rate(c) <= rate(capacity[i - 1])) return [];
+    const end = capacity[i + 1]?.t ?? to;
+    const first = steps.find((s) => s.to > s.from && s.t >= c.t && s.t < end);
+    return [{ atS: c.atS, rateKbps: c.rateKbps, seconds: first ? round((first.t - c.t) / 1000) : null }];
+  });
+}
+
 const proxyDelta = (a, b) => Object.fromEntries(['down', 'up'].map((dir) => [dir, Object.fromEntries(Object.keys(b[dir]).map((k) => [k, b[dir][k] - a[dir][k]]))]));
 
 // One run, start to finish. Never throws: a failure is recorded in the run and the soak goes on.
@@ -415,7 +452,12 @@ async function oneRun(o, item, ctx) {
     net.set(o.shapedLead ? shape : {});
     await sleep(o.lead * 1000);
     const p0 = net.stats();
-    net.set(shape);
+    if (profile.capacity) {
+      rec.capacity = [];
+      t.after(playCapacity(net, shape, profile.capacity, (step) => rec.capacity.push(step)));
+    } else {
+      net.set(shape);
+    }
     const m = await measure(session.page, o.seconds);
     const p1 = net.stats();
     rec.window = [Math.round(m.from), Math.round(m.to)];
@@ -446,6 +488,7 @@ async function oneRun(o, item, ctx) {
       rec.host = hostCounters(parseLog(await readFile(diagFile, 'utf8')), rec.window[0], rec.window[1]);
       if (rec.host.diagDropped) rec.warnings.push(`the diag log dropped ${rec.host.diagDropped} lines in the window: host counts may be short`);
       if (!rec.host.lines) rec.warnings.push('no diag lines in the window');
+      if (rec.capacity) rec.upStepDelays = upStepDelays(rec.capacity, rec.host.sizeSteps.steps, rec.window[1]);
     } catch (e) {
       rec.host = null;
       rec.warnings.push(`no diag log: ${e.message}`);
@@ -481,7 +524,7 @@ function runLine(r, k, n) {
   if (!v) return head;
   return `${head} | ${v.fps} fps ${r.client.videoKbps} kb/s h ${r.heights?.join('/') || '?'} | vjb ${v.vjbMs} ajb ${a?.ajbMs ?? '?'} (p95 ${a?.ajbP95 ?? '?'}) concealed ${a?.concealedMs ?? '?'} ms`
     + ` | freezes ${v.freezeCount} pli+fir ${pliFir(r)} dropped ${v.framesDropped}`
-    + (h ? ` | late ${h.lateDrops} idr ${h.frames.idrRecovery}+${h.frames.idrRestart} holds ${h.holds.starts} bwe p50 ${h.bweKbps.p50} dxgi lost ${h.dxgiLost}` : ' | no host counts')
+    + (h ? ` | late ${h.lateDrops} idr ${h.frames.idrRecovery}+${h.frames.idrRestart} holds ${h.holds.starts} bwe p50 ${h.bweKbps.p50} size steps -${h.sizeSteps.down}+${h.sizeSteps.up} flaps ${h.sizeSteps.flaps} dxgi lost ${h.dxgiLost}` : ' | no host counts')
     + ` | stamp p50 ${r.stamps?.latencyMs?.p50 ?? '?'} ms${r.warnings.length ? ` | ${r.warnings.length} warning(s)` : ''}`;
 }
 
@@ -547,6 +590,8 @@ export function summaryLines(rows) {
       ['bwe p50 kb/s', col((r) => r.host?.bweKbps.p50)],
       ['pacer p99 ms, window', col((r) => r.host?.pacerAgeMs?.p99)],
       ['pacer p99 ms, opening', col((r) => r.host?.pacerAgeOpeningMs?.p99)],
+      ['size steps down/run', col((r) => r.host?.sizeSteps?.down)],
+      ['size steps up/run', col((r) => r.host?.sizeSteps?.up)],
     ];
     for (const [name, xs] of lines) out.push(`  ${name.padEnd(26)} ${fmt(xs)}`);
     // Pooled counts: total over the valid runs, with the exposure, and the per-run var/mean.
@@ -566,6 +611,14 @@ export function summaryLines(rows) {
     const why = {};
     for (const r of rs) for (const [k, v] of Object.entries(r.host?.frames.idrByWhy ?? {})) why[k] = (why[k] ?? 0) + v;
     const resizes = sum(rs.map((r) => r.host?.captureResizes.length));
+    // Only the runs of a recovering link have rises; a rise without a step up counts in the total.
+    const rises = rs.flatMap((r) => r.upStepDelays ?? []);
+    if (rises.length) out.push(`  first size step up after a rise in capacity: ${fmt(rises.map((x) => x.seconds))} s, in ${rises.filter((x) => x.seconds != null).length} of ${rises.length} rises`);
+    const stepped = sum(rs.map((r) => (r.host?.sizeSteps ? r.client?.seconds : 0)));
+    counts.push(
+      ['size reversals in 60 s', col((r) => r.host?.sizeSteps?.reversals), 'seconds', stepped],
+      ['size flaps in 60 s', col((r) => r.host?.sizeSteps?.flaps), 'seconds', stepped],
+    );
     const restarts = sum(rs.map((r) => r.host?.frames.idrRestart));
     out.push(`  IDRs by cause: ${Object.entries(why).map(([k, v]) => `${k} ${v}`).join(', ') || 'none'}; of them after a size change ${restarts}; capture resizes ${resizes}`);
     out.push('  pooled (count; exposure; per-run var/mean):');
@@ -599,6 +652,9 @@ async function main() {
     const { displays, error } = await listDisplays();
     ctx.positions = displays.filter((d) => d.x != null).map((d) => [d.x, d.y]);
     if (!ctx.positions.length) throw new Error(`could not list the displays (${error ?? 'displays.ps1 printed nothing'}): pass --displays "x,y;..."`);
+  }
+  if (o.capacity != null && Number(o.settings.minScale ?? 100) >= 100) {
+    console.log('note: minScale is 100, so the host keeps the picture at full size: no size step or flap can happen (--settings {"minScale":0} lets it)');
   }
   const order = runOrder(o);
   const perRun = o.lead + o.seconds + o.gap + 20; // + start-up and teardown, about 20 s

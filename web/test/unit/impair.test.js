@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import dgram from 'node:dgram';
-import { createShaper, startImpairment } from '../lib/impair.js';
+import { createShaper, parseCapacity, playCapacity, startImpairment } from '../lib/impair.js';
 
 // An echo server stands in for the host; the proxy sits in front of it.
 async function setup(t) {
@@ -64,6 +64,36 @@ test('a rate limit queues, then drops what would wait too long', () => {
   assert.ok(out.slice(11).every((d) => d.drop === 'queue'));
   // The rate limit is only towards the browser.
   assert.deepEqual(sh.decide('up', 1000, 0), { at: 5 });
+});
+
+test('a capacity script: kbps@seconds, in order', () => {
+  assert.deepEqual(parseCapacity('2000@20, 8000@50.5,0@60'), [{ atS: 20, rateKbps: 2000 }, { atS: 50.5, rateKbps: 8000 }, { atS: 60, rateKbps: 0 }]);
+  for (const bad of ['2000', '2000@', '@5', '-1@5', '2000@-5', '2000@5s', '2000:5']) assert.throws(() => parseCapacity(bad), /not kbps@seconds/, bad);
+  assert.throws(() => parseCapacity(' , '), /empty/);
+  assert.throws(() => parseCapacity('2000@20,8000@20'), /must go up/);
+  assert.throws(() => parseCapacity('2000@20,8000@10'), /must go up/);
+});
+
+test('a capacity script changes only the rate, at its times, and stops', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 });
+  const set = [];
+  const applied = [];
+  const stop = playCapacity({ set: (p) => set.push(p) }, { delayMs: 10, loss: 0.01, rateKbps: 8000 }, parseCapacity('2000@20,8000@50,0@90'), (s) => applied.push(s));
+  assert.deepEqual(set, [{ delayMs: 10, loss: 0.01, rateKbps: 8000 }]);
+  t.mock.timers.tick(19999);
+  assert.equal(set.length, 1);
+  t.mock.timers.tick(1);
+  assert.deepEqual(set[1], { delayMs: 10, loss: 0.01, rateKbps: 2000 });
+  t.mock.timers.tick(30000);
+  assert.deepEqual(applied, [{ t: 1000, atS: 0, rateKbps: 8000 }, { t: 21000, atS: 20, rateKbps: 2000 }, { t: 51000, atS: 50, rateKbps: 8000 }]);
+  stop();
+  t.mock.timers.tick(60000);
+  assert.equal(set.length, 3);
+
+  // An entry at 0 replaces the profile's own rate from the start.
+  const first = [];
+  playCapacity({ set: () => {} }, { rateKbps: 8000 }, parseCapacity('2000@0'), (s) => first.push(s.rateKbps));
+  assert.deepEqual(first, [2000]);
 });
 
 test('jitter never reorders', () => {

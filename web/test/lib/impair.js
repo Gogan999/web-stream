@@ -7,11 +7,44 @@
 //   net.set({ delayMs: 20, jitterMs: 5, loss: 0.02, rateKbps: 4000, queueMs: 200 });
 //   net.set({ outage: true });   // every packet dropped, both ways
 //   net.set({});                 // a clean link again
+//   const stop = playCapacity(net, { delayMs: 20 }, parseCapacity('2000@20,8000@50'));
 //
 // Delay, jitter, loss and outage apply both ways; the rate limit only from the host to the browser
 // (the stream's direction), as a bottleneck with a queue: a packet that would wait longer than
 // queueMs behind it is dropped, like a router's buffer filling.
 import dgram from 'node:dgram';
+
+// A link whose capacity changes on a script, "kbps@seconds,...": from that many seconds after the
+// script starts, the link carries that much (0 is unlimited), until the next entry.
+// "2000@20,8000@50" -> [{ atS: 20, rateKbps: 2000 }, { atS: 50, rateKbps: 8000 }].
+export function parseCapacity(s) {
+  const steps = s.split(',').map((p) => p.trim()).filter(Boolean).map((p) => {
+    const m = /^(\d+(?:\.\d+)?)@(\d+(?:\.\d+)?)$/.exec(p);
+    if (!m) throw new Error(`capacity: "${p}" is not kbps@seconds`);
+    return { atS: Number(m[2]), rateKbps: Number(m[1]) };
+  });
+  if (!steps.length) throw new Error('capacity: the list is empty');
+  if (steps.some((step, i) => i > 0 && step.atS <= steps[i - 1].atS)) throw new Error(`capacity: the times in "${s}" must go up`);
+  return steps;
+}
+
+// Plays such a script on `net` (startImpairment's), over `profile`: only its rate changes, and that
+// rate holds until the first entry. `onStep` gets each rate as it is applied, the profile's own
+// included, as { t (Unix ms), atS, rateKbps }, so what follows can be measured from when the link
+// really changed. Returns a function that stops the script.
+export function playCapacity(net, profile, steps, onStep = () => {}) {
+  const apply = ({ atS, rateKbps }) => {
+    net.set({ ...profile, rateKbps });
+    onStep({ t: Date.now(), atS, rateKbps });
+  };
+  if (steps[0]?.atS !== 0) apply({ atS: 0, rateKbps: profile.rateKbps ?? 0 });
+  const timers = [];
+  for (const step of steps) {
+    if (step.atS === 0) apply(step);
+    else timers.push(setTimeout(apply, step.atS * 1000, step));
+  }
+  return () => timers.forEach(clearTimeout);
+}
 
 function rng(seed) {
   return () => {

@@ -144,6 +144,40 @@ export function openingOf(entries, from) {
   return connected ? [connected.wall, Math.min(connected.wall + OPENING_MS, from)] : null;
 }
 
+// A size step undone within this long is a reversal (C7).
+export const FLAP_MS = 60000;
+
+// The main stream's changes of height in the window [from, to), and how many of them went back on
+// an earlier one (C7). Read from the `streaming` lines (a new stream's config, or resized=), which
+// carry the size really streamed: the larger of the two controllers' steps (scale.rs, bottleneck.rs),
+// where an `autoscale` line is only one controller's wish. A reversal is a step the other way within
+// FLAP_MS of the one before; one of those is right when the link itself recovered. A flap is two in a
+// row (down, up, down again) with all three inside FLAP_MS: the size didn't hold. Steps before the
+// window are not counted, but the first ones in it are judged against them.
+export function sizeSteps(entries, from, to) {
+  const all = [];
+  let height = null;
+  for (const e of entries) {
+    if (e.wall >= to) break;
+    if (e.kind !== 'streaming' || e.f._ === 'second') continue; // the second monitor's own stream
+    const h = Number(/^\d+x(\d+)$/.exec(e.f.resized ?? '')?.[1] ?? parseStruct(e.rest, 'VideoConfig')?.height);
+    if (!h) continue;
+    if (height != null && h !== height) all.push({ t: e.wall, from: height, to: h });
+    height = h;
+  }
+  const up = (s) => s.to > s.from;
+  // Whether step i goes the other way from the one before it.
+  const turns = (i) => i > 0 && up(all[i]) !== up(all[i - 1]);
+  const count = (hit) => all.filter((s, i) => s.t >= from && hit(s, i)).length;
+  return {
+    down: count((s) => !up(s)),
+    up: count(up),
+    reversals: count((s, i) => turns(i) && s.t - all[i - 1].t <= FLAP_MS),
+    flaps: count((s, i) => turns(i) && turns(i - 1) && s.t - all[i - 2].t <= FLAP_MS),
+    steps: all.filter((s) => s.t >= from),
+  };
+}
+
 // Percentiles of the pacer queue's age when each frame of `entries` was sent (A6).
 function pacerAge(entries) {
   const ages = entries.filter((e) => e.kind === 'send').map((e) => num(e.f.pacer_age_ms)).filter((v) => v != null);
@@ -245,6 +279,7 @@ export function hostCounters(entries, from, to) {
     sends: sends.length,
     sendResults: tally(sends.map((e) => e.f.result ?? '?')),
     captureResizes: of('capture_resize').filter((e) => e.f.size).map((e) => e.f.size),
+    sizeSteps: sizeSteps(entries, from, to),
     autoscale: of('autoscale').map((e) => `${e.f.step}:${e.f.size}`),
     bottlenecks: tally(of('bottleneck').map((e) => e.f.limiter ?? '?')),
     encoderBitrateChanges: of('encoder_bitrate').length,

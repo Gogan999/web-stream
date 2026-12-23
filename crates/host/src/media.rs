@@ -777,6 +777,7 @@ impl Media {
                 tracing::info!("picking up the running capture");
                 self.attach_video(0, &video.pipeline);
                 video.pipeline.request_keyframe();
+                self.keyframe_covered = !old;
                 let live = self.live.as_mut().expect("just set");
                 live.bitrate_kbps = bitrate_kbps;
                 live.video = Some(video);
@@ -1464,14 +1465,18 @@ impl Media {
     }
 
     fn video_stopped(&mut self, generation: u64) {
-        // A pipeline opened ahead of a connection that stopped before anyone connected: the
-        // connection opens a new one instead of picking up a dead one.
-        if self
+        // One that stopped while parked, kept from the last connection or opened ahead of the next:
+        // the next connection opens a new one instead of picking up a dead one.
+        if let Some(parked) = self
             .parked
             .as_ref()
-            .is_some_and(|p| p.prewarmed.is_some() && p.video.generation == generation)
+            .filter(|p| p.video.generation == generation)
         {
-            ws_diag::diag!("prewarm", "dropped why=stopped");
+            if parked.prewarmed.is_some() {
+                ws_diag::diag!("prewarm", "dropped why=stopped");
+            } else {
+                ws_diag::diag!("parked", "dropped why=stopped");
+            }
             if let Some(parked) = self.parked.take() {
                 drop_blocking(parked);
             }

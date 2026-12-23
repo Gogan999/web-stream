@@ -326,8 +326,9 @@ enum Later {
     /// The connection has been down for [`TRANSFER_GRACE`]: end `peer`'s file transfers if it
     /// hasn't come back.
     TransfersExpire { peer: u64 },
-    /// The connection has been down for [`PARK_FOR`] since `session` ended.
-    ParkExpire { session: u64 },
+    /// The connection has been down for [`PARK_FOR`] since the pipeline of this `generation` was
+    /// parked in `session`.
+    ParkExpire { session: u64, generation: u64 },
     /// Time to look again for the monitors [`Media::waking`] waits for.
     WakeTick { session: u64 },
     /// A pipeline opened ahead of the connection (see the module docs) is ready, or failed.
@@ -1020,10 +1021,15 @@ impl Media {
         });
         // A backstop: the end of the signaling session drops it sooner (`Media::sync_peer`), but
         // a session can stay open without its peer connection ever coming up.
-        let (tx, session) = (self.later_tx.clone(), self.session);
+        let (tx, session, generation) = (self.later_tx.clone(), self.session, self.generation);
         tokio::spawn(async move {
             tokio::time::sleep(PARK_FOR).await;
-            let _ = tx.send(Later::ParkExpire { session }).await;
+            let _ = tx
+                .send(Later::ParkExpire {
+                    session,
+                    generation,
+                })
+                .await;
         });
     }
 
@@ -1255,6 +1261,7 @@ impl Media {
                     if pause_parked() {
                         video.pipeline.set_paused(true);
                     }
+                    let generation = video.generation;
                     self.parked = Some(Parked {
                         video,
                         display,
@@ -1265,7 +1272,12 @@ impl Media {
                     let (tx, session) = (self.later_tx.clone(), self.session);
                     tokio::spawn(async move {
                         tokio::time::sleep(PARK_FOR).await;
-                        let _ = tx.send(Later::ParkExpire { session }).await;
+                        let _ = tx
+                            .send(Later::ParkExpire {
+                                session,
+                                generation,
+                            })
+                            .await;
                     });
                 }
                 (video, _) => drop_blocking(video),
@@ -2097,9 +2109,15 @@ impl Media {
                     self.send_displays();
                 }
             }
-            Later::ParkExpire { session } => {
+            Later::ParkExpire {
+                session,
+                generation,
+            } => {
                 if session == self.session && self.live.is_none() {
-                    if let Some(parked) = self.parked.take() {
+                    // Only the pipeline this was set for: that one may have stopped and been
+                    // dropped, and another opened ahead of the next connection since.
+                    if let Some(parked) = self.parked.take_if(|p| p.video.generation == generation)
+                    {
                         let prewarmed = parked.prewarmed.is_some();
                         drop_blocking(parked);
                         if prewarmed {

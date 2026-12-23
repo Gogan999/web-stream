@@ -101,6 +101,9 @@ enum Down {
     Peer {
         count: u64,
         device: String,
+        /// See [`media::Peer::live`]; absent from a build that predates it.
+        #[serde(default)]
+        live: bool,
     },
     Started {
         port: u16,
@@ -583,7 +586,7 @@ pub async fn serve_network_with(
             }
             Ok(()) = peers.changed() => {
                 let peer = peers.borrow_and_update().clone();
-                send(&Down::Peer { count: peer.count, device: peer.device });
+                send(&Down::Peer { count: peer.count, device: peer.device, live: peer.live });
             }
             Some(notice) = notices.recv() => send(&Down::Notice(notice)),
         }
@@ -779,8 +782,8 @@ pub async fn serve_media(
                     Down::Codecs(accepted) => {
                         codecs_tx.send_replace(accepted);
                     }
-                    Down::Peer { count, device } => {
-                        peers_tx.send_replace(media::Peer { count, device });
+                    Down::Peer { count, device, live } => {
+                        peers_tx.send_replace(media::Peer { count, device, live });
                     }
                     Down::Started { port, ips, fingerprint, self_signed, web_root, data_dir } => {
                         let _ = events.send(Event::Started {

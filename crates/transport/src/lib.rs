@@ -563,6 +563,7 @@ impl Transport {
                         session: None,
                         shared: thread_shared,
                         last_estimate: None,
+                        first_send: FirstSend::default(),
                         force_redundancy: None,
                     };
                     if ready_tx.send(Ok(())).is_err() {
@@ -849,8 +850,34 @@ struct Driver {
     shared: Arc<Shared>,
     /// The last bandwidth estimate, and when.
     last_estimate: Option<(u64, Instant)>,
+    first_send: FirstSend,
     /// [`Transport::force_audio_redundancy`], for this and later sessions.
     force_redundancy: Option<bool>,
+}
+
+/// When the current connection came up and which lanes have sent a frame on it since, for the
+/// `first_send` diagnostic line: the end of the host's time to first frame (GOAL-50 A8). The first
+/// `send` line can't mark it, because a pipeline opened before the connection came up writes
+/// frames that are skipped until it does.
+#[derive(Debug, Default)]
+struct FirstSend {
+    connected: Option<Instant>,
+    sent: [bool; LANES],
+}
+
+impl FirstSend {
+    fn connected(&mut self, now: Instant) {
+        *self = Self {
+            connected: Some(now),
+            sent: [false; LANES],
+        };
+    }
+
+    /// The time since the connection came up, if this is `lane`'s first frame sent on it.
+    fn sent(&mut self, lane: usize, now: Instant) -> Option<Duration> {
+        let since = now.saturating_duration_since(self.connected?);
+        (!std::mem::replace(&mut self.sent[lane], true)).then_some(since)
+    }
 }
 
 impl Driver {
@@ -902,6 +929,18 @@ impl Driver {
                                 mono_now().saturating_sub(frame.encode_done_time) as f64 / 1000.0,
                                 age.as_secs_f64() * 1000.0,
                             );
+                        }
+                        if matches!(result, VideoWrite::Sent) {
+                            if let Some(since) = self.first_send.sent(lane, now) {
+                                diag!(
+                                    "first_send",
+                                    "lane={lane} idx={} key={} bytes={} since_connected_ms={:.2}",
+                                    frame.frame_index,
+                                    frame.keyframe,
+                                    frame.data.len(),
+                                    since.as_secs_f64() * 1000.0
+                                );
+                            }
                         }
                         match result {
                             VideoWrite::Sent if frame.keyframe => shared.keyframe_sent(lane),
@@ -976,6 +1015,7 @@ impl Driver {
             }
             Step::Event(ev) => match ev {
                 TransportEvent::Connected => {
+                    self.first_send.connected(Instant::now());
                     self.shared.connected.store(true, Ordering::Relaxed);
                     self.shared.emit(TransportEvent::Connected);
                     for lane in 0..LANES {
@@ -1145,6 +1185,22 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_send_is_once_per_lane_per_connection() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut first = FirstSend::default();
+        // Frames written before any connection don't count.
+        assert_eq!(first.sent(0, t), None);
+        first.connected(t);
+        assert_eq!(first.sent(0, t + ms(40)), Some(ms(40)));
+        assert_eq!(first.sent(0, t + ms(50)), None);
+        assert_eq!(first.sent(1, t + ms(60)), Some(ms(60)));
+        // A new connection starts over.
+        first.connected(t + ms(100));
+        assert_eq!(first.sent(0, t + ms(130)), Some(ms(30)));
+    }
 
     #[tokio::test]
     async fn a_backlog_change_between_waits_is_not_lost() {

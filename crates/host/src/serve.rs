@@ -390,10 +390,12 @@ async fn run_signaling(
                 peers.send_modify(|p| {
                     p.count += 1;
                     p.device = device;
+                    p.live = true;
                 });
                 let ip = *public_ip.borrow();
                 if !send_offer(&transport, current.as_ref(), ip).await {
                     current = None;
+                    session_over(&peers);
                 }
                 continue;
             }
@@ -403,6 +405,7 @@ async fn run_signaling(
                 } else if down_since.get_or_insert_with(Instant::now).elapsed() >= HANDED_OFF_DOWN_LIMIT {
                     tracing::info!("peer connection stayed down; session over");
                     current = None;
+                    session_over(&peers);
                     handed_off = false;
                     transport.close();
                 }
@@ -437,6 +440,7 @@ async fn run_signaling(
                 let ip = *public_ip.borrow();
                 if !send_offer(&transport, current.as_ref(), ip).await {
                     current = None;
+                    session_over(&peers);
                     transport.close();
                 }
             }
@@ -449,16 +453,24 @@ async fn run_signaling(
             Some(SessionEvent::Ended(reason)) => {
                 say_bye(&transport, reason).await;
                 current = None;
+                session_over(&peers);
                 handed_off = false;
                 transport.close();
             }
             None => {
                 current = None;
+                session_over(&peers);
                 handed_off = false;
                 transport.close();
             }
         }
     }
+}
+
+/// Tells media the current signaling session is over, so it can drop video it opened ahead of a
+/// connection that will now never come up.
+fn session_over(peers: &watch::Sender<media::Peer>) {
+    peers.send_if_modified(|p| std::mem::replace(&mut p.live, false));
 }
 
 /// Tells a handed-off browser why its session ends, and gives the message a moment to arrive before

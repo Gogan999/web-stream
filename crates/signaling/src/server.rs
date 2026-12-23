@@ -374,28 +374,30 @@ fn router_with(shared: Arc<Shared>, extra: Option<Router>, mode: Mode) -> Router
     };
 
     let embedded = shared.config.embedded_web;
-    let app = match (&shared.config.web_root, mode) {
-        (Some(root), Mode::Old) => api.fallback_service(ServeDir::new(root)),
+    let web = match (&shared.config.web_root, mode) {
+        (Some(root), Mode::Old) => Router::new().fallback_service(ServeDir::new(root)),
         (Some(root), Mode::Gzip) => {
             let files = Arc::new(RootAssets::new(root.clone()));
-            api.fallback_service(Router::new().fallback_service(ServeDir::new(root)).layer(
+            Router::new().fallback_service(ServeDir::new(root)).layer(
                 axum::middleware::from_fn_with_state(files, assets::root_asset),
-            ))
+            )
         }
-        (None, Mode::Old) if !embedded.is_empty() => {
-            api.fallback(move |uri: axum::http::Uri| async move { embedded_file(embedded, &uri) })
-        }
+        (None, Mode::Old) if !embedded.is_empty() => Router::new()
+            .fallback(move |uri: axum::http::Uri| async move { embedded_file(embedded, &uri) }),
         (None, Mode::Gzip) if !embedded.is_empty() => {
             let files = Arc::new(EmbeddedAssets::new(embedded));
-            api.fallback(move |req: Request| async move { files.serve(req).await })
+            Router::new().fallback(move |req: Request| async move { files.serve(req).await })
         }
-        (None, _) => api.fallback(|| async { Html(PLACEHOLDER) }),
+        (None, _) => Router::new().fallback(|| async { Html(PLACEHOLDER) }),
     };
 
-    // What each web-client response puts on the wire, in both modes (with WS_DIAG only).
-    let app = app.layer(axum::middleware::from_fn(move |req, next| {
+    // What each web-client response puts on the wire, in both modes (with WS_DIAG only). Layered
+    // on the web client alone, so the routes above (the API, `/ws`, `/ca.crt`, and the host's own
+    // from `add_routes`, such as `/admin`) never reach it and can't inflate a page load's sum.
+    let web = web.layer(axum::middleware::from_fn(move |req, next| {
         assets::log_request(mode, req, next)
     }));
+    let app = api.fallback_service(web);
 
     app.layer(axum::middleware::from_fn(no_cross_site_autoconnect))
         .layer(SetResponseHeaderLayer::overriding(
@@ -1126,6 +1128,35 @@ mod tests {
                 assert_eq!(body == PAGE, !gzip);
                 let (status, ..) = get_gzip(router, "/", Some("*")).await;
                 assert_eq!(status, if gzip { 304 } else { 200 });
+            }
+        }
+    }
+
+    /// The web client sits behind its own layer (the `web_req` log) as the fallback; the host's
+    /// routes from `add_routes` still answer ahead of it, with the server's headers, in every mode.
+    #[tokio::test]
+    async fn host_routes_answer_ahead_of_the_web_client() {
+        let data = tempfile::tempdir().unwrap();
+        let web = tempfile::tempdir().unwrap();
+        std::fs::write(web.path().join("index.html"), PAGE).unwrap();
+        let mut config =
+            SignalingConfig::new("127.0.0.1:0".parse().unwrap(), data.path().to_path_buf());
+        config.embedded_web = &[("index.html", PAGE)];
+        let (server, _events) = SignalingServer::new(config.clone()).unwrap();
+        config.web_root = Some(web.path().to_path_buf());
+        let (rooted, _events) = SignalingServer::new(config).unwrap();
+        let admin = || Router::new().route("/admin", get(|| async { "admin page" }));
+        for shared in [server.shared, rooted.shared] {
+            for mode in [Mode::Old, Mode::Gzip] {
+                let router = router_with(shared.clone(), Some(admin()), mode);
+                let (status, head, body) = get_gzip(router.clone(), "/admin", None).await;
+                assert_eq!(status, 200);
+                assert_eq!(body, b"admin page");
+                assert!(head.contains("cache-control: no-store"), "{head}");
+                let (status, ..) = get_gzip(router.clone(), "/", None).await;
+                assert_eq!(status, 200);
+                let (status, ..) = get_gzip(router, "/nope.js", None).await;
+                assert_eq!(status, 404);
             }
         }
     }

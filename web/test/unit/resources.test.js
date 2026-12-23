@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   aggregateRuns, clientRates, countDiag, diagPerSecond, formatState, hostArgsFor, parseArgs, parseDiag,
-  parseDisplays, parseGpuCsv, parseProcCsv, slope, stateSummary, summarizeGpu, summarizeProc,
+  parseDisplays, parseGpuCsv, parseProcCsv, parseThreadCsv, slope, stateSummary, summarizeGpu, summarizeProc,
+  threadRates, withThreadRates,
 } from '../hardware/resources.mjs';
 
 const MB = 1024 * 1024;
@@ -43,6 +44,52 @@ test('counter CSV: columns by header, empty cells null, repeated headers skipped
   assert.deepEqual(rows[0], { t: 1000, pid: 10, cpuPct: 1.5, privateBytes: 104857600, workingSet: 209715200, threads: 40, handles: 300, ioBytesPerSec: 12.5, ctxPerSec: 120 });
   assert.equal(rows[1].ctxPerSec, null);
   assert.deepEqual(parseProcCsv(''), []);
+});
+
+test('context switches: threads matched by ID, so one that exits changes no other thread', () => {
+  // Three threads; the second exits between the readings and the last one is new. Matched by index,
+  // as the counters name them, 103 would be compared with 102's total and add 9000 switches.
+  const csv = [
+    'time_ms,ts_100ns,pid,threads',
+    '1000,134273512610000000,10,101:500 102:1000 103:10000',
+    '1000,134273512610000000,11,201:50',
+    '11000,134273512710000000,10,101:600 103:10200 104:7000',
+    '11000,134273512710000000,11,201:80',
+    '21000,134273512810000000,10,101:7',
+  ].join('\r\n'); // the last line has no newline: the sampler was killed while writing it
+  const readings = parseThreadCsv(csv);
+  assert.equal(readings.length, 4);
+  assert.deepEqual([...readings[2].threads], [[101, 600], [103, 10200], [104, 7000]]);
+  const rates = threadRates(readings);
+  assert.deepEqual(rates, [
+    { t: 11000, pid: 10, ctxPerSec: 30, threadsAppeared: 1, threadsVanished: 1 },
+    { t: 11000, pid: 11, ctxPerSec: 3, threadsAppeared: 0, threadsVanished: 0 },
+  ]);
+  assert.deepEqual(parseThreadCsv(''), []);
+
+  // On the samples they were taken with, summed over processes, and in the state's summary.
+  const row = { cpuPct: 1, privateBytes: MB, workingSet: MB, threads: 3, handles: 1, ioBytesPerSec: 0 };
+  const rows = withThreadRates([{ ...row, t: 10000, pid: 10 }, { ...row, t: 11000, pid: 10 }, { ...row, t: 11000, pid: 11 }], rates);
+  assert.equal(rows[0].ctxPerSec, undefined);
+  const proc = summarizeProc(rows, 0, 20000);
+  assert.equal(proc.total.ctxSwitchesPerSec.mean, 33);
+  assert.equal(proc.total.threadsAppeared, 1);
+  assert.equal(proc.total.threadsVanished, 1);
+  assert.equal(proc.processes[11].threadsVanished, 0);
+  const s = stateSummary({ proc, diag: null, gpu: null });
+  assert.equal(s.threadsVanished, 1);
+  assert.match(formatState('r1 parked', s), /cs\/s 33 \(threads \+1 -1\)/);
+});
+
+test('context switches: a reused thread ID, no common thread, and a clock that did not move', () => {
+  const at = (t, threads, pid = 10) => ({ t, ts: t * 10000, pid, threads: new Map(threads) });
+  // 102's total went down: the thread that had the ID is gone and another has it.
+  assert.deepEqual(threadRates([at(0, [[101, 10], [102, 900]]), at(10000, [[101, 30], [102, 5]])]),
+    [{ t: 10000, pid: 10, ctxPerSec: 2, threadsAppeared: 1, threadsVanished: 1 }]);
+  // Nothing to compare is not a rate of 0.
+  assert.equal(threadRates([at(0, [[1, 1]]), at(10000, [[2, 1]])])[0].ctxPerSec, null);
+  // The same reading twice gives no rate, and the next one is measured from the first.
+  assert.deepEqual(threadRates([at(0, [[1, 0]]), at(0, [[1, 0]]), at(20000, [[1, 40]])]).map((r) => r.ctxPerSec), [2]);
 });
 
 test('least-squares slope', () => {

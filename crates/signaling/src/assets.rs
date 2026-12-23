@@ -17,6 +17,11 @@
 //!   small file with a known type (directories, odd paths, `Range` requests, other methods) goes
 //!   to `ServeDir` untouched.
 //!
+//!   A file answered here carries no `Last-Modified`, and `If-Modified-Since` is not honoured
+//!   (`ServeDir` did both): the strong ETag and `If-None-Match` replace them. That is only the
+//!   development path; the built-in files never had either, and `no-store` (below) keeps browsers
+//!   from sending the condition anyway.
+//!
 //! Each encoding is its own representation, so the two have different strong ETags (the gzip one
 //! ends in `-gz`) and the response carries `Vary: Accept-Encoding`. The server's other headers
 //! (CSP, `Cache-Control: no-store` and the rest) are added by the router's layers around this, on
@@ -42,7 +47,7 @@
 //! previous behaviour exactly: identity bodies, no ETag, `ServeDir` for `--web-root`. With
 //! `WS_DIAG` on, every web-client response logs a `web_req` line (bytes on the wire, encoding,
 //! status) in both modes, and each compression logs a `web_pack` line, so both arms of a paired
-//! run can be summed per page load. Tests whose result depends on the mode pass it in
+//! run can be summed per page load; `docs/dev/diagnostics.md` lists their fields. Tests whose result depends on the mode pass it in
 //! (`router_with` inside the crate, the hidden `SignalingServer::router_with_gzip` from `tests/`),
 //! so the switch left set in a shell can't change their results.
 
@@ -404,15 +409,19 @@ fn root_relative(path: &str) -> Option<PathBuf> {
     Some(rel)
 }
 
-/// With `WS_DIAG` on, logs each web-client response: `web_req path= status= enc= bytes= mode=`,
-/// where `bytes` is the body as sent (compressed when `enc=gzip`). API and socket paths are skipped.
+/// With `WS_DIAG` on, logs each web-client response: `web_req path= method= status= enc= bytes=
+/// mode=`, where `bytes` is the body as sent (compressed when `enc=gzip`). The router layers this
+/// on the web client alone, so routes it matches first (the API, `/ws`, `/ca.crt`, the host's own
+/// such as `/admin`) are never logged; unknown `/api/` paths, which fall through to here as `404`s,
+/// are skipped too.
 pub(crate) async fn log_request(mode: Mode, req: Request, next: Next) -> Response {
     if !ws_diag::enabled() {
         return next.run(req).await;
     }
     let path = req.uri().path().to_string();
+    let method = req.method().clone();
     let res = next.run(req).await;
-    if path.starts_with("/api/") || path == "/ws" || path == "/ca.crt" {
+    if path.starts_with("/api/") {
         return res;
     }
     let enc = res
@@ -420,19 +429,28 @@ pub(crate) async fn log_request(mode: Mode, req: Request, next: Next) -> Respons
         .get(header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("identity");
-    let bytes = res
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-        .or_else(|| res.body().size_hint().exact())
-        .unwrap_or(0);
     diag!(
         "web_req",
-        "path={path} status={} enc={enc} bytes={bytes} mode={}",
+        "path={path} method={method} status={} enc={enc} bytes={} mode={}",
         res.status().as_u16(),
+        wire_bytes(&method, &res),
         mode.name()
     );
     res
+}
+
+/// The body bytes `res` puts on the wire. A `HEAD` response sends none, whatever its
+/// `Content-Length` says (that header describes the `GET` it stands for), so a page load's sum
+/// counts only what was sent.
+fn wire_bytes(method: &Method, res: &Response) -> u64 {
+    if method == Method::HEAD {
+        return 0;
+    }
+    res.headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+        .or_else(|| res.body().size_hint().exact())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -605,6 +623,27 @@ mod tests {
         assert_eq!(ask(Method::GET, Some("gzip"), id).status(), StatusCode::OK);
         // Not a cache validation on other methods.
         assert_eq!(ask(Method::POST, Some("gzip"), gz).status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn head_sends_no_body_bytes() {
+        let p = pack("text/javascript; charset=utf-8", Bytes::from_static(JS));
+        let gz = headers(&[(header::ACCEPT_ENCODING, "gzip")]);
+        let sent = p.gzip.as_ref().unwrap().len() as u64;
+        assert_eq!(
+            wire_bytes(&Method::GET, &respond(&p, &Method::GET, &gz)),
+            sent
+        );
+        assert_eq!(
+            wire_bytes(&Method::HEAD, &respond(&p, &Method::HEAD, &gz)),
+            0
+        );
+        // A HEAD answered with a Content-Length still sends no body.
+        let mut r = respond(&p, &Method::HEAD, &gz);
+        r.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(sent));
+        assert_eq!(wire_bytes(&Method::HEAD, &r), 0);
+        assert_eq!(wire_bytes(&Method::GET, &r), sent);
     }
 
     #[test]

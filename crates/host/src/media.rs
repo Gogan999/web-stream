@@ -26,6 +26,14 @@
 //! starts after the video is in place, so its start-up no longer sits in front of the first frame.
 //! The encoder probe runs when the host starts (`ws_capture::warm_encoders`).
 //!
+//! Video that is ready the moment the transport connects is sent before anything is known about
+//! the link. The transport's estimate starts at 10 Mb/s and needs a few hundred milliseconds of
+//! feedback to come down; the old order spent them opening the capture. Encoding at that first
+//! guess put 1.3-1.8 Mbit on a 2-4 Mb/s link in the first 250 ms, and the queue it built took the
+//! estimate down to a few hundred kb/s for the next half minute. So for the first [`OPENING`] of
+//! a connection with no recent estimate to start from, the encoder runs as if the link were
+//! [`OPENING_BPS`] ([`Media::opening`]).
+//!
 //! Monitors that are asleep are woken when the transport connects, and video waits for them
 //! ([`wake`]). Nothing is opened ahead of the connection unless Windows says the monitors are on,
 //! and a connection that has to wait for them drops whatever was opened ahead, so the wait and
@@ -85,6 +93,11 @@ const BITRATE_STEP_UP: f64 = 0.1;
 /// Decreases follow sooner.
 const BITRATE_STEP_DOWN: f64 = 0.02;
 const MIN_KBPS: u32 = 500;
+/// How long a new connection is encoded for [`OPENING_BPS`] at most: about what the old order took
+/// to open the capture, by when the first feedback has corrected the estimate.
+const OPENING: Duration = Duration::from_millis(500);
+/// The link assumed until then, in bits per second.
+const OPENING_BPS: u64 = 2_000_000;
 /// Room above the video ceiling the bandwidth estimate may probe for, for game audio and data
 /// channels.
 const NON_VIDEO_BPS: u64 = 500_000;
@@ -199,6 +212,7 @@ pub async fn run(
         rebuild_pending: false,
         generation: 0,
         last_bwe: None,
+        opening: false,
         previous_bwe: None,
         last_restart: None,
         autoscale: AutoScale::default(),
@@ -307,6 +321,8 @@ enum Later {
     Prewarmed(Box<Prewarmed>),
     /// [`PREWARM_WAIT`] after `session`'s connection started waiting for prewarm `id`.
     PrewarmOverdue { session: u64, id: u64 },
+    /// [`OPENING`] after `session`'s connection came up.
+    Opened { session: u64 },
 }
 
 /// See [`Later::Prewarmed`].
@@ -421,6 +437,8 @@ struct Media {
     /// The last connection's final estimate and when it went down: a connection back soon after
     /// starts from it, as the transport does.
     previous_bwe: Option<(u64, Instant)>,
+    /// The connection is in its first [`OPENING`] and its estimate is still a guess.
+    opening: bool,
     last_restart: Option<Instant>,
     /// Encodes below the configured size while the bitrate is too low.
     autoscale: AutoScale,
@@ -645,6 +663,7 @@ impl Media {
         }
         let old = ws_capture::ttff_old();
         tracing::info!("browser connected; starting media");
+        self.start_opening();
         let rumble = {
             let tx = self.control_tx.clone();
             move |msg| {
@@ -829,9 +848,10 @@ impl Media {
             return;
         };
         let (width, height) = scale::size(self.config.width, self.config.height, self.scale_step());
+        let bps = opening_estimate(self.estimate_bps(), self.opens_blind());
         let config = VideoConfig {
             codec: choice.codec,
-            bitrate_kbps: self.start_kbps(),
+            bitrate_kbps: target_kbps(bps, self.config.bitrate_kbps),
             width,
             height,
             ..self.config.clone()
@@ -1164,6 +1184,7 @@ impl Media {
             self.previous_bwe = Some((bps, Instant::now()));
         }
         self.rebuild_pending = false;
+        self.opening = false;
         self.waking = None;
         self.autoscale.reset();
         self.bottleneck.reset();
@@ -1440,12 +1461,36 @@ impl Media {
 
     /// The current bandwidth estimate, or what a new connection starts from.
     fn estimate_bps(&self) -> u64 {
-        self.last_bwe.unwrap_or_else(|| match self.previous_bwe {
-            Some((bps, at)) if at.elapsed() < ws_transport::ESTIMATE_KEPT_FOR => {
-                (bps as f64 * ws_transport::KEPT_ESTIMATE_SHARE) as u64
-            }
-            _ => TransportConfig::default().initial_bitrate_bps,
-        })
+        let bps = self.last_bwe.unwrap_or_else(|| {
+            self.kept_estimate()
+                .unwrap_or(TransportConfig::default().initial_bitrate_bps)
+        });
+        opening_estimate(bps, self.opening)
+    }
+
+    /// What a new connection starts from if the last one ended recently.
+    fn kept_estimate(&self) -> Option<u64> {
+        self.previous_bwe
+            .filter(|(_, at)| at.elapsed() < ws_transport::ESTIMATE_KEPT_FOR)
+            .map(|(bps, _)| (bps as f64 * ws_transport::KEPT_ESTIMATE_SHARE) as u64)
+    }
+
+    /// Whether a connection coming up now starts with an estimate that is only a guess (see the
+    /// module docs).
+    fn opens_blind(&self) -> bool {
+        !ws_capture::ttff_old() && self.kept_estimate().is_none()
+    }
+
+    /// Holds the encoder to [`OPENING_BPS`] for the first [`OPENING`] of a connection.
+    fn start_opening(&mut self) {
+        self.opening = self.opens_blind();
+        if self.opening {
+            let (tx, session) = (self.later_tx.clone(), self.session);
+            tokio::spawn(async move {
+                tokio::time::sleep(OPENING).await;
+                let _ = tx.send(Later::Opened { session }).await;
+            });
+        }
     }
 
     /// The encoder target of each stream.
@@ -1577,6 +1622,10 @@ impl Media {
     /// current one for a while.
     fn check_scale(&mut self, s: &TransportStats, sent: &SentFrames) {
         if !self.live.as_ref().is_some_and(|l| l.video.is_some()) {
+            return;
+        }
+        // The rate is held down on purpose, which says nothing about the size the link can carry.
+        if self.opening {
             return;
         }
         let load = scale::Load {
@@ -2020,6 +2069,12 @@ impl Media {
                     );
                     self.drop_prewarm("overdue");
                     self.first_video();
+                }
+            }
+            Later::Opened { session } => {
+                if session == self.session && std::mem::take(&mut self.opening) {
+                    ws_diag::diag!("opening", "over bwe={:?}", self.last_bwe);
+                    self.apply_bitrate(false);
                 }
             }
             Later::WakeTick { session } => {
@@ -2704,6 +2759,11 @@ fn follow_redundancy(flag: &AtomicBool, stats: &TransportStats) {
     flag.store(stats.redundant_audio, Ordering::Relaxed);
 }
 
+/// The estimate to encode for: no more than [`OPENING_BPS`] while the connection is `opening`.
+fn opening_estimate(bps: u64, opening: bool) -> u64 {
+    if opening { bps.min(OPENING_BPS) } else { bps }
+}
+
 /// Encoder bitrate for a bandwidth estimate, capped by the configured rate.
 fn target_kbps(bwe_bps: u64, max_kbps: u32) -> u32 {
     let kbps = (bwe_bps as f64 * BWE_HEADROOM / 1000.0) as u64;
@@ -2933,6 +2993,15 @@ mod tests {
         assert_eq!(target_kbps(10_000_000, 20_000), 7_500);
         assert_eq!(target_kbps(100_000_000, 20_000), 20_000);
         assert_eq!(target_kbps(100_000, 20_000), MIN_KBPS);
+    }
+
+    #[test]
+    fn an_opening_connection_is_encoded_for_a_slow_link() {
+        let start = TransportConfig::default().initial_bitrate_bps;
+        assert_eq!(target_kbps(opening_estimate(start, true), 20_000), 1_500);
+        assert_eq!(target_kbps(opening_estimate(start, false), 20_000), 7_500);
+        // Feedback that already says less is followed.
+        assert_eq!(opening_estimate(1_000_000, true), 1_000_000);
     }
 
     #[test]

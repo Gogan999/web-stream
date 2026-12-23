@@ -213,6 +213,7 @@ pub async fn run(
         generation: 0,
         last_bwe: None,
         opening: false,
+        keyframe_covered: false,
         previous_bwe: None,
         last_restart: None,
         autoscale: AutoScale::default(),
@@ -439,6 +440,9 @@ struct Media {
     previous_bwe: Option<(u64, Instant)>,
     /// The connection is in its first [`OPENING`] and its estimate is still a guess.
     opening: bool,
+    /// The keyframe the transport asks for on connect was already requested when the video opened
+    /// ahead of the connection was attached.
+    keyframe_covered: bool,
     last_restart: Option<Instant>,
     /// Encodes below the configured size while the bitrate is too low.
     autoscale: AutoScale,
@@ -552,6 +556,13 @@ impl Media {
                 self.stop()
             }
             TransportEvent::KeyframeNeeded(lane) => {
+                // The transport hands these to the video once it is attached, so one that comes as
+                // an event is from before that. A prewarmed video was asked for its keyframe when
+                // it was attached; asking again would send a second one right behind it.
+                if lane == 0 && std::mem::take(&mut self.keyframe_covered) {
+                    ws_diag::diag!("media_event", "keyframe_needed lane={lane} covered=true");
+                    return;
+                }
                 ws_diag::diag!("media_event", "keyframe_needed lane={lane}");
                 if let Some(v) = self.lane_video(lane) {
                     self.keyframe_requests.fetch_add(1, Ordering::Relaxed);
@@ -1022,6 +1033,7 @@ impl Media {
         self.attach_video(0, &video.pipeline);
         gate.open();
         video.pipeline.request_keyframe();
+        self.keyframe_covered = true;
         let config = video.config.clone();
         self.absent.seen(&displays);
         let Some(live) = &mut self.live else {
@@ -1185,6 +1197,7 @@ impl Media {
         }
         self.rebuild_pending = false;
         self.opening = false;
+        self.keyframe_covered = false;
         self.waking = None;
         self.autoscale.reset();
         self.bottleneck.reset();
@@ -2719,7 +2732,7 @@ async fn forward_audio(mut packets: mpsc::Receiver<ws_proto::AudioPacket>, trans
 fn open_caught<T>(open: impl FnOnce() -> ws_capture::Result<T>) -> ws_capture::Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(open)).unwrap_or_else(|_| {
         Err(ws_capture::CaptureError::Platform(
-            "opening the capture crashed (see the log)".into(),
+            "opening the capture crashed".into(),
         ))
     })
 }

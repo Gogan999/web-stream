@@ -46,6 +46,9 @@ connect, reproduce, then Settings > Save diag log.
 | `loop_timer_late` | The transport's timer fired more than 4 ms late (pool busy or coarse timer) |
 | `media_slow_event` | The media task took over 5 ms on one event, holding up those behind it |
 | `send_drop` | The socket refused a packet |
+| `red_gate` | Once per process, the first time a session starts: the audio redundancy (RED) gate in use. `settling_audio` (`false` via `WS_G50_RED=old`: audio loss while the session settles no longer turns RED on, and stats reports without a loss figure change nothing), `on_loss` the loss fraction a report needs to count (`WS_G50_RED_ON_LOSS`, 0 to 1), `on_run` how many such reports in a row turn it on (`WS_G50_RED_ON_RUN`, at least 1), `settling` how many first reports the mixed loss does not count for (`WS_G50_RED_SETTLING`, at least 1). A switch value that does not parse or is out of range is ignored with a warning and the shipped one kept |
+| `audio_egress` | An audio stats event from str0m: `nacks`, `packets`, `bytes` sent, `loss` the per-stream fraction, `rtt_ms`, `lost` the browser's cumulative count of audio packets lost from its latest RTCP receiver report (`None` before the first), `max_seq` that report's highest sequence number (it moves when a new report lands, so the gap between moves is the browser's report interval), `report` the stats reports counted so far (below `settling` the session is settling) |
+| `red` | RED turned on or off: `on`, `cause` (`report` = a once-a-second stats report, `audio_lost` = the browser's audio loss count while settling), `report` as in `audio_egress`, `loss` the report's mixed loss figure, `lost` the audio loss count |
 
 ## Browser lines
 

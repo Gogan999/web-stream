@@ -20,11 +20,23 @@
 //! from the start until the usual quiet spell turns it off; that is the cost to measure. From
 //! settling on, the rules below decide alone, as before.
 //!
+//! A stats report can come without the mixed figure: str0m gives none when no packet sent in the
+//! last second has had its TWCC feedback, which is what a link that loses all the feedback, or a
+//! browser that never sends it, looks like. The old gate let such a report change nothing, which was
+//! safe while only a figure could turn redundancy on. Now audio loss can, so under the new gate a
+//! report without a figure still counts: toward the settling count, so settling ends after
+//! [`SETTLING`] reports whatever they carry, and after that toward the quiet spell, since it shows
+//! no loss. Otherwise one lost audio packet on a link with no feedback would leave the second copy
+//! on for good. It does not break a run of lossy reports: it shows no loss, but no lack of it
+//! either.
+//!
 //! Measurement switches, read once per process so one binary can run both arms of a paired
-//! comparison: `WS_G50_RED=old` restores the gate without the settling path exactly;
-//! `WS_G50_RED_ON_LOSS` (a fraction), `WS_G50_RED_ON_RUN` and `WS_G50_RED_SETTLING` (reports)
-//! replace [`ON_LOSS`], [`ON_RUN`] and [`SETTLING`] under either gate. A value that does not parse is
-//! ignored with a warning. The gate in use goes to the `red_gate` diagnostic line.
+//! comparison: `WS_G50_RED=old` restores the gate without the settling path exactly (reports
+//! without a figure change nothing there, as before); `WS_G50_RED_ON_LOSS` (a fraction, 0 to 1),
+//! `WS_G50_RED_ON_RUN` and `WS_G50_RED_SETTLING` (reports, at least 1) replace [`ON_LOSS`],
+//! [`ON_RUN`] and [`SETTLING`] under either gate. A value that does not parse or is out of range is
+//! ignored with a warning and the shipped one is kept. The gate in use goes to the `red_gate`
+//! diagnostic line.
 
 use std::sync::OnceLock;
 
@@ -86,18 +98,31 @@ impl Gate {
 
     /// Reads the switches through `var`, which looks one up by name.
     fn from_vars(var: impl Fn(&str) -> Option<String>) -> Gate {
-        fn number<T: std::str::FromStr>(
+        /// The value under `key` if it parses and `valid` takes it, else `shipped`. A value out of
+        /// range would not measure anything useful: a loss threshold of NaN never counts a report
+        /// and one above 1 cannot be reached, and a run of 0 reports turns redundancy on for good
+        /// after settling, and a settling count of 0 skips the audio path the gate is there to
+        /// measure.
+        fn number<T: std::str::FromStr + Copy>(
             var: &impl Fn(&str) -> Option<String>,
             key: &str,
             shipped: T,
+            valid: impl Fn(T) -> bool,
         ) -> T {
             let Some(value) = var(key) else {
                 return shipped;
             };
-            value.trim().parse().unwrap_or_else(|_| {
-                tracing::warn!(key, value, "not a number; ignored");
-                shipped
-            })
+            match value.trim().parse() {
+                Ok(n) if valid(n) => n,
+                Ok(_) => {
+                    tracing::warn!(key, value, "out of range; ignored");
+                    shipped
+                }
+                Err(_) => {
+                    tracing::warn!(key, value, "not a number; ignored");
+                    shipped
+                }
+            }
         }
         let mut gate = Gate::SHIPPED;
         match var("WS_G50_RED").as_deref().map(str::trim) {
@@ -105,9 +130,12 @@ impl Gate {
             Some("old") => gate.settling_audio = false,
             Some(value) => tracing::warn!(value, "WS_G50_RED takes only `old`; ignored"),
         }
-        gate.on_loss = number(&var, "WS_G50_RED_ON_LOSS", gate.on_loss);
-        gate.on_run = number(&var, "WS_G50_RED_ON_RUN", gate.on_run);
-        gate.settling = number(&var, "WS_G50_RED_SETTLING", gate.settling);
+        // `contains` is false for NaN, and the infinities are outside the range.
+        gate.on_loss = number(&var, "WS_G50_RED_ON_LOSS", gate.on_loss, |n: f32| {
+            (0.0..=1.0).contains(&n)
+        });
+        gate.on_run = number(&var, "WS_G50_RED_ON_RUN", gate.on_run, |n| n > 0);
+        gate.settling = number(&var, "WS_G50_RED_SETTLING", gate.settling, |n| n > 0);
         gate
     }
 }
@@ -157,9 +185,15 @@ impl Redundancy {
         self.seen
     }
 
-    /// Takes one stats report's loss; returns whether redundancy is on.
+    /// Takes one stats report's loss (`None` when it has no figure; see the module docs); returns
+    /// whether redundancy is on.
     pub fn update(&mut self, loss: Option<f32>) -> bool {
-        let Some(loss) = loss else { return self.on };
+        let Some(loss) = loss else {
+            if self.gate.settling_audio {
+                self.no_figure();
+            }
+            return self.on;
+        };
         if self.seen < self.gate.settling {
             self.seen += 1;
             return self.on;
@@ -180,6 +214,21 @@ impl Redundancy {
             self.on = false;
         }
         self.on
+    }
+
+    /// A report without the mixed figure, under the new gate: it counts toward settling, and after
+    /// that toward the quiet spell but not against a lossy run.
+    fn no_figure(&mut self) {
+        if self.seen < self.gate.settling {
+            self.seen += 1;
+            return;
+        }
+        self.quiet_run = self.quiet_run.saturating_add(1);
+        if self.quiet_run >= QUIET_REPORTS {
+            // As after a quiet spell of figures, turning it on again takes a new run.
+            self.on = false;
+            self.lossy_run = 0;
+        }
     }
 
     /// Takes the receiver's cumulative count of audio packets lost, from its latest RTCP report for
@@ -243,7 +292,62 @@ mod tests {
             assert!(!feed(&mut r, 0.2, ON_RUN - 1));
             assert!(!feed(&mut r, 0.0, 1));
         }
-        assert!(!r.update(None), "no report changes nothing");
+        assert!(
+            !r.update(None),
+            "a report without a figure turns nothing on"
+        );
+    }
+
+    #[test]
+    fn without_feedback_settling_ends_and_a_quiet_spell_turns_it_off() {
+        // The browser never sends TWCC feedback, so no report carries the mixed figure, and one
+        // audio packet is lost while the session settles.
+        let mut r = Redundancy::new(Gate::SHIPPED);
+        assert!(!r.update(None));
+        assert!(r.audio_lost(Some(1)));
+        for _ in 1..SETTLING {
+            assert!(r.update(None));
+        }
+        assert_eq!(r.reports(), SETTLING, "settling ends after its reports");
+        assert!(r.audio_lost(Some(9)), "still on; audio loss has no say now");
+        for _ in 0..QUIET_REPORTS - 1 {
+            assert!(r.update(None));
+        }
+        assert!(!r.update(None), "the quiet spell turns it off");
+        assert!(
+            !r.audio_lost(Some(20)),
+            "and audio loss does not turn it on again"
+        );
+    }
+
+    #[test]
+    fn a_report_without_a_figure_keeps_a_lossy_run_and_counts_as_quiet() {
+        let mut r = settled();
+        assert!(!feed(&mut r, ON_LOSS, ON_RUN - 1));
+        assert!(!r.update(None));
+        assert!(feed(&mut r, ON_LOSS, 1), "the run goes on across it");
+        assert!(feed(&mut r, 0.0, QUIET_REPORTS - 2));
+        assert!(r.update(None));
+        assert!(!feed(&mut r, 0.0, 1), "it counts toward the quiet spell");
+        // Off through reports without a figure, a new run is needed to turn it on again.
+        assert!(feed(&mut r, ON_LOSS, ON_RUN));
+        assert!(!(0..QUIET_REPORTS).fold(true, |_, _| r.update(None)));
+        assert!(!feed(&mut r, ON_LOSS, ON_RUN - 1), "a new run is needed");
+        assert!(feed(&mut r, ON_LOSS, 1));
+    }
+
+    #[test]
+    fn the_old_gate_lets_a_report_without_a_figure_change_nothing() {
+        let mut r = Redundancy::new(old());
+        for _ in 0..100 {
+            assert!(!r.update(None));
+        }
+        assert_eq!(r.reports(), 0, "settling has not started");
+        let mut r = settled_with(old());
+        assert!(feed(&mut r, ON_LOSS, ON_RUN));
+        for _ in 0..100 {
+            assert!(r.update(None));
+        }
     }
 
     #[test]
@@ -330,15 +434,48 @@ mod tests {
             Gate::from_vars(env(&[
                 ("WS_G50_RED_ON_LOSS", "0.008"),
                 ("WS_G50_RED_ON_RUN", " 2 "),
-                ("WS_G50_RED_SETTLING", "0"),
+                ("WS_G50_RED_SETTLING", "1"),
             ])),
             Gate {
                 on_loss: 0.008,
                 on_run: 2,
-                settling: 0,
+                settling: 1,
                 settling_audio: true,
             }
         );
+        // The ends of the loss range are in.
+        for (value, on_loss) in [("0", 0.0), ("1", 1.0), ("1.0", 1.0)] {
+            assert_eq!(
+                Gate::from_vars(env_one("WS_G50_RED_ON_LOSS", value)).on_loss,
+                on_loss
+            );
+        }
+    }
+
+    fn env_one(key: &'static str, value: &'static str) -> impl Fn(&str) -> Option<String> {
+        move |k: &str| (k == key).then(|| value.to_string())
+    }
+
+    #[test]
+    fn values_out_of_range_keep_the_shipped_ones() {
+        for value in [
+            "NaN", "nan", "inf", "-inf", "infinity", "-0.01", "-1", "1.01", "2",
+        ] {
+            assert_eq!(
+                Gate::from_vars(env_one("WS_G50_RED_ON_LOSS", value)),
+                Gate::SHIPPED,
+                "WS_G50_RED_ON_LOSS={value}"
+            );
+        }
+        for key in ["WS_G50_RED_ON_RUN", "WS_G50_RED_SETTLING"] {
+            for value in ["0", " 0 ", "-1", "1.5"] {
+                assert_eq!(
+                    Gate::from_vars(env_one(key, value)),
+                    Gate::SHIPPED,
+                    "{key}={value}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -408,7 +408,10 @@ impl Session {
         // From the packet's own capture time, so across an Opus DTX gap (no packets for up to
         // 400 ms of silence) the RTP timestamp jumps by the samples left out while the sequence
         // numbers str0m assigns stay consecutive: RFC 7587's DTX, which the browser plays as
-        // comfort noise rather than loss.
+        // comfort noise rather than loss. Under RED str0m copies the packet written before this
+        // one, so after a gap the copy is the gap's last packet (often the 1-byte DTX one), and
+        // it leaves the copy out when the gap is too long for RED's 14-bit offset (over about
+        // 341 ms); `tests/audio_dtx.rs` holds both.
         let rtp_time =
             MediaTime::from_micros(packet.capture_time).rebase(Frequency::FORTY_EIGHT_KHZ);
         let age = Duration::from_micros(ws_proto::mono_now().saturating_sub(packet.capture_time));

@@ -9,11 +9,22 @@
 //! pipeline opened on a GPU the probe never saw (a new GPU, or a driver update or reset, both of
 //! which give the adapter a new LUID), a pipeline opened on a GPU whose probe failed (at boot the
 //! GPU or its driver may not be ready yet; at most [`FAILED_REPROBES`] times, so a GPU that always
-//! fails is not probed on every open), or an open where no encoder started. The probe also no
-//! longer opens the same GPU more than once when DXGI lists it several times.
+//! fails is not probed on every open), or an open where no encoder started (once per GPU until an
+//! encoder opens on it, so a GPU whose probe works but whose encoder never opens, such as one out
+//! of NVENC sessions, is not probed on every open either; see [`encoder_open_failed`]). The probe
+//! also no longer opens the same GPU more than once when DXGI lists it several times.
 //!
-//! A probe holds the cache's lock, so [`encoders`] can block for one. Callers on an async runtime
-//! run it with `block_in_place` (the host's media loop does).
+//! The probe only reads what each GPU can encode: it opens a D3D11 device and an NVENC or Media
+//! Foundation session per GPU to list codecs, and duplicates no display, reads no pixels and
+//! encodes nothing. So running it at host start, before any browser paired, is outside the rule
+//! that nothing is captured or encoded before a paired session (GOAL-50 G-D2, settled by G-D19).
+//! Capture and encode still start only for an authenticated paired signaling session.
+//!
+//! A probe holds the cache's lock, so [`encoders`] can block for one, and so can opening a
+//! pipeline, which may probe again. Callers on an async runtime run both with `block_in_place` or
+//! on a blocking thread: the host's media loop calls [`encoders`] and [`VideoPipeline::start`]
+//! only that way, and resizes or display switches, which can open an encoder on the pipeline's own
+//! thread, wait for it under `block_in_place` too.
 //!
 //! **Measurement switch:** `WS_G50_TTFF=old` (read once, see [`ttff_old`]) restores the previous
 //! behaviour exactly: the probe runs on first use, inside the first pipeline open, is never
@@ -143,7 +154,8 @@ impl Stale {
 
 /// How many times a GPU whose probe failed is probed again over the host's life. Enough to get
 /// past a GPU that was not ready when the host started; a GPU whose probe always fails would
-/// otherwise add a probe to every pipeline open.
+/// otherwise add a probe to every pipeline open. A failed open has its own bound (see
+/// [`CacheState::open_failed`]).
 const FAILED_REPROBES: u32 = 2;
 
 /// See [`EncoderCache`].
@@ -153,6 +165,11 @@ struct CacheState {
     probed: Option<Probed>,
     /// Probes run for [`Stale::ProbeFailed`] so far.
     failed_reprobes: u32,
+    /// GPUs (adapter LUIDs) where a failed open already dropped the cached result, since an encoder
+    /// last opened on them: another failed open there keeps it. A probe that works is no sign the
+    /// open will, so only an open that works lets that GPU drop it again; otherwise a GPU whose
+    /// probe works and whose encoder never opens would probe on every open.
+    open_failed: Vec<u64>,
 }
 
 /// The last probe's result.
@@ -169,6 +186,7 @@ impl EncoderCache {
         Self(std::sync::Mutex::new(CacheState {
             probed: None,
             failed_reprobes: 0,
+            open_failed: Vec::new(),
         }))
     }
 
@@ -223,12 +241,23 @@ impl EncoderCache {
         found
     }
 
-    /// Drops the cached result, unless `old`.
-    fn forget(&self, old: bool, why: Stale) {
+    /// An encoder was tried on the GPU with LUID `adapter` and none started: drops the cached
+    /// result, unless `old` or a failed open on that GPU already did (see
+    /// [`CacheState::open_failed`]).
+    fn open_failed(&self, old: bool, adapter: u64) {
         if old {
             return;
         }
+        let why = Stale::OpenFailed;
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.open_failed.contains(&adapter) {
+            tracing::debug!(
+                "encoder did not open again on a GPU probed since its last failed open; \
+                 keeping the probe result"
+            );
+            return;
+        }
+        state.open_failed.push(adapter);
         if state.probed.take().is_some() {
             tracing::debug!(
                 "encoder probe result is stale ({}); probing again on next use",
@@ -236,6 +265,13 @@ impl EncoderCache {
             );
             ws_diag::diag!("encoder_probe_stale", "why={}", why.name());
         }
+    }
+
+    /// An encoder started on the GPU with LUID `adapter`: a later failed open there may drop the
+    /// cached result again.
+    fn opened(&self, adapter: u64) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.open_failed.retain(|&a| a != adapter);
     }
 }
 
@@ -287,20 +323,28 @@ pub(crate) fn encoders_on(adapter: u64) -> &'static [caps::EncoderInfo] {
     ENCODERS.get(ttff_old(), stale_for(adapter), probe_platform)
 }
 
-/// Marks the probe's result stale, so the next [`encoders`] call probes again. Does nothing with
-/// `WS_G50_TTFF=old`, which never re-probes.
+/// An encoder was tried on the GPU with LUID `adapter` and none started: marks the probe's result
+/// stale, so the next [`encoders`] call probes again, at most once per GPU until an encoder opens
+/// on it ([`encoder_opened`]). Does nothing with `WS_G50_TTFF=old`, which never re-probes.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn forget_encoders(why: Stale) {
-    ENCODERS.forget(ttff_old(), why);
+pub(crate) fn encoder_open_failed(adapter: u64) {
+    ENCODERS.open_failed(ttff_old(), adapter);
+}
+
+/// An encoder started on the GPU with LUID `adapter` (see [`encoder_open_failed`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn encoder_opened(adapter: u64) {
+    ENCODERS.opened(adapter);
 }
 
 /// Probes the hardware encoders on a thread of its own, so the first connection finds the result
 /// ready instead of paying for the probe inside its time to first frame. Call once when the host
 /// starts. Does nothing with `WS_G50_TTFF=old`, which probes on first use.
 ///
-/// The probe opens a D3D11 device and an NVENC session per GPU only long enough to read their
-/// capabilities: nothing is captured or encoded, so this stays inside the rule that capture and
-/// encode wait for a paired browser.
+/// The probe opens a D3D11 device and an NVENC or Media Foundation session per GPU only long
+/// enough to read their capabilities: no display is duplicated, no pixels are read and nothing is
+/// encoded, so this stays inside the rule that capture and encode wait for a paired browser (see
+/// the crate docs, GOAL-50 G-D19).
 pub fn warm_encoders() {
     if ttff_old() {
         return;
@@ -647,7 +691,7 @@ mod tests {
             "probe 2"
         );
         // So does a failed open.
-        cache.forget(false, Stale::OpenFailed);
+        cache.open_failed(false, 9);
         assert_eq!(
             cache.get(false, |_| None, prober(&runs, &[9], &[]))[0].adapter,
             "probe 3"
@@ -685,6 +729,35 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_open_probes_again_once_per_gpu_until_an_encoder_opens_there() {
+        let cache = EncoderCache::new();
+        let runs = std::cell::Cell::new(0);
+        cache.get(false, |_| None, prober(&runs, &[7, 8], &[]));
+        // GPU 7's encoder did not open: the probe may be out of date.
+        cache.open_failed(false, 7);
+        cache.get(false, stale_for(7), prober(&runs, &[7, 8], &[]));
+        assert_eq!(runs.get(), 2);
+        // The probe worked but the encoder still does not open (out of NVENC sessions, say): not
+        // probed on every open.
+        for _ in 0..10 {
+            cache.open_failed(false, 7);
+            cache.get(false, stale_for(7), prober(&runs, &[7, 8], &[]));
+        }
+        assert_eq!(runs.get(), 2);
+        // Another GPU has its own allowance.
+        cache.open_failed(false, 8);
+        cache.get(false, stale_for(8), prober(&runs, &[7, 8], &[]));
+        assert_eq!(runs.get(), 3);
+        // Once an encoder opens on GPU 7, a later failure there probes again, once.
+        cache.opened(7);
+        cache.open_failed(false, 7);
+        cache.get(false, stale_for(7), prober(&runs, &[7, 8], &[]));
+        cache.open_failed(false, 7);
+        cache.get(false, stale_for(7), prober(&runs, &[7, 8], &[]));
+        assert_eq!(runs.get(), 4);
+    }
+
+    #[test]
     fn the_old_arm_probes_once_per_process_and_never_again() {
         let cache = EncoderCache::new();
         let runs = std::cell::Cell::new(0);
@@ -701,7 +774,7 @@ mod tests {
             cache.get(true, stale_for(7), prober(&runs, &[7], &[7]))[0].adapter,
             "probe 1"
         );
-        cache.forget(true, Stale::OpenFailed);
+        cache.open_failed(true, 7);
         assert_eq!(
             cache.get(true, |_| None, prober(&runs, &[7], &[]))[0].adapter,
             "probe 1"

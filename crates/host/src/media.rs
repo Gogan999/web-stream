@@ -17,11 +17,14 @@
 //! connecting ([`Peer::live`]), when nobody connects within [`PARK_FOR`] (a backstop for a session
 //! that stays open while its peer connection never comes up), or if it stops by itself. On
 //! connect it is picked up and asked for a keyframe; a connection that comes up while it is still
-//! opening waits for it instead of opening a second one. It was opened before the browser's answer
-//! said which codecs it takes, so one in a codec the answer turned down is replaced at once
-//! ([`Media::use_prewarmed`]). Game audio starts after the video is in place, so its start-up no
-//! longer sits in front of the first frame. The encoder probe runs when the host starts
-//! (`ws_capture::warm_encoders`).
+//! opening waits for it instead of opening a second one, for at most [`PREWARM_WAIT`]: an open
+//! that hangs (a driver stuck in device creation) would otherwise leave that connection, and every
+//! later one, waiting for video that never comes. An open that panics reports a failure like one
+//! that returns an error ([`open_caught`]), for the same reason. It was opened before the browser's
+//! answer said which codecs it takes, so one in a codec the answer turned down, or on a display
+//! that is no longer the one to stream, is replaced at once ([`Media::use_prewarmed`]). Game audio
+//! starts after the video is in place, so its start-up no longer sits in front of the first frame.
+//! The encoder probe runs when the host starts (`ws_capture::warm_encoders`).
 //!
 //! Monitors that are asleep are woken when the transport connects, and video waits for them
 //! ([`wake`]). Nothing is opened ahead of the connection unless Windows says the monitors are on,
@@ -302,6 +305,8 @@ enum Later {
     WakeTick { session: u64 },
     /// A pipeline opened ahead of the connection (see the module docs) is ready, or failed.
     Prewarmed(Box<Prewarmed>),
+    /// [`PREWARM_WAIT`] after `session`'s connection started waiting for prewarm `id`.
+    PrewarmOverdue { session: u64, id: u64 },
 }
 
 /// See [`Later::Prewarmed`].
@@ -318,6 +323,11 @@ struct Prewarmed {
 
 /// How long capture and game audio keep running after a connection drops.
 const PARK_FOR: Duration = Duration::from_secs(15);
+
+/// How long a connection waits for a pipeline still opening ahead of it before it gives up on that
+/// one and opens its own. An open takes a few hundred milliseconds; this leaves room for a slow
+/// first open after boot while bounding what a hung one costs.
+const PREWARM_WAIT: Duration = Duration::from_secs(5);
 
 /// See [`Media::parked`].
 struct Parked {
@@ -728,8 +738,13 @@ impl Media {
                 // opening was opened with the monitors on, but they went off or away since.
                 self.drop_prewarm("waking");
                 "waking"
-            } else if !old && self.prewarming.is_some() {
-                // It is attached when it is ready (`Later::Prewarmed`).
+            } else if let Some(id) = self.prewarming.filter(|_| !old) {
+                // It is attached when it is ready (`Later::Prewarmed`), unless it takes too long.
+                let (tx, session) = (self.later_tx.clone(), self.session);
+                tokio::spawn(async move {
+                    tokio::time::sleep(PREWARM_WAIT).await;
+                    let _ = tx.send(Later::PrewarmOverdue { session, id }).await;
+                });
                 "waiting"
             } else {
                 self.first_video();
@@ -836,7 +851,8 @@ impl Media {
         let later = self.later_tx.clone();
         tokio::task::spawn_blocking(move || {
             let started = Instant::now();
-            let result = VideoPipeline::start(info.id, config.clone(), max, tx, backlog);
+            let result =
+                open_caught(|| VideoPipeline::start(info.id, config.clone(), max, tx, backlog));
             let ready = Prewarmed {
                 id,
                 info,
@@ -951,10 +967,23 @@ impl Media {
     /// browser's answer, which came after it started opening, turned its codec down: then it is
     /// dropped and the video opened again at once, as the old order does on connect. Waiting for a
     /// rebuild instead ([`MIN_RESTART_GAP`]) would leave the browser a second of frames the
-    /// transport skips for their codec.
+    /// transport skips for their codec. The same goes for one on a display that is no longer the
+    /// one to stream ([`Media::chosen_display`]): the browser may have chosen another while it
+    /// opened, and streaming `info` would put that choice back.
     fn use_prewarmed(&mut self, video: Video, info: &DisplayInfo, gate: &Gate) -> bool {
         if self.live.is_none() {
             drop_blocking(video);
+            return false;
+        }
+        // One list for the check and for `absent`: what `chosen_display` would read.
+        let displays = block_in_place(ws_capture::list_displays).unwrap_or_default();
+        if pick_display(&displays, self.display).map(|d| d.id) != Some(info.id) {
+            ws_diag::diag!("prewarm", "dropped why=other_display");
+            tracing::debug!(
+                "the capture opened for this connection is on another display; opening again"
+            );
+            drop_blocking(video);
+            self.first_video();
             return false;
         }
         if !prewarm_fits(&video.config, self.wanted_video().as_ref()) {
@@ -974,7 +1003,6 @@ impl Media {
         gate.open();
         video.pipeline.request_keyframe();
         let config = video.config.clone();
-        let displays = ws_capture::list_displays().unwrap_or_default();
         self.absent.seen(&displays);
         let Some(live) = &mut self.live else {
             drop_blocking(video);
@@ -1982,6 +2010,18 @@ impl Media {
                 }
             }
             Later::Prewarmed(ready) => self.prewarmed(*ready),
+            Later::PrewarmOverdue { session, id } => {
+                if session == self.session
+                    && self.prewarming == Some(id)
+                    && self.live.as_ref().is_some_and(|l| l.video.is_none())
+                {
+                    tracing::warn!(
+                        "the capture opened for this connection is taking too long; opening again"
+                    );
+                    self.drop_prewarm("overdue");
+                    self.first_video();
+                }
+            }
             Later::WakeTick { session } => {
                 if session == self.session && self.live.is_some() {
                     self.wake_tick();
@@ -2618,6 +2658,17 @@ async fn forward_audio(mut packets: mpsc::Receiver<ws_proto::AudioPacket>, trans
     }
 }
 
+/// Runs `open`, a pipeline open off the event loop, with a panic in it turned into an error, so
+/// whoever waits for its result gets one ([`PREWARM_WAIT`] bounds an open that never returns).
+/// The panic hook has logged the panic itself by then.
+fn open_caught<T>(open: impl FnOnce() -> ws_capture::Result<T>) -> ws_capture::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(open)).unwrap_or_else(|_| {
+        Err(ws_capture::CaptureError::Platform(
+            "opening the capture crashed (see the log)".into(),
+        ))
+    })
+}
+
 /// Joins whatever threads `value` owns without stalling other tasks on this worker.
 fn drop_blocking<T>(value: T) {
     block_in_place(|| drop(value));
@@ -2797,6 +2848,20 @@ mod tests {
                 "{state:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_open_that_panics_reports_a_failure() {
+        // Otherwise `Later::Prewarmed` never comes and `Media::prewarming` stays set, so every
+        // later connection would wait for it.
+        let panicked = open_caught::<u32>(|| panic!("driver fault"));
+        let crashed = |r: &ws_capture::Result<u32>| matches!(r, Err(ws_capture::CaptureError::Platform(m)) if m.contains("crashed"));
+        assert!(crashed(&panicked), "{panicked:?}");
+        assert_eq!(open_caught(|| Ok(7)).ok(), Some(7));
+        assert!(matches!(
+            open_caught::<u32>(|| Err(ws_capture::CaptureError::Stopped)),
+            Err(ws_capture::CaptureError::Stopped)
+        ));
     }
 
     #[test]

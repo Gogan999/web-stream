@@ -16,7 +16,7 @@ import { Files, Uploads, formatSize } from './files.js';
 import { applyCapabilities, parseCapabilities } from './capabilities.js';
 import { DiagLog, diagEnabled } from './diag.js';
 import { ZoomView } from './zoom.js';
-import { StallWatchdog } from './watchdog.js';
+import { StallWatchdog, POLL_MS } from './watchdog.js';
 import { ClientReporter } from './telemetry.js';
 import { detectDecoders } from './decoders.js';
 import { stageView, phaseOf, UNSURE } from './connection.js';
@@ -1034,18 +1034,27 @@ function toggleStats() {
 // A stream that arrives but never decodes is rescued by asking the host for a keyframe, and the
 // host restarts its video if that repeats.
 const stallWatchdog = new StallWatchdog();
+let stallPolling = null;
 setInterval(async () => {
   const pc = session?.pc;
-  if (!pc) return stallWatchdog.reset();
+  // A hidden tab is not judged, so don't collect its stats four times a second either.
+  if (!pc || document.hidden) return stallWatchdog.reset();
+  // Answers that overlapped could arrive out of order. Kept per connection: one closed while it is
+  // asked may never answer.
+  if (stallPolling === pc) return;
   const receiver = pc.getTransceivers().find((t) => t.receiver.track?.kind === 'video')?.receiver;
   if (!receiver) return stallWatchdog.reset();
+  stallPolling = pc;
   try {
     const video = [...(await receiver.getStats()).values()].find((s) => s.type === 'inbound-rtp');
+    if (pc !== session?.pc) return;
     if (stallWatchdog.update(video, performance.now(), document.hidden)) session?.sendControl({ type: 'requestKeyframe' });
   } catch {
     // a closing connection
+  } finally {
+    if (stallPolling === pc) stallPolling = null;
   }
-}, 1000);
+}, POLL_MS);
 
 function startStats() {
   stopStats();

@@ -22,7 +22,7 @@ use super::encode::Encoder;
 use super::nvenc::DPB_FRAMES;
 use super::{Gpu, init_process};
 use crate::caps::EncoderBackend;
-use crate::pacing::{Backpressure, BitrateGate, EncodeJob, Scheduler};
+use crate::pacing::{Backpressure, BitrateGate, EncodeJob, Scheduler, Wake};
 use crate::session::{
     Command, FrameMeta, HOLD_POLL_MS, MAX_INVALIDATE, PipelineHandle, Report, deliver,
 };
@@ -318,7 +318,17 @@ impl Session {
         let wait_ms = if holding {
             HOLD_POLL_MS
         } else {
-            self.sched.wait(now).as_micros().div_ceil(1000) as u32
+            match self.sched.wake(now) {
+                Wake::Frame(ms) => ms,
+                Wake::Sleep(rest) => {
+                    // The last sub-ms stretch before a held frame becomes ready, which
+                    // `AcquireNextFrame` can't time: std sleeps on a high-resolution waitable
+                    // timer where Windows has one (10 1803 on). Then look without waiting for an
+                    // image that came in meanwhile, so the freshest one goes.
+                    std::thread::sleep(rest);
+                    0
+                }
+            }
         };
         match dup.acquire(wait_ms)? {
             Acquired::Frame(texture, accumulated) => {
@@ -370,7 +380,14 @@ impl Session {
                 self.sched.request_keyframe()
             }
             Command::Recover(from) => self.recover_from(from),
-            Command::Bitrate(kbps) => self.bitrate.request(kbps),
+            Command::Bitrate(kbps) => {
+                self.bitrate.request(kbps);
+                // A congestion cut must not wait out a backed-off idle repeat on a still
+                // desktop (up to a second): it goes in with the next encode.
+                if self.bitrate.urgent_cut_pending() {
+                    self.sched.bitrate_cut();
+                }
+            }
             Command::Resize(width, height, reply) => {
                 let result = self.resize(width, height);
                 if let Err(e) = &result {
@@ -446,6 +463,7 @@ impl Session {
         if invalidated {
             self.recovers_from = Some(self.recovers_from.map_or(from, |r| r.min(from)));
             self.intra_next |= next - from >= u64::from(DPB_FRAMES);
+            self.sched.loss_reported();
         } else {
             self.sched.dropped();
         }

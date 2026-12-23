@@ -1,12 +1,195 @@
 //! Decides when a captured desktop image gets encoded.
+//!
+//! # Holding a frame for the pacer
+//!
+//! A source faster than the target rate (a 144 Hz display streamed at 60 fps) delivers images the
+//! pacer can't take yet. The newest one is held, and a newer image replaces it while it waits. An
+//! image may go once it is [`Pacer::ready`], up to `slack` before it is due, so the encode
+//! instants can track the display's refresh without drifting off the schedule.
+//!
+//! Until GOAL-50 the capture thread's wait for a held image ran to the *due* time, and the Windows
+//! caller rounded it up to whole milliseconds for `AcquireNextFrame`. A held image that no newer
+//! one replaced therefore sat through the whole slack plus the rounding: the 4–7 ms mode of
+//! `held_ms` at a 144–155 Hz source (and its 16 ms tail under GPU load). Simply ending the wait
+//! at the ready time instead is not enough: at the ready time the held image is on average half a
+//! source interval old, so `held_ms` would go from bimodal (mostly ~0) to spread evenly over a
+//! whole source interval, and its median up. The pacer releases a held image at the ready time
+//! unless the source's next image is expected before the due time, in which case it waits for
+//! that one as before (it is encoded as it arrives, held ~0). Either way the image that goes is
+//! held under about one source interval less the slack. Encodes still happen only inside
+//! `[due - slack, due]` plus the platform's wake error, as before, so the rate the pacer intends is
+//! unchanged. In the tests' model of the Windows loop at 144 Hz and 60 fps, the hold goes from
+//! mean 1.9 / p95 6.7 / max 7.1 ms (old) to 0.5 / 1.7 / 1.8 ms; releasing at the ready time alone
+//! gives 3.0 / 5.9 / 6.0 ms.
+//!
+//! The wait for a fresher image is capped (GOAL-50, G-D17). Under GPU load the source's images
+//! come late (3–8 ms is common) or not at all, and a wait that ran to the due time then held the
+//! old image through most of the slack again, plus the rounding: the very tail the change is
+//! meant to cut. The wait now ends [`FRESH_GRACE`] after the next image was expected, if that is
+//! before the due time, and the held image goes then. So a held image goes at its ready time or
+//! at most one source interval plus [`FRESH_GRACE`] after it was captured, whichever is later,
+//! however late the source runs; [`Pacer::ready`] keeps to the same window. In the tests' load
+//! model (a third of the images 3–8 ms late, one in ten missing) the longest hold goes from
+//! 17.7–21 ms to under one target interval. It costs ~1.2 ms of mean hold there: a late image
+//! that would have replaced the held one now comes just after it went, and waits for the next
+//! slot. With the source on time nothing changes.
+//!
+//! On Windows a wait that ends when a held image goes (at its ready time, or when the wait for a
+//! fresher one gives up) is spent mostly in `AcquireNextFrame` (whole milliseconds, ending
+//! [`WAKE_MARGIN`] early so its timer tick can't make it late; it returns at once if an image
+//! comes) and the rest in a sub-ms sleep ([`Wake::Sleep`]), after which the caller looks once
+//! more for an image without waiting. The Linux loop takes [`Scheduler::wait`] as it is: its
+//! frame wait already polls through the sub-ms remainder.
+//!
+//! # Idle repeats
+//!
+//! With nothing changing on the desktop the last image is encoded again after
+//! [`IDLE_REPEAT`]: that repeat is what recovers a lost tail frame on a still screen. Until
+//! GOAL-50 it repeated at that rate forever (10 encodes a second on a static desktop). The
+//! interval now doubles with each repeat in a row, up to [`IDLE_REPEAT_MAX`], and any new image,
+//! keyframe or repair request, or loss report starts it over at [`IDLE_REPEAT`], so recovery after
+//! a loss is as quick as before.
+//!
+//! Doubling straight after motion would count as a freeze in the browser (G-D16). Chrome's
+//! `freezeCount` comes from libwebrtc's `VideoQualityObserver`: a frame is a freeze when its
+//! inter-frame delay is at least `max(3 x mean, mean + 150 ms)`, the mean taken over the 30 delays
+//! before it. After 60 fps motion that mean is ~17 ms, so a 200 ms gap is a freeze, and so is
+//! every doubling until the mean catches up. Each idle gap after the first is therefore also
+//! capped at [`FREEZE_MARGIN`] of that threshold, computed over the pacer's own last
+//! [`FREEZE_WINDOW`] encode gaps (what the browser sees, less network jitter): the gaps grow by
+//! a few percent a repeat until they reach [`IDLE_REPEAT_MAX`] after ~14 s. That is ~3.4
+//! encodes a second over the first 10 s of stillness after 60 fps motion, and one a second
+//! after. The 20% margin leaves at least 30 ms (33 ms after 60 fps motion) for the network to
+//! stretch a single delay.
+//!
+//! A bitrate change that the encoder can wait for ([`BitrateGate`]) goes in with the next encode,
+//! which on a still desktop is the next idle repeat, up to [`IDLE_REPEAT_MAX`] away. A cut deep
+//! enough to go through at once ([`BITRATE_URGENT_CUT`]) instead starts the backoff over
+//! ([`Scheduler::bitrate_cut`]), so it reaches the encoder within [`IDLE_REPEAT`] of the last
+//! encode, as before GOAL-50.
+//!
+//! # Measurement switches (GOAL-50, G-D14)
+//!
+//! Both changes can be turned back, so one binary runs both arms of a paired comparison. The
+//! variables are read once per process:
+//! - `WS_G50_PACER=old`: wait for a held image until it is due, in whole milliseconds rounded up
+//!   (the behaviour before GOAL-50). `WS_G50_PACER=ready` always releases a held image at the
+//!   ready time, without waiting for a fresher one: the plain form of the change, for comparison.
+//! - `WS_G50_IDLE=old`: repeat an unchanged image every [`IDLE_REPEAT`] forever.
+//!
+//! Each pipeline logs the modes in effect as a `pacer_modes` diagnostic line.
 
+use std::collections::VecDeque;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+use ws_diag::diag;
 
 /// A source whose frames come at least this fraction of the target interval apart is not capped:
 /// each of its frames is encoded as it arrives.
 const NEAR_TARGET: f64 = 0.95;
 /// Weight of the newest interval in the source interval estimate.
 const SOURCE_SMOOTHING: f64 = 1.0 / 8.0;
+/// The first re-encode of an unchanged image comes this long after the last encode (or one target
+/// interval, if that is longer). It is the tail-loss recovery frame on a still desktop, so it is
+/// not backed off.
+pub(crate) const IDLE_REPEAT: Duration = Duration::from_millis(100);
+/// Longest gap between idle repeats once they have backed off: a lost tail frame is still repaired
+/// within a second even if no loss report arrives.
+pub(crate) const IDLE_REPEAT_MAX: Duration = Duration::from_millis(1000);
+/// How early a whole-millisecond frame wait ends before a held image becomes ready. The wait's
+/// timeout fires on a timer tick (1 ms while the transport holds `timeBeginPeriod(1)`), so it can
+/// land up to a tick late; ending it a millisecond early and sleeping the rest on a
+/// high-resolution timer releases the image on time instead of up to a millisecond after.
+pub(crate) const WAKE_MARGIN: Duration = Duration::from_millis(1);
+/// How late the source's next image may come and still be waited for by a held one
+/// ([`HoldMode::Fresh`]): past that the source is running late, and the held image goes.
+pub(crate) const FRESH_GRACE: Duration = Duration::from_millis(1);
+
+/// Encode gaps the idle-repeat cap averages over: the window of libwebrtc's freeze rule
+/// (`VideoQualityObserver`, 30 inter-frame delays).
+const FREEZE_WINDOW: usize = 30;
+/// libwebrtc counts a freeze from this multiple of the mean inter-frame delay...
+const FREEZE_RATIO: u32 = 3;
+/// ...or this far over it, whichever is more.
+const FREEZE_MIN_INCREASE: Duration = Duration::from_millis(150);
+/// Fraction of the freeze threshold an idle gap may reach, leaving the rest for network jitter.
+const FREEZE_MARGIN: f64 = 0.8;
+
+/// How a frame held for the pacer is released (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoldMode {
+    /// Before GOAL-50: wait until the frame is due, in whole milliseconds rounded up.
+    Old,
+    /// Release the held frame as soon as it is ready (`due - slack`).
+    Ready,
+    /// As [`HoldMode::Ready`], unless the source's next frame is expected by the due time: then
+    /// wait for that fresher frame, as [`HoldMode::Old`] did, but no longer than [`FRESH_GRACE`]
+    /// after it was expected.
+    Fresh,
+}
+
+impl HoldMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Old => "old",
+            Self::Ready => "ready",
+            Self::Fresh => "fresh",
+        }
+    }
+}
+
+/// The pacing behaviours the measurement switches choose between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Modes {
+    pub hold: HoldMode,
+    /// Back off idle repeats while nothing changes.
+    pub idle_backoff: bool,
+}
+
+impl Modes {
+    /// What runs without the switches.
+    pub(crate) const DEFAULT: Self = Self {
+        hold: HoldMode::Fresh,
+        idle_backoff: true,
+    };
+
+    /// The modes `WS_G50_PACER` and `WS_G50_IDLE` ask for; anything unrecognised is the default.
+    fn parse(pacer: Option<&str>, idle: Option<&str>) -> Self {
+        let is =
+            |v: Option<&str>, want: &str| v.is_some_and(|v| v.trim().eq_ignore_ascii_case(want));
+        Self {
+            hold: if is(pacer, "old") {
+                HoldMode::Old
+            } else if is(pacer, "ready") {
+                HoldMode::Ready
+            } else {
+                HoldMode::Fresh
+            },
+            idle_backoff: !is(idle, "old"),
+        }
+    }
+
+    /// The modes for this process, read from the environment once.
+    pub(crate) fn from_env() -> Self {
+        static MODES: OnceLock<Modes> = OnceLock::new();
+        *MODES.get_or_init(|| {
+            let var = |name| std::env::var(name).ok();
+            let modes = Self::parse(
+                var("WS_G50_PACER").as_deref(),
+                var("WS_G50_IDLE").as_deref(),
+            );
+            if modes != Self::DEFAULT {
+                tracing::info!(
+                    hold = modes.hold.name(),
+                    idle_backoff = modes.idle_backoff,
+                    "pacing measurement switches set"
+                );
+            }
+            modes
+        })
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct Pacer {
@@ -15,23 +198,37 @@ pub(crate) struct Pacer {
     /// A new frame up to this early is encoded immediately instead of held, absorbing jitter
     /// between the display's refresh and our deadline.
     slack: Duration,
+    /// The first idle repeat's delay; later ones back off from it.
     idle_repeat: Duration,
+    /// Idle repeats in a row since the last new image or reset.
+    idle_repeats: u32,
+    hold: HoldMode,
+    idle_backoff: bool,
     next_due: Option<Instant>,
     last_encode: Option<Instant>,
+    /// The last [`FREEZE_WINDOW`] gaps between encodes, oldest first, and their sum: what the
+    /// idle-repeat cap is computed over.
+    gaps: VecDeque<Duration>,
+    gaps_sum: Duration,
     /// When the source last delivered a frame, and the smoothed time between its frames.
     last_source: Option<Instant>,
     source_interval: Option<Duration>,
 }
 
 impl Pacer {
-    pub(crate) fn new(fps: u32) -> Self {
+    pub(crate) fn new(fps: u32, modes: Modes) -> Self {
         let interval = Duration::from_secs(1) / fps.max(1);
         Self {
             interval,
             slack: interval / 4,
-            idle_repeat: Duration::from_millis(100).max(interval),
+            idle_repeat: IDLE_REPEAT.max(interval),
+            idle_repeats: 0,
+            hold: modes.hold,
+            idle_backoff: modes.idle_backoff,
             next_due: None,
             last_encode: None,
+            gaps: VecDeque::with_capacity(FREEZE_WINDOW),
+            gaps_sum: Duration::ZERO,
             last_source: None,
             source_interval: None,
         }
@@ -73,40 +270,129 @@ impl Pacer {
         }
     }
 
+    /// Until when, in [`HoldMode::Fresh`], a frame held for `due` waits for the source's next one:
+    /// that frame is expected by `due`, and is waited for until it is [`FRESH_GRACE`] late (or
+    /// until `due`, if that comes first). `None` when nothing fresher is expected by `due`.
+    fn fresh_until(&self, due: Instant) -> Option<Instant> {
+        if self.hold != HoldMode::Fresh {
+            return None;
+        }
+        let next = self.last_source? + self.source_interval?;
+        (next <= due).then(|| due.min(next + FRESH_GRACE))
+    }
+
+    /// Whether, in [`HoldMode::Fresh`], a frame held for `due` still waits at `now` for the
+    /// source's next one ([`Self::fresh_until`]): waiting for it then encodes a newer image
+    /// without moving the schedule. A source running late (its next frame more than
+    /// [`FRESH_GRACE`] overdue) or gone quiet is not waited for.
+    fn fresher_expected(&self, now: Instant, due: Instant) -> bool {
+        self.fresh_until(due).is_some_and(|until| now < until)
+    }
+
     /// Whether a freshly captured frame may be encoded now; if not it should be held and encoded
     /// once [`Self::wait`] elapses.
     pub(crate) fn ready(&self, now: Instant) -> bool {
-        self.next_due.is_none_or(|due| now + self.slack >= due)
+        self.next_due
+            .is_none_or(|due| now + self.slack >= due && !self.fresher_expected(now, due))
+    }
+
+    /// The mean of the last [`FREEZE_WINDOW`] encode gaps, if there was one.
+    fn mean_gap(&self) -> Option<Duration> {
+        (!self.gaps.is_empty()).then(|| self.gaps_sum / self.gaps.len() as u32)
+    }
+
+    /// The current gap between idle repeats.
+    fn idle_interval(&self) -> Duration {
+        if !self.idle_backoff || self.idle_repeats == 0 {
+            return self.idle_repeat;
+        }
+        let max = IDLE_REPEAT_MAX.max(self.idle_repeat);
+        let backed_off = self
+            .idle_repeat
+            .saturating_mul(1 << self.idle_repeats.min(16))
+            .min(max);
+        // Kept under the browser's freeze threshold for the gaps it has seen (see the module
+        // docs). Never below the first repeat's gap: the threshold is at least 150 ms, so that
+        // floor only matters at a target rate under 8 fps.
+        match self.mean_gap() {
+            Some(mean) => {
+                let freeze = (mean * FREEZE_RATIO).max(mean + FREEZE_MIN_INCREASE);
+                backed_off
+                    .min(freeze.mul_f64(FREEZE_MARGIN))
+                    .max(self.idle_repeat)
+            }
+            None => backed_off,
+        }
     }
 
     /// Whether the last image should be re-encoded.
     pub(crate) fn idle_repeat_due(&self, now: Instant) -> bool {
         self.last_encode
-            .is_some_and(|t| now.saturating_duration_since(t) >= self.idle_repeat)
+            .is_some_and(|t| now.saturating_duration_since(t) >= self.idle_interval())
+    }
+
+    /// Starts idle repeats over at [`IDLE_REPEAT`].
+    pub(crate) fn restart_idle_backoff(&mut self) {
+        self.idle_repeats = 0;
     }
 
     /// How long to wait for the next desktop update.
     pub(crate) fn wait(&self, now: Instant, holding: bool) -> Duration {
         if holding {
-            return self
-                .next_due
-                .map_or(Duration::ZERO, |due| due.saturating_duration_since(now));
+            let Some(due) = self.next_due else {
+                return Duration::ZERO;
+            };
+            if self.hold == HoldMode::Old {
+                return due.saturating_duration_since(now);
+            }
+            let ready_at = due.checked_sub(self.slack).unwrap_or(due);
+            let release = match self.fresh_until(due) {
+                // Both: the frame may not go before it is ready, and the wait for a fresher one
+                // ends with the frame wait anyway if that one comes.
+                Some(until) if now < until => until.max(ready_at),
+                _ => ready_at,
+            };
+            return release.saturating_duration_since(now);
         }
         match self.last_encode {
-            Some(t) => (t + self.idle_repeat)
+            Some(t) => (t + self.idle_interval())
                 .saturating_duration_since(now)
                 .min(self.interval),
             None => self.interval,
         }
     }
 
-    pub(crate) fn encoded(&mut self, now: Instant) {
+    /// Whether a wait for a held frame ([`Self::wait`] with `holding`) ends at a time when the
+    /// frame goes if no newer one came, so the end may be slept to precisely: at its ready time,
+    /// or when the wait for a fresher frame gives up (G-D17). Either way most of the wait is still
+    /// spent in the frame wait, which returns as soon as a frame comes. Not with the switch set
+    /// to `old`, which waits to the due time rounded up, as before.
+    fn exact_wake(&self) -> bool {
+        self.hold != HoldMode::Old
+    }
+
+    /// A frame went into the encoder at `now`; `idle` if it repeated an unchanged image.
+    pub(crate) fn encoded(&mut self, now: Instant, idle: bool) {
         let base = match self.next_due {
             Some(due) => due.max(now.checked_sub(self.slack).unwrap_or(now)),
             None => now,
         };
         self.next_due = Some(base + self.pace());
+        if let Some(last) = self.last_encode {
+            if self.gaps.len() == FREEZE_WINDOW {
+                let oldest = self.gaps.pop_front().unwrap_or_default();
+                self.gaps_sum = self.gaps_sum.saturating_sub(oldest);
+            }
+            let gap = now.saturating_duration_since(last);
+            self.gaps.push_back(gap);
+            self.gaps_sum += gap;
+        }
         self.last_encode = Some(now);
+        self.idle_repeats = if idle {
+            self.idle_repeats.saturating_add(1)
+        } else {
+            0
+        };
     }
 }
 
@@ -171,10 +457,17 @@ impl BitrateGate {
         self.pending = (kbps != self.current).then_some(kbps);
     }
 
+    /// Whether the waiting change is a cut deep enough to go through at once
+    /// ([`BITRATE_URGENT_CUT`]): the transport's congestion response.
+    pub(crate) fn urgent_cut_pending(&self) -> bool {
+        self.pending
+            .is_some_and(|kbps| f64::from(kbps) <= f64::from(self.current) * BITRATE_URGENT_CUT)
+    }
+
     /// The bitrate to change to with the next frame, if one is due.
     pub(crate) fn take_due(&mut self, now: Instant) -> Option<u32> {
-        let kbps = self.pending?;
-        let urgent = f64::from(kbps) <= f64::from(self.current) * BITRATE_URGENT_CUT;
+        self.pending?;
+        let urgent = self.urgent_cut_pending();
         let rested = self
             .last_change
             .is_none_or(|t| now.saturating_duration_since(t) >= BITRATE_MIN_GAP);
@@ -282,6 +575,20 @@ pub(crate) struct EncodeJob {
     /// When the image being encoded was captured.
     pub captured: Instant,
     pub idr: bool,
+    /// Re-encodes an unchanged image because nothing new came, not because anyone asked: these
+    /// back off.
+    idle: bool,
+}
+
+/// How the capture thread should spend its wait for the next desktop update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wake {
+    /// Wait up to this many whole milliseconds for a new image.
+    Frame(u32),
+    /// Sleep this long (under [`WAKE_MARGIN`] plus a millisecond) without looking for an image,
+    /// then look for one without waiting: the held frame becomes ready at the end, and a frame
+    /// wait counted in whole milliseconds could end up to a timer tick after that.
+    Sleep(Duration),
 }
 
 /// The capture thread's encode decisions, kept free of GPU calls.
@@ -299,9 +606,21 @@ pub(crate) struct Scheduler {
 }
 
 impl Scheduler {
+    /// A scheduler with the modes the measurement switches choose (see the module docs).
     pub(crate) fn new(fps: u32) -> Self {
+        let modes = Modes::from_env();
+        diag!(
+            "pacer_modes",
+            "hold={} idle_backoff={} fps={fps}",
+            modes.hold.name(),
+            modes.idle_backoff
+        );
+        Self::with_modes(fps, modes)
+    }
+
+    pub(crate) fn with_modes(fps: u32, modes: Modes) -> Self {
         Self {
-            pacer: Pacer::new(fps),
+            pacer: Pacer::new(fps, modes),
             budget: None,
             has_image: false,
             pending: None,
@@ -335,12 +654,28 @@ impl Scheduler {
     /// frame-rate cap.
     pub(crate) fn request_keyframe(&mut self) {
         self.keyframe_requested = true;
+        self.pacer.restart_idle_backoff();
     }
 
     /// Frames the browser never got were invalidated: encode the next frame (not a keyframe) as
     /// soon as there is an image, ignoring the frame-rate cap.
     pub(crate) fn request_repair(&mut self) {
         self.repair_requested = true;
+        self.pacer.restart_idle_backoff();
+    }
+
+    /// A frame was lost on the way out and the encoder already skips it: the next encode repairs
+    /// the loss, so on a still desktop the idle repeat must not be backed off.
+    pub(crate) fn loss_reported(&mut self) {
+        self.pacer.restart_idle_backoff();
+    }
+
+    /// A bitrate cut is waiting that should reach the encoder at once
+    /// ([`BitrateGate::urgent_cut_pending`]). It goes in with the next encode, which on a still
+    /// desktop is the idle repeat: start the backoff over, so that comes within [`IDLE_REPEAT`]
+    /// of the last encode instead of up to [`IDLE_REPEAT_MAX`].
+    pub(crate) fn bitrate_cut(&mut self) {
+        self.pacer.restart_idle_backoff();
     }
 
     /// Why the next encode will be an IDR, if it will (diagnostics).
@@ -362,6 +697,7 @@ impl Scheduler {
     /// A new desktop image was converted and is waiting to be encoded.
     pub(crate) fn new_image(&mut self, captured: Instant) {
         self.pacer.source_frame(captured);
+        self.pacer.restart_idle_backoff();
         self.has_image = true;
         self.pending = Some(captured);
     }
@@ -393,20 +729,40 @@ impl Scheduler {
         if !self.due(now) {
             return None;
         }
+        let idle = self.pending.is_none() && !self.keyframe_requested && !self.repair_requested;
         Some(EncodeJob {
             captured: self.pending.take().unwrap_or(now),
             idr: self.keyframe_requested || self.idr_next,
+            idle,
         })
     }
 
     /// A frame already encoded was dropped and can't be skipped: the next paced encode is an IDR.
+    /// On a still desktop that is the idle repeat, so its backoff starts over.
     pub(crate) fn dropped(&mut self) {
         self.idr_next = true;
+        self.pacer.restart_idle_backoff();
     }
 
     /// Records the outcome of `job`.
     pub(crate) fn encoded(&mut self, now: Instant, job: EncodeJob, delivered: bool) {
-        self.pacer.encoded(now);
+        if job.idle && ws_diag::enabled() {
+            // Measures the backoff on real runs (GOAL-50 E3): the gap this repeat waited for, how
+            // far it actually came after the last encode, and the mean of the encode gaps the
+            // freeze cap was computed over (G-D16).
+            let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+            diag!(
+                "idle_repeat",
+                "n={} interval_ms={} gap_ms={:.2} avg_ms={:.2}",
+                self.pacer.idle_repeats + 1,
+                self.pacer.idle_interval().as_millis(),
+                self.pacer
+                    .last_encode
+                    .map_or(-1.0, |t| ms(now.saturating_duration_since(t))),
+                self.pacer.mean_gap().map_or(-1.0, ms)
+            );
+        }
+        self.pacer.encoded(now, job.idle);
         if let Some(b) = &mut self.budget {
             b.submitted(now);
         }
@@ -417,6 +773,7 @@ impl Scheduler {
         }
         if !delivered {
             self.idr_next = true;
+            self.pacer.restart_idle_backoff();
         }
     }
 
@@ -431,28 +788,81 @@ impl Scheduler {
             _ => wait,
         }
     }
+
+    /// [`Self::wait`] for a platform whose frame wait counts whole milliseconds.
+    ///
+    /// A wait that ends when a held frame goes (at its ready time, or when the wait for a fresher
+    /// frame gives up) is cut [`WAKE_MARGIN`] short and its last part slept, so the frame goes on
+    /// time rather than up to a timer tick late. Any other wait (for the next image, for an idle
+    /// repeat, or with the switch set to `old`) is rounded up to whole milliseconds as before.
+    pub(crate) fn wake(&self, now: Instant) -> Wake {
+        let wait = self.wait(now);
+        if self.pending.is_none() || wait.is_zero() || !self.pacer.exact_wake() {
+            return Wake::Frame(wait.as_micros().div_ceil(1000) as u32);
+        }
+        match wait.saturating_sub(WAKE_MARGIN).as_millis() as u32 {
+            0 => Wake::Sleep(wait),
+            whole => Wake::Frame(whole),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const MODES: [HoldMode; 3] = [HoldMode::Old, HoldMode::Ready, HoldMode::Fresh];
+
+    fn modes(hold: HoldMode) -> Modes {
+        Modes {
+            hold,
+            ..Modes::DEFAULT
+        }
+    }
+
+    #[derive(Debug)]
     struct Run {
         encodes: u32,
         mean_hold: Duration,
+        p95_hold: Duration,
         max_hold: Duration,
+        /// The furthest any held frame went past the later of its ready time and one source
+        /// interval plus [`FRESH_GRACE`] after it was captured: G-D17's bound (platform model).
+        past_bound: Duration,
+    }
+
+    impl Run {
+        fn new(encodes: u32, mut holds: Vec<Duration>, past_bound: Duration) -> Self {
+            holds.sort();
+            let total: Duration = holds.iter().sum();
+            Self {
+                encodes,
+                mean_hold: total / (holds.len().max(1) as u32),
+                p95_hold: holds
+                    .get(holds.len() * 95 / 100)
+                    .copied()
+                    .unwrap_or_default(),
+                max_hold: holds.last().copied().unwrap_or_default(),
+                past_bound,
+            }
+        }
+    }
+
+    fn ms(d: Duration) -> f64 {
+        d.as_secs_f64() * 1000.0
     }
 
     /// Feeds frames at `source_hz` for `secs`, encoding when the pacer allows, and reports how
-    /// often it encoded and how long encoded frames were held.
-    fn simulate(source_hz: f64, target_fps: u32, secs: u64) -> Run {
+    /// often it encoded and how long encoded frames were held. The pacer is polled every 50 µs,
+    /// as if waits ended exactly when asked: this checks [`Pacer::ready`] alone.
+    fn simulate(source_hz: f64, target_fps: u32, secs: u64, modes: Modes) -> Run {
         let start = Instant::now();
-        let mut pacer = Pacer::new(target_fps);
+        let mut pacer = Pacer::new(target_fps, modes);
         let step = Duration::from_micros(50);
         let source_interval = Duration::from_secs_f64(1.0 / source_hz);
         let mut next_source = start;
         let mut held: Option<Instant> = None;
-        let (mut encodes, mut total, mut max_hold) = (0, Duration::ZERO, Duration::ZERO);
+        let (mut encodes, mut holds) = (0, Vec::new());
         let mut now = start;
         while now < start + Duration::from_secs(secs) {
             if now >= next_source {
@@ -462,56 +872,286 @@ mod tests {
             }
             if let Some(arrived) = held {
                 if pacer.ready(now) {
-                    pacer.encoded(now);
+                    pacer.encoded(now, false);
                     encodes += 1;
-                    total += now - arrived;
-                    max_hold = max_hold.max(now - arrived);
+                    holds.push(now - arrived);
                     held = None;
                 }
             }
             now += step;
         }
-        Run {
-            encodes,
-            mean_hold: total / encodes.max(1),
-            max_hold,
+        Run::new(encodes, holds, Duration::ZERO)
+    }
+
+    /// A tiny deterministic generator for the platform model's jitter.
+    struct Jitter(u64);
+
+    impl Jitter {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        /// Uniform in `[0, max)`.
+        fn below(&mut self, max: Duration) -> Duration {
+            Duration::from_nanos(self.next() % max.as_nanos().max(1) as u64)
+        }
+
+        /// True `percent` times in a hundred.
+        fn chance(&mut self, percent: u64) -> bool {
+            self.next() % 100 < percent
         }
     }
 
+    /// How the platform model's source delivers its images.
+    #[derive(Debug, Clone, Copy)]
+    struct Source {
+        hz: f64,
+        /// Share of images (in percent) that come late, by `late.0..late.1`.
+        late_percent: u64,
+        late: (Duration, Duration),
+        /// Share of images (in percent) that never come.
+        skip_percent: u64,
+    }
+
+    impl Source {
+        /// On time but for up to 0.3 ms of jitter.
+        fn steady(hz: f64) -> Self {
+            Self {
+                hz,
+                late_percent: 0,
+                late: (Duration::ZERO, Duration::ZERO),
+                skip_percent: 0,
+            }
+        }
+
+        /// Under GPU load (GOAL-50 A1.held: `inenc` 3.5x idle with videos playing) the
+        /// compositor presents late or drops a refresh: a third of the images come 3–8 ms late
+        /// and one in ten never comes.
+        fn gpu_load(hz: f64) -> Self {
+            Self {
+                hz,
+                late_percent: 30,
+                late: (Duration::from_millis(3), Duration::from_millis(8)),
+                skip_percent: 10,
+            }
+        }
+
+        fn interval(&self) -> Duration {
+            Duration::from_secs_f64(1.0 / self.hz)
+        }
+
+        /// When the image due at `nominal` (or, if it is skipped, the next one not skipped)
+        /// comes in; `nominal` moves past any skipped. The steady source draws only its jitter,
+        /// so its runs are what they were before the load model existed.
+        fn arrival(&self, jitter: &mut Jitter, nominal: &mut Instant) -> Instant {
+            const SOURCE_JITTER: Duration = Duration::from_micros(300);
+            while self.skip_percent > 0 && jitter.chance(self.skip_percent) {
+                *nominal += self.interval();
+            }
+            let late = if self.late_percent > 0 && jitter.chance(self.late_percent) {
+                self.late.0 + jitter.below(self.late.1 - self.late.0)
+            } else {
+                Duration::ZERO
+            };
+            *nominal + jitter.below(SOURCE_JITTER) + late
+        }
+    }
+
+    /// Runs the capture thread's loop as `win/pipeline.rs` does: [`Scheduler::due`] then
+    /// [`Scheduler::wake`], with a frame wait that counts whole milliseconds, returns when an
+    /// image comes in, and otherwise times out up to a 1 ms timer tick late; a sub-ms sleep is
+    /// followed by a look for an image without waiting. Images arrive as `source` has them and
+    /// are stamped when the wait hands them over, as the pipeline stamps `captured`; convert and
+    /// submit take time. Reports holds as the `held_ms` diagnostic measures them.
+    fn simulate_platform(source: Source, target_fps: u32, secs: u64, modes: Modes) -> Run {
+        const ACQUIRE: Duration = Duration::from_micros(20);
+        const CONVERT: Duration = Duration::from_micros(150);
+        const SUBMIT: Duration = Duration::from_micros(300);
+        const SLEEP_LATE: Duration = Duration::from_micros(50);
+        const TICK: Duration = Duration::from_millis(1);
+        let start = Instant::now();
+        let end = start + Duration::from_secs(secs);
+        let mut s = Scheduler::with_modes(target_fps, modes);
+        let source_interval = source.interval();
+        let mut jitter = Jitter(0x2545_f491_4f6c_dd1d);
+        let mut nominal = start + source_interval;
+        let mut arrival = source.arrival(&mut jitter, &mut nominal);
+        let (mut encodes, mut holds, mut past_bound) = (0, Vec::new(), Duration::ZERO);
+        let mut now = start;
+        while now < end {
+            if s.due(now) {
+                let due = s.pacer.next_due;
+                let job = s.poll(now).expect("due");
+                if !job.idle {
+                    holds.push(now - job.captured);
+                    if let Some(due) = due {
+                        let ready_at = due - s.pacer.slack;
+                        let src = s.pacer.source_interval.unwrap_or_default();
+                        let bound = ready_at.max(job.captured + src + FRESH_GRACE);
+                        past_bound = past_bound.max(now.saturating_duration_since(bound));
+                    }
+                }
+                encodes += 1;
+                s.encoded(now, job, true);
+                now += SUBMIT;
+                continue;
+            }
+            let wait_ms = match s.wake(now) {
+                Wake::Frame(ms) => ms,
+                Wake::Sleep(rest) => {
+                    now += rest + SLEEP_LATE;
+                    0
+                }
+            };
+            now += ACQUIRE;
+            let timeout = if wait_ms == 0 {
+                now
+            } else {
+                now + Duration::from_millis(u64::from(wait_ms)) + jitter.below(TICK)
+            };
+            if arrival <= timeout {
+                now = now.max(arrival);
+                // Images that came in while nobody looked fold into one.
+                while arrival <= now {
+                    nominal += source_interval;
+                    arrival = source.arrival(&mut jitter, &mut nominal);
+                }
+                let captured = now;
+                now += CONVERT;
+                s.new_image(captured);
+            } else {
+                now = timeout;
+            }
+        }
+        Run::new(encodes, holds, past_bound)
+    }
+
     fn run(source_hz: u32, target_fps: u32) -> u32 {
-        simulate(f64::from(source_hz), target_fps, 1).encodes
+        simulate(f64::from(source_hz), target_fps, 1, Modes::DEFAULT).encodes
     }
 
     #[test]
     fn a_display_a_hair_faster_than_the_target_is_not_held() {
-        for (hz, fps) in [
-            (60.0, 60),
-            (60.05, 60),
-            (60.5, 60),
-            (62.0, 60),
-            (144.2, 144),
-        ] {
-            let r = simulate(hz, fps, 30);
-            assert!(
-                r.max_hold < Duration::from_millis(1),
-                "{hz} Hz at {fps} fps: held {:?}",
-                r.max_hold
-            );
+        for hold in MODES {
+            for (hz, fps) in [
+                (60.0, 60),
+                (60.05, 60),
+                (60.5, 60),
+                (62.0, 60),
+                (144.2, 144),
+            ] {
+                let r = simulate(hz, fps, 30, modes(hold));
+                assert!(
+                    r.max_hold < Duration::from_millis(1),
+                    "{hold:?}: {hz} Hz at {fps} fps: held {:?}",
+                    r.max_hold
+                );
+            }
         }
     }
 
     #[test]
     fn a_much_faster_display_keeps_the_target_rate() {
-        for (hz, mean_ms, max_ms) in [(120.0, 4.2, 4.25), (144.0, 2.8, 5.6), (240.0, 1.4, 4.2)] {
-            let r = simulate(hz, 60, 30);
-            let fps = f64::from(r.encodes) / 30.0;
-            assert!((59.5..=60.5).contains(&fps), "{hz} Hz: {fps} fps");
+        for hold in MODES {
+            for (hz, mean_ms, max_ms) in [(120.0, 4.2, 4.25), (144.0, 2.8, 5.6), (240.0, 1.4, 4.2)]
+            {
+                let r = simulate(hz, 60, 30, modes(hold));
+                let fps = f64::from(r.encodes) / 30.0;
+                assert!((59.5..=60.5).contains(&fps), "{hold:?}: {hz} Hz: {fps} fps");
+                assert!(
+                    ms(r.mean_hold) <= mean_ms && ms(r.max_hold) <= max_ms,
+                    "{hold:?}: {hz} Hz: mean hold {:?}, max {:?}",
+                    r.mean_hold,
+                    r.max_hold
+                );
+            }
+        }
+    }
+
+    /// GOAL-50 A1.held. With whole-millisecond waits the old pacer held a frame that no newer one
+    /// replaced through the whole slack plus the rounding; the default releases it at the ready
+    /// time unless a fresher frame is due first, so the frame that goes is held under about one
+    /// source interval less the slack (plus the wake, convert and timer error), at the same rate.
+    #[test]
+    fn held_frames_go_when_ready_on_a_millisecond_wait() {
+        let slack_ms = ms(Duration::from_secs(1) / 60 / 4);
+        for hz in [120.0, 144.0, 155.0, 165.0, 240.0] {
+            let runs = MODES.map(|hold| {
+                (
+                    hold,
+                    simulate_platform(Source::steady(hz), 60, 30, modes(hold)),
+                )
+            });
+            for (hold, r) in &runs {
+                let fps = f64::from(r.encodes) / 30.0;
+                assert!((59.5..=60.5).contains(&fps), "{hold:?}: {hz} Hz: {fps} fps");
+            }
+            let [(_, old), (_, ready), (_, fresh)] = &runs;
+            // The stated bound: the source interval less the slack, plus 1 ms for convert, the
+            // sleep's error and the source's jitter. At 144 Hz that is 3.8 ms; the old pacer's
+            // max here is 7.1 ms (p95 6.7), as on real runs.
+            let bound = (1000.0 / hz - slack_ms).max(0.0) + 1.0;
             assert!(
-                r.mean_hold.as_secs_f64() * 1000.0 <= mean_ms
-                    && r.max_hold.as_secs_f64() * 1000.0 <= max_ms,
-                "{hz} Hz: mean hold {:?}, max {:?}",
-                r.mean_hold,
-                r.max_hold
+                ms(fresh.max_hold) <= bound,
+                "{hz} Hz: max hold {:?} over {bound:.2} ms (old {:?})",
+                fresh.max_hold,
+                old.max_hold
+            );
+            // GOAL-50's target for A1.held is half the old p95, wherever the old one held at all.
+            assert!(
+                old.p95_hold < Duration::from_millis(1) || fresh.p95_hold <= old.p95_hold / 2,
+                "{hz} Hz: p95 hold fresh {:?}, old {:?}",
+                fresh.p95_hold,
+                old.p95_hold
+            );
+            assert!(
+                fresh.mean_hold <= old.mean_hold && fresh.mean_hold <= ready.mean_hold,
+                "{hz} Hz: mean hold fresh {:?}, old {:?}, ready {:?}",
+                fresh.mean_hold,
+                old.mean_hold,
+                ready.mean_hold
+            );
+            // The plain release at the ready time spreads holds over a whole source interval:
+            // shorter worst cases than the old pacer's, but a longer mean.
+            assert!(
+                ms(ready.max_hold) <= 1000.0 / hz + 1.0,
+                "{hz} Hz: ready max hold {:?}",
+                ready.max_hold
+            );
+        }
+    }
+
+    /// GOAL-50 A1.held under GPU load (G-D17): with the source's images 3–8 ms late or missing,
+    /// a held frame still goes by the later of its ready time and one source interval plus
+    /// [`FRESH_GRACE`] after it was captured, give or take the sleep's own error, and so is never
+    /// held longer than one target interval.
+    ///
+    /// Without the cap (waiting for a late fresher frame until the due time, rounded up) the
+    /// same model goes 5.6–6.0 ms past that bound and holds frames up to 17.7–21.0 ms (the old
+    /// pacer: 15.3–18.5 ms). The cap costs the mean: a late image that would have replaced the
+    /// held one now comes just after it went, and waits for the next slot (mean 3.6–4.1 ms
+    /// against 2.5–2.9 uncapped; p95 about the same, 11.3–11.6 against 11.1–13.6 ms).
+    #[test]
+    fn a_late_source_does_not_stretch_the_hold() {
+        // The model's wake error: a sleep 50 µs late plus the look for an image after it.
+        let wake_error = Duration::from_micros(200);
+        let interval = Duration::from_secs(1) / 60;
+        for hz in [120.0, 144.0, 155.0, 165.0, 240.0] {
+            let fresh = simulate_platform(Source::gpu_load(hz), 60, 30, Modes::DEFAULT);
+            let fps = f64::from(fresh.encodes) / 30.0;
+            assert!((59.0..=61.0).contains(&fps), "{hz} Hz: {fps} fps");
+            assert!(
+                fresh.past_bound <= wake_error,
+                "{hz} Hz: a held frame went {:?} past its bound ({fresh:?})",
+                fresh.past_bound
+            );
+            assert!(
+                fresh.max_hold <= interval + wake_error,
+                "{hz} Hz: held {:?} ({fresh:?})",
+                fresh.max_hold
             );
         }
     }
@@ -536,9 +1176,9 @@ mod tests {
     #[test]
     fn idle_repeat_after_quiet_period() {
         let t0 = Instant::now();
-        let mut pacer = Pacer::new(60);
+        let mut pacer = Pacer::new(60, Modes::DEFAULT);
         assert!(!pacer.idle_repeat_due(t0));
-        pacer.encoded(t0);
+        pacer.encoded(t0, false);
         assert!(!pacer.idle_repeat_due(t0 + Duration::from_millis(50)));
         assert!(pacer.idle_repeat_due(t0 + Duration::from_millis(100)));
         assert!(pacer.wait(t0, false) <= pacer.interval());
@@ -547,12 +1187,403 @@ mod tests {
     #[test]
     fn no_burst_after_idle() {
         let t0 = Instant::now();
-        let mut pacer = Pacer::new(60);
-        pacer.encoded(t0);
+        let mut pacer = Pacer::new(60, Modes::DEFAULT);
+        pacer.encoded(t0, false);
         let later = t0 + Duration::from_secs(5);
         assert!(pacer.ready(later));
-        pacer.encoded(later);
+        pacer.encoded(later, false);
         assert!(!pacer.ready(later + Duration::from_millis(5)));
+    }
+
+    /// A 60 fps scheduler fed a 144 Hz source whose frames come at `t0 + last_ms - k * 6.94 ms`:
+    /// it encoded the newest frame before `t0` at `t0` (so the next is due at `t0 + 16.67 ms`,
+    /// ready from `t0 + 12.5 ms`) and holds the one at `t0 + last_ms`.
+    fn holding(hold: HoldMode, last_ms: f64) -> (Scheduler, Instant) {
+        let t0 = Instant::now() + Duration::from_secs(1);
+        let at = |ms: f64| {
+            let d = Duration::from_secs_f64(ms.abs() / 1000.0);
+            if ms < 0.0 { t0 - d } else { t0 + d }
+        };
+        let src = 1000.0 / 144.0;
+        let mut s = Scheduler::with_modes(60, modes(hold));
+        let frames: Vec<f64> = (0..4).rev().map(|k| last_ms - f64::from(k) * src).collect();
+        let mut encoded = false;
+        for ms in frames {
+            if ms > 0.0 && !encoded {
+                let job = s.poll(t0).expect("first frame");
+                s.encoded(t0, job, true);
+                encoded = true;
+            }
+            s.new_image(at(ms));
+        }
+        assert!(encoded, "a frame before t0 and one after");
+        (s, t0)
+    }
+
+    #[test]
+    fn the_old_switch_waits_until_due_rounded_up() {
+        let (s, t0) = holding(HoldMode::Old, 10.0);
+        let now = t0 + Duration::from_micros(10_300);
+        let due = s.pacer.next_due.expect("encoded");
+        assert_eq!(due, t0 + s.pacer.interval());
+        assert!(!s.due(now));
+        let to_due = due - now;
+        assert_eq!(s.wait(now), to_due);
+        assert_eq!(
+            s.wake(now),
+            Wake::Frame(to_due.as_micros().div_ceil(1000) as u32)
+        );
+        // Ready from due - slack, as before.
+        assert!(s.due(due - s.pacer.slack));
+    }
+
+    #[test]
+    fn a_held_frame_wakes_at_its_ready_time() {
+        // The source's next frame (16.9 ms) comes after the held one is due (16.67 ms): nothing
+        // fresher is worth waiting for, so the held frame goes at the ready time (12.5 ms).
+        for hold in [HoldMode::Ready, HoldMode::Fresh] {
+            let (s, t0) = holding(hold, 10.0);
+            let due = s.pacer.next_due.expect("encoded");
+            let ready_at = due - s.pacer.slack;
+            let now = t0 + Duration::from_micros(10_300);
+            assert_eq!(s.wait(now), ready_at - now, "{hold:?}");
+            let whole = (ready_at - now - WAKE_MARGIN).as_millis() as u32;
+            assert_eq!(whole, 1);
+            assert_eq!(s.wake(now), Wake::Frame(whole), "{hold:?}");
+            // The last stretch, which a whole-ms wait would overshoot, is slept.
+            let close = ready_at - Duration::from_micros(1500);
+            assert_eq!(
+                s.wake(close),
+                Wake::Sleep(Duration::from_micros(1500)),
+                "{hold:?}"
+            );
+            assert!(!s.due(close), "{hold:?}");
+            assert!(s.due(ready_at), "{hold:?}");
+        }
+    }
+
+    #[test]
+    fn a_fresher_frame_due_first_is_waited_for() {
+        // Holding the frame from 8 ms, the next is expected at 14.9 ms, before the held one is
+        // due (16.67 ms): wait for it in the frame wait, which returns when it comes, but only
+        // until it is FRESH_GRACE late (15.9 ms), not to the due time (G-D17).
+        let (s, _) = holding(HoldMode::Fresh, 8.0);
+        let due = s.pacer.next_due.expect("encoded");
+        let ready_at = due - s.pacer.slack;
+        let next = s.pacer.last_source.expect("held") + s.pacer.source_interval.expect("source");
+        let until = next + FRESH_GRACE;
+        assert!(until < due);
+        let now = ready_at + Duration::from_micros(100);
+        assert!(!s.due(now));
+        assert_eq!(s.wait(now), until - now);
+        // The give-up is woken to precisely, as the ready time is: 3.3 ms is a 2 ms frame wait
+        // (ending a WAKE_MARGIN early), then the rest slept.
+        let whole = (until - now - WAKE_MARGIN).as_millis() as u32;
+        assert_eq!(whole, 2);
+        assert_eq!(s.wake(now), Wake::Frame(whole));
+        let close = until - Duration::from_micros(700);
+        assert_eq!(s.wake(close), Wake::Sleep(Duration::from_micros(700)));
+        // Still waiting for the fresher frame when it is late by less than the grace...
+        assert!(!s.due(next + FRESH_GRACE / 2));
+        // ...and the held frame goes once it is later than that, before the due time.
+        assert!(s.due(until));
+        // The plain release at the ready time does not wait for it.
+        let (s, t0) = holding(HoldMode::Ready, 8.0);
+        assert!(s.due(t0 + (now - (due - s.pacer.interval()))));
+        // Nor does the old pacer give up early: it waits to the due time, rounded up.
+        let (s, _) = holding(HoldMode::Old, 8.0);
+        let to_due = due - until;
+        let old_until = s.pacer.next_due.expect("encoded") - to_due;
+        assert_eq!(s.wait(old_until), to_due);
+        assert_eq!(
+            s.wake(old_until),
+            Wake::Frame(to_due.as_micros().div_ceil(1000) as u32)
+        );
+    }
+
+    #[test]
+    fn switches_parse() {
+        assert_eq!(Modes::parse(None, None), Modes::DEFAULT);
+        assert_eq!(Modes::parse(Some("new"), Some("")), Modes::DEFAULT);
+        assert_eq!(
+            Modes::parse(Some("old"), Some(" OLD ")),
+            Modes {
+                hold: HoldMode::Old,
+                idle_backoff: false
+            }
+        );
+        assert_eq!(Modes::parse(Some("Ready"), None).hold, HoldMode::Ready);
+        assert!(Modes::parse(Some("old"), None).idle_backoff);
+    }
+
+    /// Polls `s` every millisecond from `from` for `span`, encoding whatever it asks for: returns
+    /// when each encode came (since `from`) and whether it was an idle repeat.
+    fn encodes(s: &mut Scheduler, from: Instant, span: Duration) -> Vec<(Duration, bool)> {
+        let mut at = Vec::new();
+        let mut now = from;
+        while now < from + span {
+            if let Some(job) = s.poll(now) {
+                at.push((now - from, job.idle));
+                s.encoded(now, job, true);
+            }
+            now += Duration::from_millis(1);
+        }
+        at
+    }
+
+    /// The idle repeats over `secs` on a desktop that doesn't change.
+    fn idle_repeats(s: &mut Scheduler, t0: Instant, secs: u64) -> Vec<Duration> {
+        encodes(s, t0, Duration::from_secs(secs))
+            .into_iter()
+            .map(|(at, idle)| {
+                assert!(idle, "only repeats");
+                at
+            })
+            .collect()
+    }
+
+    /// One image encoded at the returned instant, then nothing changes.
+    fn still_desktop(idle_backoff: bool) -> (Scheduler, Instant) {
+        let t0 = Instant::now();
+        let mut s = Scheduler::with_modes(
+            60,
+            Modes {
+                idle_backoff,
+                ..Modes::DEFAULT
+            },
+        );
+        s.new_image(t0);
+        let job = s.poll(t0).expect("first frame");
+        s.encoded(t0, job, true);
+        (s, t0)
+    }
+
+    /// GOAL-50 E3: at most 5 encodes a second averaged over 10 s of a still desktop, with the
+    /// first repeat still at 100 ms.
+    #[test]
+    fn idle_repeats_back_off_to_a_second() {
+        let (mut s, t0) = still_desktop(true);
+        let at = idle_repeats(&mut s, t0, 10);
+        let ms: Vec<u128> = at.iter().map(Duration::as_millis).collect();
+        // Doubling (200, 400, 800 ms), each gap capped at 0.8 of the freeze threshold for the
+        // gaps before it (G-D16): after 100 and 200 ms the mean is 150, the threshold 450 and
+        // the cap 360 ms; then 528, 713 (on the 1 ms poll), 913 ms.
+        assert_eq!(ms[..6], [100, 300, 660, 1188, 1901, 2814]);
+        assert!(
+            ms.windows(2).all(|w| w[1] - w[0] <= 1000),
+            "gaps over a second: {ms:?}"
+        );
+        assert!(ms.ends_with(&[8814, 9814]), "{ms:?}");
+        // The image itself plus its repeats.
+        let per_sec = (at.len() + 1) as f64 / 10.0;
+        assert!(per_sec <= 5.0, "{per_sec} encodes/s");
+    }
+
+    /// When each encode came, in ms since the start, for a 60 Hz source feeding a 60 fps
+    /// scheduler for `motion`, after which the desktop stays still for `still`; and when the
+    /// stillness began. Polled every 100 µs.
+    fn motion_then_still(motion: Duration, still: Duration, modes: Modes) -> (Vec<f64>, f64) {
+        let t0 = Instant::now();
+        let mut s = Scheduler::with_modes(60, modes);
+        let source = Duration::from_secs(1) / 60;
+        let step = Duration::from_micros(100);
+        let (mut next_image, mut now, mut at) = (t0, t0, Vec::new());
+        while now < t0 + motion + still {
+            if now < t0 + motion && now >= next_image {
+                s.new_image(now);
+                next_image += source;
+            }
+            if let Some(job) = s.poll(now) {
+                at.push(ms(now - t0));
+                s.encoded(now, job, true);
+            }
+            now += step;
+        }
+        (at, ms(motion))
+    }
+
+    /// libwebrtc's freeze rule (`VideoQualityObserver`, which Chrome's `freezeCount` reports),
+    /// as G-D16 states it: a frame is a freeze when its inter-frame delay is at least
+    /// `max(3 x mean, mean + 150 ms)`, the mean (rounded down to whole ms, as libwebrtc does)
+    /// taken over the 30 delays before it, once there are 5. Returns when each freeze ended.
+    fn chrome_freezes(rendered: &[f64]) -> Vec<f64> {
+        let mut delays = VecDeque::new();
+        let mut freezes = Vec::new();
+        for w in rendered.windows(2) {
+            let delay = w[1] - w[0];
+            if delays.len() >= 5 {
+                let mean = (delays.iter().sum::<f64>() / delays.len() as f64).floor();
+                if delay >= (3.0 * mean).max(mean + 150.0) {
+                    freezes.push(w[1]);
+                }
+            }
+            if delays.len() == FREEZE_WINDOW {
+                delays.pop_front();
+            }
+            delays.push_back(delay);
+        }
+        freezes
+    }
+
+    /// G-D16: the idle backoff after motion never counts as a freeze in the browser, also when
+    /// the network moves each frame's render time by up to ±15 ms (so each inter-frame delay by
+    /// up to ±30 ms). Doubling alone would freeze at the second repeat.
+    #[test]
+    fn the_idle_backoff_is_not_a_freeze_in_the_browser() {
+        let (at, still) = motion_then_still(
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+            Modes::DEFAULT,
+        );
+        assert!(at.iter().filter(|t| **t >= still).count() > 30, "{at:?}");
+        assert_eq!(chrome_freezes(&at), Vec::<f64>::new());
+        for seed in 1..=50u64 {
+            let mut jitter = Jitter(0x9e37_79b9_7f4a_7c15 ^ seed);
+            let mut rendered: Vec<f64> = Vec::with_capacity(at.len());
+            for t in &at {
+                let off = ms(jitter.below(Duration::from_millis(30))) - 15.0;
+                // Frames render in order.
+                let r = (t + off).max(rendered.last().copied().unwrap_or(f64::MIN));
+                rendered.push(r);
+            }
+            assert_eq!(chrome_freezes(&rendered), Vec::<f64>::new(), "seed {seed}");
+        }
+        // What the cap prevents: the uncapped doubling (100, 200, 400 ms...) after motion.
+        let mut doubling = at
+            .iter()
+            .copied()
+            .filter(|t| *t < still)
+            .collect::<Vec<_>>();
+        let mut t = *doubling.last().expect("motion");
+        for gap in [100.0, 200.0, 400.0, 800.0, 1000.0] {
+            t += gap;
+            doubling.push(t);
+        }
+        assert!(!chrome_freezes(&doubling).is_empty());
+    }
+
+    /// GOAL-50 E3 after motion: at most 5 encodes a second over the first 10 s of stillness,
+    /// then about one a second; the first repeat still comes 100 ms after the last new image.
+    #[test]
+    fn idle_repeats_after_motion_meet_e3() {
+        let (at, still) = motion_then_still(
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+            Modes::DEFAULT,
+        );
+        let last_motion = at.iter().copied().rfind(|t| *t < still).expect("motion");
+        let idle: Vec<f64> = at.iter().copied().filter(|t| *t >= still).collect();
+        assert!((idle[0] - last_motion - 100.0).abs() < 0.2, "{idle:?}");
+        let within = |from: f64, to: f64| {
+            idle.iter()
+                .filter(|t| (still + from * 1000.0..still + to * 1000.0).contains(*t))
+                .count()
+        };
+        let first = within(0.0, 10.0) as f64 / 10.0;
+        assert!(first <= 5.0, "{first} encodes/s over the first 10 s");
+        let next = within(10.0, 20.0) as f64 / 10.0;
+        assert!((0.9..=1.3).contains(&next), "{next} encodes/s over 10-20 s");
+        // From then on, one a second.
+        let late: Vec<f64> = idle
+            .iter()
+            .copied()
+            .filter(|t| *t >= still + 20_000.0)
+            .collect();
+        assert!(late.len() >= 9, "{late:?}");
+        assert!(
+            late.windows(2).all(|w| (w[1] - w[0] - 1000.0).abs() < 0.2),
+            "{late:?}"
+        );
+        // The gaps only grow while nothing changes.
+        assert!(
+            idle.windows(3).all(|w| w[2] - w[1] >= w[1] - w[0] - 0.2),
+            "{idle:?}"
+        );
+    }
+
+    #[test]
+    fn the_old_idle_switch_after_motion_repeats_every_100_ms() {
+        let (at, still) = motion_then_still(
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            Modes {
+                idle_backoff: false,
+                ..Modes::DEFAULT
+            },
+        );
+        let idle: Vec<f64> = at.iter().copied().filter(|t| *t >= still).collect();
+        assert!(
+            idle.windows(2).all(|w| (w[1] - w[0] - 100.0).abs() < 0.2),
+            "{idle:?}"
+        );
+    }
+
+    /// The reviewer's minor on G4: a congestion cut on a still desktop waits for the next
+    /// encode. It starts the backoff over, so that comes within 100 ms of the last encode.
+    #[test]
+    fn a_congestion_cut_brings_the_idle_repeat_forward() {
+        let mut gate = BitrateGate::new(10_000);
+        gate.request(9_000);
+        assert!(!gate.urgent_cut_pending(), "a mild cut waits its turn");
+        gate.request(11_000);
+        assert!(!gate.urgent_cut_pending());
+        gate.request(8_500);
+        assert!(gate.urgent_cut_pending());
+        let (mut s, t0) = still_desktop(true);
+        let before = encodes(&mut s, t0, Duration::from_millis(1200));
+        let last = before.last().expect("repeats").0;
+        let t1 = t0 + last + Duration::from_millis(150);
+        assert!(!s.due(t1), "backed off");
+        s.bitrate_cut();
+        let job = s.poll(t1).expect("the repeat comes at once");
+        assert!(job.idle);
+        assert_eq!(gate.take_due(t1), Some(8_500));
+    }
+
+    #[test]
+    fn the_old_idle_switch_repeats_every_100_ms() {
+        let (mut s, t0) = still_desktop(false);
+        let at = idle_repeats(&mut s, t0, 10);
+        assert!(
+            at.windows(2)
+                .all(|w| w[1] - w[0] == Duration::from_millis(100)),
+            "{at:?}"
+        );
+        assert_eq!(at.len(), 99);
+    }
+
+    #[test]
+    fn news_and_losses_restart_the_idle_backoff() {
+        type Restart = fn(&mut Scheduler, Instant);
+        let restarts: [(&str, Restart); 5] = [
+            ("new image", |s, t| s.new_image(t)),
+            ("keyframe request", |s, _| s.request_keyframe()),
+            ("repair request", |s, _| s.request_repair()),
+            ("loss report", |s, _| s.loss_reported()),
+            ("dropped frame", |s, _| s.dropped()),
+        ];
+        for (what, restart) in restarts {
+            let (mut s, t0) = still_desktop(true);
+            // Repeats at 100, 300, 660 and 1188 ms; the next would wait 713 ms.
+            let before = encodes(&mut s, t0, Duration::from_millis(1200));
+            assert_eq!(before.len(), 4, "{what}");
+            assert!(s.pacer.idle_interval() > IDLE_REPEAT * 7, "{what}");
+            let last = before.last().expect("repeats").0;
+            let since = last + Duration::from_millis(10);
+            let t1 = t0 + since;
+            restart(&mut s, t1);
+            let after = encodes(&mut s, t1, Duration::from_secs(1));
+            // An image or request is encoded at once and repeated 100 ms later; after a loss the
+            // repeat comes 100 ms after the last encode, not 713 ms.
+            let mut times = vec![last];
+            times.extend(after.iter().map(|(at, _)| since + *at));
+            let first_idle = after
+                .iter()
+                .position(|(_, idle)| *idle)
+                .unwrap_or_else(|| panic!("{what}: no repeat in {after:?}"));
+            let gap = times[first_idle + 1] - times[first_idle];
+            assert_eq!(gap, IDLE_REPEAT, "{what}: {after:?}");
+        }
     }
 }
 

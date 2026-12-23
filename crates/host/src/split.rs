@@ -63,6 +63,10 @@ enum Up {
     Audio {
         sequence: u64,
         capture_age_us: u64,
+        /// The same time on the media process's clock, for [`SampleClock`]. `None` from an older
+        /// build.
+        #[serde(default)]
+        capture_us: Option<u64>,
         sample_rate: u32,
         channels: u8,
     },
@@ -340,6 +344,34 @@ fn age(t: u64) -> u64 {
     mono_now().saturating_sub(t)
 }
 
+/// Puts game audio's capture times on this process's clock.
+///
+/// The two processes' clocks run at one rate from different starts, so one offset turns the media
+/// process's times into this process's. Working it out afresh from each packet's age would add that
+/// packet's time in the pipe to its capture time, and so to its RTP timestamp, which has to follow
+/// the encoder's sample count: the browser takes a step of 490 samples after 10 ms of sound for a
+/// gap. So the first packet's offset is kept, and changed only when a packet shows that it was too
+/// late by over [`Self::SLACK`]: that one had been held up.
+#[derive(Debug, Default)]
+struct SampleClock {
+    /// This process's clock less the media process's, in microseconds.
+    offset: Option<i64>,
+}
+
+impl SampleClock {
+    const SLACK: i64 = 5_000;
+
+    /// `capture_us` on this process's clock, where it looks like `local` from the packet's age.
+    fn local(&mut self, capture_us: u64, local: u64) -> u64 {
+        let seen = local as i64 - capture_us as i64;
+        let offset = match self.offset {
+            Some(kept) if seen >= kept - Self::SLACK => kept,
+            _ => *self.offset.insert(seen),
+        };
+        (capture_us as i64 + offset).max(0) as u64
+    }
+}
+
 /// The time that was `age` ago, on this process's clock.
 fn ago(age: u64) -> u64 {
     mono_now().saturating_sub(age)
@@ -488,6 +520,7 @@ pub async fn serve_network_with(
     });
 
     let mut transitions = 0u64;
+    let mut audio_clock = SampleClock::default();
     let mut reporter = StateReporter::new();
     let report_state = |reporter: &mut StateReporter, paced: bool| {
         let connected = transport.is_connected();
@@ -531,11 +564,12 @@ pub async fn serve_network_with(
                             data: payload.into(),
                         });
                     }
-                    Up::Audio { sequence, capture_age_us, sample_rate, channels } => {
+                    Up::Audio { sequence, capture_age_us, capture_us, sample_rate, channels } => {
+                        let local = ago(capture_age_us);
                         transport.send_audio(AudioPacket {
                             direction: AudioDirection::Playback,
                             sequence,
-                            capture_time: ago(capture_age_us),
+                            capture_time: capture_us.map_or(local, |t| audio_clock.local(t, local)),
                             sample_rate,
                             channels,
                             data: payload.into(),
@@ -825,6 +859,7 @@ pub async fn serve_media(
                     &Up::Audio {
                         sequence: p.sequence,
                         capture_age_us: age(p.capture_time),
+                        capture_us: Some(p.capture_time),
                         sample_rate: p.sample_rate,
                         channels: p.channels,
                     },
@@ -939,6 +974,43 @@ mod tests {
         };
         assert!(!stats.redundant_audio);
         assert_eq!(stats.bytes_tx, 7);
+    }
+
+    #[test]
+    fn audio_keeps_its_sample_clock_across_the_bridge() {
+        // The media process's clock is 7 s behind; packets spend 60 us to 3 ms in the pipe.
+        const APART: u64 = 7_000_000;
+        let mut clock = SampleClock::default();
+        let transit = [260, 60, 900, 3000, 75, 60, 2000];
+        // Two 10 ms steps, a DTX gap, then 10 ms steps again.
+        let captured = [0, 10_000, 20_000, 420_000, 430_000, 440_000, 450_000].map(|t| 50_000 + t);
+        let local: Vec<_> = captured
+            .iter()
+            .zip(transit)
+            .map(|(&t, transit)| clock.local(t, t + APART + transit))
+            .collect();
+        for (l, c) in local.windows(2).zip(captured.windows(2)) {
+            assert_eq!(l[1] - l[0], c[1] - c[0]);
+        }
+        assert_eq!(local[0], captured[0] + APART + 260);
+    }
+
+    #[test]
+    fn a_first_audio_packet_held_up_does_not_set_the_clock_for_good() {
+        let mut clock = SampleClock::default();
+        assert_eq!(clock.local(1_000, 501_000), 501_000);
+        assert_eq!(clock.local(11_000, 411_100), 411_100);
+        assert_eq!(clock.local(21_000, 421_900), 421_100);
+    }
+
+    #[test]
+    fn audio_from_an_older_build_has_no_capture_time_of_its_own() {
+        let old =
+            r#"{"Audio":{"sequence":1,"capture_age_us":20,"sample_rate":48000,"channels":2}}"#;
+        let Up::Audio { capture_us, .. } = serde_json::from_str(old).unwrap() else {
+            panic!("not Audio");
+        };
+        assert_eq!(capture_us, None);
     }
 
     #[test]

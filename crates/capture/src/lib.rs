@@ -1,4 +1,20 @@
 //! Display capture and hardware video encode for the host.
+//!
+//! # Time to first frame (GOAL-50 lever L1)
+//!
+//! Opening a pipeline used to start with the hardware-encoder probe: a D3D11 device and an NVENC
+//! session per GPU, about 170 ms on an RTX 3080, paid by the first connection inside its time to
+//! first frame. [`warm_encoders`] now runs that probe once when the host starts, on a thread of its
+//! own, and every later open reuses it. The result is only thrown away when it can be stale: a
+//! pipeline opened on a GPU the probe never saw (a new GPU, or a driver update or reset, both of
+//! which give the adapter a new LUID), or an open where no encoder started. The probe also no
+//! longer opens the same GPU more than once when DXGI lists it several times.
+//!
+//! **Measurement switch:** `WS_G50_TTFF=old` (read once, see [`ttff_old`]) restores the previous
+//! behaviour exactly: the probe runs on first use, inside the first pipeline open, is never
+//! re-run, and probes every adapter DXGI lists. It exists so one binary can run both arms of a
+//! paired comparison (GOAL-50 G-D14); the host reads the same switch for its own part of the
+//! lever.
 
 #[cfg_attr(not(windows), allow(dead_code))]
 mod bitstream;
@@ -61,20 +77,152 @@ pub enum CaptureError {
 
 pub type Result<T> = std::result::Result<T, CaptureError>;
 
-/// The hardware encoders on this PC, probed once per process. Empty when none were found or the
-/// platform has no probe.
-pub fn encoders() -> &'static [caps::EncoderInfo] {
-    static PROBED: std::sync::OnceLock<Vec<caps::EncoderInfo>> = std::sync::OnceLock::new();
-    PROBED.get_or_init(|| {
-        #[cfg(any(windows, target_os = "linux"))]
-        {
-            platform::probe_encoders()
-        }
-        #[cfg(not(any(windows, target_os = "linux")))]
-        {
-            Vec::new()
-        }
+/// Whether `WS_G50_TTFF=old` asked for the time-to-first-frame behaviour from before GOAL-50
+/// lever L1 (see the crate docs). Read once per process, so both arms of a paired run are set by
+/// the environment the host starts with.
+pub fn ttff_old() -> bool {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OLD.get_or_init(|| {
+        let old = is_old(std::env::var("WS_G50_TTFF").ok().as_deref());
+        ws_diag::diag!("g50_switch", "name=WS_G50_TTFF old={old}");
+        old
     })
+}
+
+/// Whether a measurement switch's value selects the old arm.
+fn is_old(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("old"))
+}
+
+/// One probe's result.
+struct Probed {
+    found: &'static [caps::EncoderInfo],
+    /// Every GPU the probe looked at, by adapter LUID (Windows; empty elsewhere).
+    adapters: Vec<u64>,
+}
+
+/// The last probe's result; `None` before the first probe and after [`forget_encoders`].
+///
+/// A mutex rather than a `OnceLock` so a stale result can be replaced. Probing happens with the
+/// lock held, so a pipeline opening while [`warm_encoders`] is still probing waits for that probe
+/// instead of starting a second one. Each result is leaked to keep [`encoders`]' `'static`
+/// signature: a probe runs once per process plus once per stale result, so that is a few small
+/// vectors over the host's life.
+struct EncoderCache(std::sync::Mutex<Option<Probed>>);
+
+impl EncoderCache {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+
+    /// The cached result, probing with `probe` first when there is none or when `stale` (with the
+    /// new behaviour only) names a reason the cached one can't be trusted.
+    fn get(
+        &self,
+        old: bool,
+        stale: impl FnOnce(&Probed) -> Option<&'static str>,
+        probe: impl FnOnce() -> (Vec<caps::EncoderInfo>, Vec<u64>),
+    ) -> &'static [caps::EncoderInfo] {
+        let mut cached = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(probed) = cached.as_ref() {
+            match stale(probed).filter(|_| !old) {
+                None => return probed.found,
+                Some(why) => {
+                    tracing::debug!("encoder probe result is stale ({why}); probing again");
+                    ws_diag::diag!("encoder_probe_stale", "why={why}");
+                }
+            }
+        }
+        let started = std::time::Instant::now();
+        let (found, adapters) = probe();
+        let found: &'static [caps::EncoderInfo] = Box::leak(found.into_boxed_slice());
+        ws_diag::diag!(
+            "encoder_probe",
+            "ms={:.2} found={} adapters={} thread={}",
+            started.elapsed().as_secs_f64() * 1000.0,
+            found.len(),
+            adapters.len(),
+            std::thread::current().name().unwrap_or("?")
+        );
+        *cached = Some(Probed { found, adapters });
+        found
+    }
+
+    /// Drops the cached result, unless `old`.
+    fn forget(&self, old: bool, why: &str) {
+        if old {
+            return;
+        }
+        let mut cached = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if cached.take().is_some() {
+            tracing::debug!("encoder probe result is stale ({why}); probing again on next use");
+            ws_diag::diag!("encoder_probe_stale", "why={why}");
+        }
+    }
+}
+
+static ENCODERS: EncoderCache = EncoderCache::new();
+
+/// Probes this platform's encoders, and lists the adapters it looked at.
+fn probe_platform() -> (Vec<caps::EncoderInfo>, Vec<u64>) {
+    #[cfg(windows)]
+    {
+        win::probe_encoders()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        (linux::probe_encoders(), Vec::new())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        (Vec::new(), Vec::new())
+    }
+}
+
+/// The hardware encoders on this PC. The first call probes them, and later calls reuse that result
+/// until it is found stale (see the crate docs). Empty when none were found or the platform has no
+/// probe.
+pub fn encoders() -> &'static [caps::EncoderInfo] {
+    ENCODERS.get(ttff_old(), |_| None, probe_platform)
+}
+
+/// [`encoders`], probing again first if the last probe never saw the GPU with LUID `adapter`: that
+/// GPU is new, or its driver was updated or reset since.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn encoders_on(adapter: u64) -> &'static [caps::EncoderInfo] {
+    ENCODERS.get(
+        ttff_old(),
+        |p| (!p.adapters.contains(&adapter)).then_some("new_adapter"),
+        probe_platform,
+    )
+}
+
+/// Marks the probe's result stale, so the next [`encoders`] call probes again. Does nothing with
+/// `WS_G50_TTFF=old`, which never re-probes.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn forget_encoders(why: &str) {
+    ENCODERS.forget(ttff_old(), why);
+}
+
+/// Probes the hardware encoders on a thread of its own, so the first connection finds the result
+/// ready instead of paying for the probe inside its time to first frame. Call once when the host
+/// starts. Does nothing with `WS_G50_TTFF=old`, which probes on first use.
+///
+/// The probe opens a D3D11 device and an NVENC session per GPU only long enough to read their
+/// capabilities: nothing is captured or encoded, so this stays inside the rule that capture and
+/// encode wait for a paired browser.
+pub fn warm_encoders() {
+    if ttff_old() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("ws-encoder-warm".into())
+        .spawn(|| {
+            encoders();
+        });
+    if let Err(e) = spawned {
+        tracing::debug!("encoder probe thread: {e}; probing on first use");
+    }
 }
 
 /// Lists every display the host can capture.
@@ -344,5 +492,95 @@ mod tests {
         assert!(validate(&c).is_ok());
         c.width = 1921;
         assert!(validate(&c).is_err());
+    }
+
+    #[test]
+    fn only_old_selects_the_old_arm() {
+        assert!(is_old(Some("old")));
+        assert!(is_old(Some(" OLD ")));
+        assert!(!is_old(None));
+        assert!(!is_old(Some("")));
+        assert!(!is_old(Some("new")));
+        assert!(!is_old(Some("0")));
+    }
+
+    fn info(adapter: &str) -> caps::EncoderInfo {
+        caps::EncoderInfo {
+            backend: caps::EncoderBackend::Nvenc,
+            adapter: adapter.into(),
+            codecs: Vec::new(),
+        }
+    }
+
+    /// A probe that counts its runs and reports `adapters`.
+    fn prober(
+        runs: &std::cell::Cell<u32>,
+        adapters: &[u64],
+    ) -> impl FnOnce() -> (Vec<caps::EncoderInfo>, Vec<u64>) {
+        let adapters = adapters.to_vec();
+        move || {
+            runs.set(runs.get() + 1);
+            (vec![info(&format!("probe {}", runs.get()))], adapters)
+        }
+    }
+
+    fn unseen(adapter: u64) -> impl FnOnce(&Probed) -> Option<&'static str> {
+        move |p| (!p.adapters.contains(&adapter)).then_some("new_adapter")
+    }
+
+    #[test]
+    fn the_probe_runs_once_and_again_only_when_stale() {
+        let cache = EncoderCache::new();
+        let runs = std::cell::Cell::new(0);
+        assert_eq!(
+            cache.get(false, |_| None, prober(&runs, &[7]))[0].adapter,
+            "probe 1"
+        );
+        // Reused, whoever asks and for a GPU it saw.
+        assert_eq!(
+            cache.get(false, |_| None, prober(&runs, &[7]))[0].adapter,
+            "probe 1"
+        );
+        assert_eq!(
+            cache.get(false, unseen(7), prober(&runs, &[7]))[0].adapter,
+            "probe 1"
+        );
+        assert_eq!(runs.get(), 1);
+        // A GPU the probe never saw (new, or its driver was reset) probes again.
+        assert_eq!(
+            cache.get(false, unseen(9), prober(&runs, &[9]))[0].adapter,
+            "probe 2"
+        );
+        assert_eq!(
+            cache.get(false, unseen(9), prober(&runs, &[9]))[0].adapter,
+            "probe 2"
+        );
+        // So does a failed open.
+        cache.forget(false, "open_failed");
+        assert_eq!(
+            cache.get(false, |_| None, prober(&runs, &[9]))[0].adapter,
+            "probe 3"
+        );
+        assert_eq!(runs.get(), 3);
+    }
+
+    #[test]
+    fn the_old_arm_probes_once_per_process_and_never_again() {
+        let cache = EncoderCache::new();
+        let runs = std::cell::Cell::new(0);
+        assert_eq!(
+            cache.get(true, unseen(9), prober(&runs, &[7]))[0].adapter,
+            "probe 1"
+        );
+        assert_eq!(
+            cache.get(true, unseen(9), prober(&runs, &[7]))[0].adapter,
+            "probe 1"
+        );
+        cache.forget(true, "open_failed");
+        assert_eq!(
+            cache.get(true, |_| None, prober(&runs, &[7]))[0].adapter,
+            "probe 1"
+        );
+        assert_eq!(runs.get(), 1);
     }
 }

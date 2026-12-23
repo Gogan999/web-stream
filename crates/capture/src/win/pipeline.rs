@@ -1,4 +1,8 @@
 //! The capture thread: duplicate -> convert -> queue for encoding, newest image wins.
+//!
+//! Opening logs each step to the diagnostic log as an `open_step` line (`step=` find, device,
+//! converter, probe, encoder, duplication, done; `ms=` the step, `total_ms=` since the open
+//! began), so a slow time to first frame can be split into its parts (GOAL-50 A8).
 
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
@@ -32,13 +36,15 @@ pub(crate) fn start(
     frames: mpsc::Sender<EncodedFrame>,
     backlog: SendBacklog,
 ) -> Result<PipelineHandle> {
+    let mut steps = OpenSteps::new("start");
     init_process();
     let _ = mono_now();
     PipelineHandle::spawn(move |cmd_rx, ready_tx| {
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
         super::enter_mmcss();
         ws_desktop::follow_input_desktop();
-        let mut session = match Session::open(display, config, max, frames, backlog) {
+        steps.step("thread", "");
+        let mut session = match Session::open(display, config, max, frames, backlog, &mut steps) {
             Ok(s) => {
                 let _ = ready_tx.send(Ok(()));
                 s
@@ -52,6 +58,40 @@ pub(crate) fn start(
             tracing::error!("capture pipeline stopped: {e}");
         }
     })
+}
+
+/// Times the steps of opening a pipeline, for the diagnostic log.
+struct OpenSteps {
+    /// Why the pipeline is opening: `start`, or `rebuild` when the encoder is rebuilt (after an
+    /// error, a resize it could not do in place, or a switch to a display on another GPU).
+    why: &'static str,
+    started: Instant,
+    last: Instant,
+}
+
+impl OpenSteps {
+    fn new(why: &'static str) -> Self {
+        let now = Instant::now();
+        Self {
+            why,
+            started: now,
+            last: now,
+        }
+    }
+
+    /// Logs the step that just finished; `extra` is appended as more `key=value` fields.
+    fn step(&mut self, step: &str, extra: &str) {
+        let now = Instant::now();
+        diag!(
+            "open_step",
+            "step={step} ms={:.2} total_ms={:.2} why={}{}{extra}",
+            (now - self.last).as_secs_f64() * 1000.0,
+            (now - self.started).as_secs_f64() * 1000.0,
+            self.why,
+            if extra.is_empty() { "" } else { " " }
+        );
+        self.last = now;
+    }
 }
 
 /// GPU objects for one adapter.
@@ -69,11 +109,16 @@ impl Encode {
         max: (u32, u32),
         frames: &mpsc::Sender<EncodedFrame>,
         reports: &std_mpsc::Sender<Report>,
+        steps: &mut OpenSteps,
     ) -> Result<Self> {
         let gpu = Gpu::new(&output.adapter)?;
+        steps.step("device", "");
         let converter = Converter::new(&gpu, config.width, config.height, config.fps)?;
+        steps.step("converter", "");
+        let encoders = crate::encoders_on(super::luid_key(output.adapter_luid));
+        steps.step("probe", "");
         let backends = crate::caps::backends_on(
-            crate::encoders(),
+            encoders,
             &output.adapter_name,
             config.codec,
             config.width,
@@ -90,6 +135,10 @@ impl Encode {
             let on_output = deliver(frames.clone(), reports.clone());
             match Encoder::open(backend, &gpu, config, max, on_output) {
                 Ok(encoder) => {
+                    steps.step(
+                        "encoder",
+                        &format!("backend={}", backend.name().replace(' ', "_")),
+                    );
                     return Ok(Self {
                         encoder,
                         converter,
@@ -103,6 +152,12 @@ impl Encode {
                     errors.push(format!("{}: {e}", backend.name()));
                 }
             }
+        }
+        if !errors.is_empty() {
+            // An encoder was tried and none started: the probe may be out of date (a driver
+            // update, or a GPU that was not ready when it ran), so the next open probes again. An
+            // empty list means the probe found nothing for this codec, which is no sign of that.
+            crate::forget_encoders("open_failed");
         }
         let message = if errors.is_empty() {
             format!(
@@ -159,12 +214,16 @@ impl Session {
         max: (u32, u32),
         frames: mpsc::Sender<EncodedFrame>,
         backlog: SendBacklog,
+        steps: &mut OpenSteps,
     ) -> Result<Self> {
         let output = display::find(id)?;
+        steps.step("find", "");
         let max = (max.0.max(config.width), max.1.max(config.height));
         let (reports_tx, reports) = std_mpsc::channel();
-        let enc = Encode::open(&output, &config, max, &frames, &reports_tx)?;
+        let enc = Encode::open(&output, &config, max, &frames, &reports_tx, steps)?;
         let dup = Duplicator::new(&output.output, &enc.gpu)?;
+        steps.step("duplication", "");
+        steps.step("done", &format!("display={}", id.0));
         tracing::info!(display = id.0, name = %output.info.name, "capturing");
         Ok(Self {
             dup: Some(dup),
@@ -430,14 +489,18 @@ impl Session {
     fn switch_to(&mut self, id: DisplayId, rebuild: bool) -> Result<()> {
         let output = display::find(id)?;
         if rebuild || !same_luid(output.adapter_luid, self.enc.luid) {
+            let mut steps = OpenSteps::new("rebuild");
             let enc = Encode::open(
                 &output,
                 &self.config,
                 self.max,
                 &self.frames,
                 &self.reports_tx,
+                &mut steps,
             )?;
             let dup = Duplicator::new(&output.output, &enc.gpu)?;
+            steps.step("duplication", "");
+            steps.step("done", &format!("display={}", id.0));
             self.dup = None;
             self.enc = enc;
             self.dup = Some(dup);

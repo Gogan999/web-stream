@@ -322,6 +322,13 @@ impl Host {
         }
     }
 
+    /// Makes [`Host::is_active`] true without a host.
+    #[cfg(all(test, windows))]
+    pub fn fake_thread(&self) {
+        *self.shared.thread.lock().expect("host thread lock") =
+            Some(std::thread::spawn(std::thread::park));
+    }
+
     /// Starts the host unless one is still running.
     pub fn start(&self, opts: ServeOptions) {
         self.spawn(false, move |host, commands| host.run(opts, commands));

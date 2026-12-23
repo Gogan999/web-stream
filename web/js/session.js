@@ -54,8 +54,9 @@ export class Session extends EventTarget {
     this.micTrack = null;
   }
 
-  status(text, state) {
-    this.dispatchEvent(new CustomEvent('status', { detail: { text, state } }));
+  // `code` tells the page which failure or retry this is, for wording of its own.
+  status(text, state, code = null) {
+    this.dispatchEvent(new CustomEvent('status', { detail: { text, state, code } }));
   }
 
   async start() {
@@ -70,10 +71,11 @@ export class Session extends EventTarget {
     signal.addEventListener('close', (e) => {
       if (this.closed || signal !== this.signal || this.handedOff) return;
       if (this.pc?.connectionState === 'connected') return;
-      this.fail(e.detail?.code === 1006 && !this.pc ? 'Could not reach host (or not paired)' : 'Signaling closed');
+      const refused = e.detail?.code === 1006 && !this.pc;
+      this.fail(refused ? 'Could not reach host' : 'Signaling closed', refused ? 'unreachable' : 'signaling');
     });
     signal.addEventListener('message', (e) => {
-      if (signal === this.signal) this.onSignal(e.detail).catch((err) => this.fail(err.message));
+      if (signal === this.signal) this.onSignal(e.detail).catch((err) => this.fail(err.message, 'error'));
     });
     await signal.open();
     this.handedOff = false;
@@ -97,10 +99,10 @@ export class Session extends EventTarget {
         await this.answer(msg.sdp);
         break;
       case 'error':
-        this.status(`Host error: ${msg.message || msg.code}`, 'failed');
+        this.status(`Host error: ${msg.message || msg.code}`, 'failed', 'host-error');
         break;
       case 'bye':
-        this.fail(BYE_TEXT[msg.reason] || `Disconnected: ${msg.reason}`);
+        this.fail(BYE_TEXT[msg.reason] || `Disconnected: ${msg.reason}`, `bye:${msg.reason}`);
         break;
     }
   }
@@ -142,9 +144,13 @@ export class Session extends EventTarget {
       if (s === 'connected') {
         this.restarts = 0;
         this.maybeHandOff();
-        this.isRelayed().then((r) => this.status(r ? 'Connected (TCP fallback, degraded)' : 'Connected', 'connected'));
+        this.isRelayed().then((r) => {
+          // The route check must not overwrite a drop that happened while it ran.
+          if (pc !== this.pc || pc.connectionState !== 'connected') return;
+          this.status(r ? 'Connected (TCP fallback, degraded)' : 'Connected', 'connected');
+        });
       } else if (s === 'failed') this.restart();
-      else if (s === 'disconnected') this.status('Connection interrupted…', 'connecting');
+      else if (s === 'disconnected') this.status('Connection interrupted…', 'connecting', 'interrupted');
     };
 
     await pc.setRemoteDescription({ type: 'offer', sdp });
@@ -171,11 +177,11 @@ export class Session extends EventTarget {
   restart() {
     if (this.closed) return;
     if (this.restarts >= 3 || (!this.handedOff && !this.signal?.isOpen)) {
-      this.fail('Connection failed');
+      this.fail('Connection failed', 'lost');
       return;
     }
     this.restarts++;
-    this.status('Connection lost, retrying…', 'connecting');
+    this.status('Connection lost, retrying…', 'connecting', 'reconnecting');
     if (!this.handedOff) {
       this.signal.send({ type: 'restart' });
       return;
@@ -193,7 +199,7 @@ export class Session extends EventTarget {
         let msg;
         try { msg = JSON.parse(e.data); } catch { return; }
         if (!msg || typeof msg.type !== 'string') return;
-        if (msg.type === 'bye') this.fail(BYE_TEXT[msg.reason] || `Disconnected: ${msg.reason}`);
+        if (msg.type === 'bye') this.fail(BYE_TEXT[msg.reason] || `Disconnected: ${msg.reason}`, `bye:${msg.reason}`);
         else this.dispatchEvent(new CustomEvent('control', { detail: msg }));
       };
       const opened = () => {
@@ -254,10 +260,10 @@ export class Session extends EventTarget {
     return false;
   }
 
-  fail(text) {
+  fail(text, code = 'error') {
     if (this.closed) return;
     this.close();
-    this.status(text, 'failed');
+    this.status(text, 'failed', code);
   }
 
   closePeer() {

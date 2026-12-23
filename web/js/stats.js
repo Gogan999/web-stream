@@ -2,7 +2,6 @@
 // timing from requestVideoFrameCallback.
 import { lossLevel, rttLevel, bitrateReduced, decodeSlow, encodeSlow, decodeLimitMs, encodeLimitMs } from './health.js';
 
-// Pull the fields we need out of an RTCStatsReport.
 export function snapshot(report, now) {
   const snap = { t: now, video: null, pair: null, codec: null, audio: null };
   for (const s of report.values()) {

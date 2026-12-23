@@ -24,6 +24,7 @@ pub mod split;
 mod tunnel;
 pub mod update;
 mod uploads;
+pub mod wake;
 
 /// For test hosts: game audio becomes a beep every second and the browser mic plays into a level
 /// meter (`ws_audio::synthetic`).

@@ -78,7 +78,7 @@ impl Remote {
                         let _ = reply.send(Err(Error::Negotiation(NEGOTIATION_ELSEWHERE.into())));
                     }
                     // Signaling's, in the other process.
-                    Cmd::Candidate(_) | Cmd::Close => {}
+                    Cmd::Candidate(_) | Cmd::Close | Cmd::ForceRedundancy(_) => {}
                     Cmd::MaxBitrate(bps) => return Some(RemoteCmd::MaxBitrate(bps)),
                     Cmd::VideoSink(lane, set) => return Some(RemoteCmd::VideoSink(lane, set)),
                     Cmd::Data { channel, binary, data, reply } => {

@@ -82,7 +82,7 @@ impl Default for Settings {
             quality: "balanced".into(),
             game_audio: true,
             audio_device: String::new(),
-            audio_kbps: 128,
+            audio_kbps: 192,
             audio_frame_ms: 10,
             mic: true,
             mic_device: "auto".into(),

@@ -1,0 +1,143 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { counterDelta, cutWindow, hostCounters, num, parseFields, parseLine, parseLog, parseStruct, restartIdrs } from '../hardware/diaglog.mjs';
+
+// A few seconds of a host's WS_DIAG log, in the formats crates/ writes. The window under test is
+// [2000, 4000): the lines at 1000 and 4000 are outside it.
+const LOG = [
+  '1000 10.000 streaming display=2 config=VideoConfig { codec: H264, width: 1920, height: 1080, fps: 60 }',
+  '1000 10.100 frame idx=0 idr=true intra=false repair=false why=start_or_handoff_drop repeat=false bytes=90000 held_ms=0.10 enc_ms=4.00 kbps=20000 out=sent',
+  '1500 10.500 video_egress nacks=4 plis=1 firs=0 packets=100 bytes=100000 loss=None rtt_ms=Some(0)',
+  '1500 10.501 transport_stats rtt_ms=Some(2) loss=Some(0.0) bwe=Some(9000000) bytes_tx=78 trouble=Trouble { browser_keyframe_requests: 5, late_frames: 5, lost_frames: 0, send_drops: 0, recovered: 0 }',
+  '',
+  'not a diag line',
+  '2000 11.000 frame idx=60 idr=false intra=false repair=false why=- repeat=false bytes=17015 held_ms=0.29 enc_ms=3.65 kbps=4000 out=sent pre_ms=0.00',
+  '2100 11.100 frame idx=61 idr=true intra=false repair=false why=requested repeat=false bytes=60000 held_ms=0.20 enc_ms=5.00 kbps=4000 out=sent',
+  '2200 11.200 frame idx=62 idr=false intra=false repair=true why=- repeat=true bytes=900 held_ms=0.20 enc_ms=1.00 kbps=3000 out=full',
+  '2300 11.300 send lane=0 idx=61 key=true repair=false bytes=60000 result=Sent since_enc_ms=0.07 batch=1 pacer_age_ms=12.50 pacer_bytes=0 pacer_pkts=0',
+  '2400 11.400 late_drop lane=0 idx=63 backlog_ms=180.25',
+  '2450 11.450 hold start backlog_ms=25.00',
+  '2550 11.550 hold end caught_up after_ms=100.00 backlog_ms=10.00',
+  '2600 11.600 keyframe_needed lane=0 cause=browser suppressed=false',
+  '2600 11.601 browser_keyframe_request lane=0 kind=Pli',
+  '2700 11.700 media_event keyframe_needed lane=0',
+  '- - diag_dropped lines=3',
+  '2800 11.800 capture_resize size=1440x808 in_place=true ms=3.10',
+  '2810 11.810 frame idx=0 idr=true intra=false repair=false why=start_or_handoff_drop repeat=false bytes=50000 kbps=4000 out=sent',
+  '3000 12.000 video_egress nacks=10 plis=2 firs=1 packets=300 bytes=300000 loss=Some(0.02) rtt_ms=Some(20)',
+  '3000 12.001 transport_stats rtt_ms=Some(21) loss=Some(0.03) bwe=Some(4000000) bytes_tx=500 trouble=Trouble { browser_keyframe_requests: 1, late_frames: 1, lost_frames: 0, send_drops: 0, recovered: 2 }',
+  '3500 12.500 transport_stats rtt_ms=Some(22) loss=None bwe=Some(3000000) bytes_tx=600 trouble=Trouble { browser_keyframe_requests: 0, late_frames: 0, lost_frames: 1, send_drops: 0, recovered: 0 }',
+  '4000 13.000 video_egress nacks=50 plis=9 firs=9 packets=900 bytes=900000 loss=None rtt_ms=None',
+  '4000 13.001 late_drop lane=0 idx=99 backlog_ms=200.00',
+].join('\r\n');
+
+test('parses a line: time, kind, key=value fields, bare words, Some/None', () => {
+  const e = parseLine('2300 11.300 send lane=0 idx=61 key=true result=Sent pacer_age_ms=12.50');
+  assert.equal(e.wall, 2300);
+  assert.equal(e.mono, 11.3);
+  assert.equal(e.kind, 'send');
+  assert.equal(e.f.idx, '61');
+  assert.equal(e.f.result, 'Sent');
+  assert.equal(e.f._, undefined);
+
+  assert.equal(parseLine('2450 11.450 hold start backlog_ms=25.00').f._, 'start');
+  assert.equal(parseLine(''), null);
+  assert.equal(parseLine('garbage here'), null);
+  assert.equal(parseLine('- - diag_dropped lines=3').wall, null);
+
+  // A Some(...) value is kept whole; a struct's inner "key: value" pairs are not fields.
+  const f = parseFields('rtt_ms=Some(2) loss=None bwe=Some(9000000) trouble=Trouble { late_frames: 5 } kind=Pli');
+  assert.equal(f.rtt_ms, 'Some(2)');
+  assert.equal(f.trouble, 'Trouble');
+  assert.equal(f.late_frames, undefined);
+  assert.equal(f.kind, 'Pli');
+  assert.equal(num(f.rtt_ms), 2);
+  assert.equal(num(f.loss), null);
+  assert.equal(num('Some(0.02)'), 0.02);
+  assert.equal(num('-'), null);
+  assert.equal(num(undefined), null);
+  assert.deepEqual(parseStruct('trouble=Trouble { browser_keyframe_requests: 1, late_frames: 2 }', 'Trouble'), { browser_keyframe_requests: 1, late_frames: 2 });
+  assert.equal(parseStruct('no struct', 'Trouble'), null);
+});
+
+test('reads a log with CRLF, skips foreign lines, and gives diag_dropped the previous time', () => {
+  const entries = parseLog(LOG);
+  assert.equal(entries.length, 22);
+  const dropped = entries.find((e) => e.kind === 'diag_dropped');
+  assert.equal(dropped.wall, 2700);
+  assert.equal(dropped.f.lines, '3');
+});
+
+test('cuts the window: from inclusive, to exclusive', () => {
+  const w = cutWindow(parseLog(LOG), 2000, 4000);
+  assert.equal(w[0].wall, 2000);
+  assert.ok(w.every((e) => e.wall >= 2000 && e.wall < 4000));
+  assert.equal(w.length, 16);
+});
+
+test('a cumulative counter grows from its last value before the window', () => {
+  const entries = parseLog(LOG);
+  assert.equal(counterDelta(entries, 2000, 4000, 'video_egress', 'nacks'), 6); // 4 -> 10; the 50 at 4000 is outside
+  assert.equal(counterDelta(entries, 2000, 4000, 'video_egress', 'plis'), 1);
+  // From the last value before the window (4 at 1500) to the last inside it (50 at 4000).
+  assert.equal(counterDelta(entries, 2500, 4001, 'video_egress', 'nacks'), 46);
+  // Starting inside the window: counted from its first value there.
+  assert.equal(counterDelta(parseLog('5 0 video_egress nacks=7\n6 0 video_egress nacks=9'), 0, 10, 'video_egress', 'nacks'), 2);
+  // A restart (a lower value) counts from 0 instead of going negative.
+  const restart = parseLog('1 0 video_egress nacks=10\n2 0 video_egress nacks=3\n3 0 video_egress nacks=5');
+  assert.equal(counterDelta(restart, 0, 10, 'video_egress', 'nacks'), 5);
+  assert.equal(counterDelta(entries, 2000, 4000, 'nothing', 'nacks'), null);
+});
+
+test('an IDR after a stream start counts as a restart only when the start is in front of it', () => {
+  const entries = parseLog(LOG);
+  // The stream's first IDR at 1000 follows its streaming line; outside [2000, 4000) it is not counted.
+  assert.equal(restartIdrs(entries, 0, 2000), 1);
+  assert.equal(restartIdrs(entries, 0, 4000), 2);
+});
+
+test('host counters for the window', () => {
+  const c = hostCounters(parseLog(LOG), 2000, 4000);
+  assert.equal(c.frames.total, 4);
+  assert.equal(c.frames.encoded, 3);
+  assert.equal(c.frames.outFull, 1);
+  assert.equal(c.frames.repeats, 1);
+  assert.equal(c.frames.idr, 2);
+  assert.deepEqual(c.frames.idrByWhy, { requested: 1, start_or_handoff_drop: 1 });
+  // The IDR right after the resize starts the new size; the requested one is the recovery.
+  assert.equal(c.frames.idrRestart, 1);
+  assert.equal(c.frames.idrRecovery, 1);
+  assert.equal(c.frames.repair, 1);
+  assert.equal(c.frames.kbpsP50, 4000);
+  assert.equal(c.lateDrops, 1);
+  assert.deepEqual(c.holds, { starts: 1, ends: 1, endedBy: { caught_up: 1 }, ms: 100, maxMs: 100 });
+  assert.deepEqual(c.keyframeNeeded, { browser: 1 });
+  assert.deepEqual(c.browserKeyframeRequests, { Pli: 1 });
+  assert.deepEqual(c.mediaEvents, { keyframe_needed: 1 });
+  assert.equal(c.diagDropped, 3);
+  // Trouble is reset at every report: the window's count is the sum of the reports inside it.
+  assert.deepEqual(c.trouble, { browser_keyframe_requests: 1, late_frames: 1, lost_frames: 1, send_drops: 0, recovered: 2 });
+  assert.deepEqual(c.egress, { nacks: 6, plis: 1, firs: 1, packets: 200, bytes: 200000 });
+  assert.deepEqual(c.bweKbps, { n: 2, min: 3000, p50: 3000 });
+  assert.equal(c.rttMs.p50, 21);
+  assert.equal(c.pacerAgeMs.p99, 12.5);
+  assert.deepEqual(c.sendResults, { Sent: 1 });
+  assert.deepEqual(c.captureResizes, ['1440x808']);
+  assert.equal(c.dxgiLost, 0);
+  assert.equal(c.captureErrors, 0);
+});
+
+// soak.mjs marks a run invalid when capture broke in its window, so these two must be counted
+// inside it only. dxgi_lost has no fields: crates/capture writes it with an empty message.
+test('capture breaks are counted inside the window only', () => {
+  const log = [
+    '1000 1.000 dxgi_lost ',
+    '2000 2.000 dxgi_lost ',
+    '2500 2.500 dxgi_lost',
+    '3000 3.000 capture_error rebuilding error=encoder lost the device',
+    '4000 4.000 capture_error rebuilding error=again',
+  ].join('\n');
+  const c = hostCounters(parseLog(log), 2000, 4000);
+  assert.equal(c.dxgiLost, 2);
+  assert.equal(c.captureErrors, 1);
+});

@@ -14,6 +14,7 @@ use str0m::rtp::Extension;
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 use ws_proto::{AudioPacket, EncodedFrame, VideoCodec, channels};
 
+use crate::redundancy::Redundancy;
 use crate::{Error, TransportConfig, TransportEvent, TransportStats};
 
 /// RTP header extension id for playout-delay.
@@ -24,6 +25,8 @@ const FILE_MAX_BUFFERED: usize = 64 * 1024;
 const KEYFRAME_DRAIN_MAX: Duration = Duration::from_millis(250);
 /// Timeouts due within this are run at once rather than slept for (see [`Session::poll`]).
 const TIMER_SLACK: Duration = Duration::from_millis(1);
+/// The longest Opus frame str0m keeps whole under RED.
+const MAX_RED_PRIMARY: usize = 1119;
 /// Most timeouts [`Session::poll`] runs early before it returns.
 const MAX_EARLY_TIMEOUTS: usize = 256;
 /// When the file channel drains below this, [`TransportEvent::ChannelLow`].
@@ -63,6 +66,11 @@ pub struct Session {
     video: [Mid; LANES],
     lanes: [LaneState; LANES],
     audio: Mid,
+    redundancy: Redundancy,
+    /// The receiver answered with RED.
+    red_negotiated: bool,
+    /// Overrides [`Redundancy`], for tests and measurements.
+    pub force_redundancy: Option<bool>,
     channels: HashMap<ChannelId, &'static str>,
     /// Media can flow: DTLS is up and ICE is not disconnected.
     connected: bool,
@@ -98,7 +106,8 @@ impl Session {
             .enable_h264(true)
             .enable_h265(true)
             .enable_av1(true)
-            .enable_opus(true, false)
+            // With RED, which only receivers that answer with it get; see [`Redundancy`].
+            .enable_opus(true, true)
             .set_extension(PLAYOUT_DELAY_EXT_ID, Extension::PlayoutDelay)
             .enable_bwe(Some(Bitrate::bps(config.initial_bitrate_bps)))
             .set_stats_interval(Some(Duration::from_secs(1)));
@@ -139,6 +148,9 @@ impl Session {
             pending: Some(pending),
             video,
             audio,
+            redundancy: Redundancy::default(),
+            red_negotiated: false,
+            force_redundancy: None,
             channels: chans,
             connected: false,
             dtls_up: false,
@@ -162,6 +174,12 @@ impl Session {
             .sdp_api()
             .accept_answer(pending, answer)
             .map_err(|e| Error::Negotiation(e.to_string()))?;
+        // str0m wraps as soon as RED is negotiated unless told not to.
+        self.rtc.direct_api().set_red_send(self.audio, false);
+        self.red_negotiated = self.rtc.writer(self.audio).is_some_and(|w| {
+            w.payload_params()
+                .any(|p| p.spec().codec == Codec::Opus && p.red().is_some())
+        });
         for mid in self.video {
             if let Some(tx) = self.rtc.direct_api().stream_tx_by_mid(mid, None) {
                 tx.set_rtx_cache(RTX_CACHE_PACKETS, self.max_resend_age, Some(0.15));
@@ -361,11 +379,22 @@ impl Session {
         self.lanes[lane].next_index
     }
 
+    /// Whether game audio goes out twice right now.
+    fn redundant_audio(&self) -> bool {
+        self.red_negotiated && self.force_redundancy.unwrap_or(self.redundancy.on())
+    }
+
     /// Whether it was handed to str0m.
     pub fn write_audio(&mut self, packet: &AudioPacket, now: Instant) -> bool {
         if !self.connected {
             return false;
         }
+        // Under RED str0m splits a frame one byte sooner; such a frame goes out once. It drops the
+        // second copy itself when the two do not fit together.
+        // The switch applies when str0m payloads the frame, so this relies on the driver draining
+        // after every write: two frames queued together would both get the later setting.
+        let wrap = self.redundant_audio() && packet.data.len() <= MAX_RED_PRIMARY;
+        self.rtc.direct_api().set_red_send(self.audio, wrap);
         let Some(writer) = self.rtc.writer(self.audio) else {
             return false;
         };
@@ -534,13 +563,23 @@ impl Session {
                 channels: d.params.spec().channels.unwrap_or(2),
                 data: bytes::Bytes::copy_from_slice(&d.data),
             }),
-            Event::PeerStats(s) => TransportEvent::Stats(TransportStats {
-                rtt: s.rtt,
-                egress_loss: s.egress_loss_fraction,
-                bwe: s.bwe_tx.map(|b| b.as_u64()),
-                bytes_tx: s.bytes_tx,
-                trouble: Default::default(),
-            }),
+            Event::PeerStats(s) => {
+                let bwe = s.bwe_tx.map(|b| b.as_u64());
+                let was = self.redundant_audio();
+                self.redundancy.update(s.egress_loss_fraction);
+                let on = self.redundant_audio();
+                if on != was {
+                    tracing::info!(on, loss = ?s.egress_loss_fraction, "redundant audio");
+                }
+                TransportEvent::Stats(TransportStats {
+                    rtt: s.rtt,
+                    egress_loss: s.egress_loss_fraction,
+                    bwe,
+                    bytes_tx: s.bytes_tx,
+                    trouble: Default::default(),
+                    redundant_audio: on,
+                })
+            }
             _ => return None,
         })
     }
@@ -645,6 +684,30 @@ mod tests {
             width: 1920,
             height: 1080,
             data: Default::default(),
+        }
+    }
+
+    #[test]
+    fn loss_doubles_the_audio_only_for_a_receiver_that_takes_red() {
+        for takes_red in [true, false] {
+            let now = Instant::now();
+            let address = "127.0.0.1:9".parse().unwrap();
+            let candidate = Candidate::host(address, "udp").unwrap();
+            let (mut session, offer) =
+                Session::offer(&TransportConfig::default(), &[candidate], now).unwrap();
+            let mut peer = RtcConfig::new()
+                .clear_codecs()
+                .enable_h264(true)
+                .enable_opus(true, takes_red)
+                .build(now);
+            let offer = str0m::change::SdpOffer::from_sdp_string(&offer).unwrap();
+            let answer = peer.sdp_api().accept_offer(offer).unwrap();
+            session.accept_answer(&answer.to_sdp_string()).unwrap();
+            assert!(!session.redundant_audio(), "nothing lost yet");
+            for _ in 0..20 {
+                session.redundancy.update(Some(0.2));
+            }
+            assert_eq!(session.redundant_audio(), takes_red);
         }
     }
 

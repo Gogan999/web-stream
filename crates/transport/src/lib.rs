@@ -1,6 +1,7 @@
 //! WebRTC transport between the host and the browser.
 
 mod net;
+mod redundancy;
 mod remote;
 mod session;
 mod timer;
@@ -114,6 +115,8 @@ pub struct TransportStats {
     pub bytes_tx: u64,
     /// What went wrong since the last stats.
     pub trouble: Trouble,
+    /// Game audio is going out twice: the loss calls for it and the receiver accepts RED.
+    pub redundant_audio: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -291,6 +294,8 @@ enum Cmd {
     /// End the run loop and the thread, whatever handles remain.
     Shutdown,
     MaxBitrate(u64),
+    /// See [`Transport::force_audio_redundancy`].
+    ForceRedundancy(Option<bool>),
     /// A video sink was set (true) or cleared, for the stream `lane`.
     VideoSink(u8, bool),
     Data {
@@ -558,6 +563,7 @@ impl Transport {
                         session: None,
                         shared: thread_shared,
                         last_estimate: None,
+                        force_redundancy: None,
                         audio_sent: (0, 0),
                     };
                     if ready_tx.send(Ok(())).is_err() {
@@ -791,6 +797,15 @@ impl Transport {
         }
     }
 
+    /// Sends game audio twice (`Some(true)`) or once whatever the loss, instead of leaving it to
+    /// the loss policy (a receiver without RED still gets it once); for tests and measurements. It
+    /// does not cross to the far side of a split.
+    pub fn force_audio_redundancy(&self, on: Option<bool>) {
+        if self.cmds.try_send(Cmd::ForceRedundancy(on)).is_err() {
+            tracing::warn!("transport busy; dropping the redundancy override");
+        }
+    }
+
     /// Queue one Opus packet of game audio.
     pub fn send_audio(&self, packet: AudioPacket) {
         if self.audio.try_send(packet).is_err() {
@@ -835,6 +850,8 @@ struct Driver {
     shared: Arc<Shared>,
     /// The last bandwidth estimate, and when.
     last_estimate: Option<(u64, Instant)>,
+    /// [`Transport::force_audio_redundancy`], for this and later sessions.
+    force_redundancy: Option<bool>,
     /// Opus packets and payload bytes written since the last stats, for the diag log (GOAL-50
     /// E9: packets per second in silence).
     audio_sent: (u64, u64),
@@ -1085,6 +1102,7 @@ impl Driver {
                     ..self.config.clone()
                 };
                 let result = Session::offer(&config, &candidates, now).map(|(mut s, sdp)| {
+                    s.force_redundancy = self.force_redundancy;
                     let ufrag = s.local_ufrag();
                     self.filter.lock().expect("filter lock").reset(Some(&ufrag));
                     self.session = Some(s);
@@ -1107,6 +1125,12 @@ impl Driver {
             Cmd::Close => self.end_session(),
             Cmd::Shutdown => unreachable!("handled by the run loop"),
             Cmd::VideoSink(..) => {}
+            Cmd::ForceRedundancy(on) => {
+                self.force_redundancy = on;
+                if let Some(s) = &mut self.session {
+                    s.force_redundancy = on;
+                }
+            }
             Cmd::MaxBitrate(bps) => {
                 self.config.max_bitrate_bps = bps;
                 if let Some(s) = &mut self.session {

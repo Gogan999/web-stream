@@ -1,0 +1,582 @@
+// The impaired-link soak through the real host: DXGI capture, NVENC and str0m, as a user gets them,
+// with the network between the host and the browser made slow or lossy on purpose (lib/impair.js).
+// It replaces the old headroom harness (a synthetic clip, its own encoder loop and a one-way relay,
+// GOAL-50 0b) as the source of the impaired-link baselines: jitter buffers, concealment, freezes,
+// keyframe requests, late drops and backpressure holds, per link profile, and per arm when two host
+// builds or settings are compared.
+//
+//   cargo build --release -p ws-host --example test-host
+//   cd web && npm ci
+//   node test/hardware/soak.mjs --out ../soak-base --runs 6
+//   node test/hardware/soak.mjs --summarize ../soak-base
+//
+// Each run is a fresh host with its own diagnostic log (WS_DIAG), the stamped source page full
+// screen on every display, and a headless Chrome as the client with its media going through the
+// impairment proxy. The link is clean for --lead seconds (start-up, the first keyframe and the
+// bandwidth estimate's ramp are not counted), then the profile is applied and exactly --seconds
+// are measured from that moment, so the window includes the adaptation to the new link, as a user
+// whose network gets worse sees it. Then everything is closed and the next run starts after --gap.
+//
+// Order: for each repetition, for each profile, every arm in turn (A B A B ...), so slow drift of
+// the machine (clocks, temperature, background work) spreads over the arms instead of landing on
+// one. The proxy's random generator is seeded seedBase + rep * 100 + profileIndex: the same for
+// every arm of one repetition and profile, so the arms see the same loss pattern (a paired
+// comparison); a different one for each repetition, so the repetitions are independent.
+//
+// Written to --out: plan.json (options and run order), soak.jsonl (one line per run, appended as
+// runs finish), and a folder per run, <rep>-<profile>-<arm>/, holding run.json (everything below,
+// plus per-second samples), conditions.json and gpu.csv (common.mjs), ws-diag.log and host.log.
+// Per run: the window [from, to] (wall-clock ms); the client's getStats deltas over it (video:
+// frames decoded and dropped, freezes, PLI/FIR/NACK, packets, bytes, keyframes, jitter buffer;
+// audio: concealed, silent concealed, time-stretch, packets lost, jitter buffer); each second's
+// frame size and video rate, so resolution steps show; the stamp figures (lib/metrics.js); the
+// proxy's counts; and the host's own counts from its diag log inside the window (diaglog.mjs).
+// A run that measured nothing (video under 100 kb/s, no stamped frame, an error, no media through
+// the proxy) is kept and marked valid: false with its reasons, never dropped. So is a run whose
+// capture broke in the window (the host's diag log has a dxgi_lost or capture_error line in it, or
+// the host exited): a display that powers off (a panel's own power saving, which keepDisplaysAwake
+// can't stop, or one that was already off), a desktop switch or UAC prompt, or an encoder rebuild
+// stalls the stream for a while but usually still leaves 100 kb/s and some stamps. Its freezes,
+// PLIs and recovery IDRs would then be pooled as if the link profile had caused them, and those
+// rare-event counts are what the R5 tests run on.
+//
+// It steals the displays for the whole soak (every run opens full-screen windows) and keeps them
+// from blanking (common.mjs keepDisplaysAwake), so leave the machine alone. Windows Firewall may
+// ask about test-host.exe the first time: Cancel is fine, everything runs on this machine.
+//
+// Options:
+//   --out DIR           where the results go (required; must not already hold a soak.jsonl)
+//   --profiles LIST     link profiles, comma separated, each rateKbps:lossPct:rttMs[:queueMs]. rate 0
+//                       is unlimited; the loss is random, both ways; the RTT is added as half each way;
+//                       queueMs is the bottleneck's buffer (default 300). Default
+//                       "4000:3:20,2000:0:20,8000:0:20,4000:1:20,0:3:20"
+//   --arms LIST         "name=<host args>[|ENV=V ...];name2=..." host args separated by spaces, then
+//                       optional environment for that host after a |. Default one arm, "base=".
+//                       e.g. "base=;rt=|WS_GPU_PRIORITY=realtime"
+//   --runs N            repetitions of the whole profile x arm set (default 1)
+//   --seconds S         the impaired window measured (default 50)
+//   --lead S            clean link before the impairment, not measured (default 15)
+//   --gap S             pause between runs, for the GPU to settle (default 10)
+//   --seed-base N       first proxy seed (default 0); see Order
+//   --display N         the host display captured, as the host numbers them, from 1 (default 2)
+//   --size WxH --fps N --kbps N   what the client asks for, and the host starts at (default 1920x1080 60 20000)
+//   --settings JSON     client settings merged over the defaults: {"codec":"h264","minScale":100}, plus
+//                       the size, fps and bitrate above. h264, because Auto switches headless Chrome to
+//                       HEVC mid-session and no stamp is readable after; minScale 100, because the
+//                       client-decode bottleneck would otherwise shrink the stream on a busy PC.
+//   --host-bin FILE     the host (default target/release/examples/test-host[.exe]). Every run also
+//                       gets --codec h264 --display N before the arm's own arguments.
+//   --chrome FILE       a Chrome to use instead of the installed Google Chrome
+//   --displays "x,y;..." top-left corner of each display to cover with a source page (default: every
+//                       display displays.ps1 lists)
+//   --no-keep-awake     don't hold the displays on
+//   --summarize DIR     print the aggregate of DIR/soak.jsonl and exit: per profile x arm, the valid
+//                       runs, median and range of the per-run figures, and pooled event counts with
+//                       their exposure (frames, seconds) for a Poisson or negative-binomial test later
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { collect, connect, now, startHost } from '../lib/host.js';
+import { startImpairment } from '../lib/impair.js';
+import { summarize } from '../lib/metrics.js';
+import { browsers, defaultHostBin, keepDisplaysAwake, listDisplays, sleep, startConditions } from './common.mjs';
+import { hostCounters, parseLog } from './diaglog.mjs';
+
+const DEFAULT_PROFILES = '4000:3:20,2000:0:20,8000:0:20,4000:1:20,0:3:20';
+
+function parseArgs(argv) {
+  const o = { profiles: DEFAULT_PROFILES, arms: 'base=', runs: 1, seconds: 50, lead: 15, gap: 10, seedBase: 0, display: 2,
+    size: '1920x1080', fps: 60, kbps: 20000, settings: {}, keepAwake: true };
+  for (let i = 0; i < argv.length; i++) {
+    const [flag, inline] = argv[i].split(/=(.*)/s);
+    const val = () => {
+      const v = inline ?? argv[++i];
+      if (v == null) throw new Error(`${flag} needs a value`);
+      return v;
+    };
+    const number = () => {
+      const v = Number(val());
+      if (!Number.isFinite(v)) throw new Error(`${flag} is a number`);
+      return v;
+    };
+    switch (flag) {
+      case '--out': o.out = val(); break;
+      case '--profiles': o.profiles = val(); break;
+      case '--arms': o.arms = val(); break;
+      case '--runs': o.runs = number(); break;
+      case '--seconds': o.seconds = number(); break;
+      case '--lead': o.lead = number(); break;
+      case '--gap': o.gap = number(); break;
+      case '--seed-base': o.seedBase = number(); break;
+      case '--display': o.display = number(); break;
+      case '--size': o.size = val(); break;
+      case '--fps': o.fps = number(); break;
+      case '--kbps': o.kbps = number(); break;
+      case '--settings': o.settings = JSON.parse(val()); break;
+      case '--host-bin': o.hostBin = val(); break;
+      case '--chrome': o.chrome = val(); break;
+      case '--displays': o.displays = val(); break;
+      case '--no-keep-awake': o.keepAwake = false; break;
+      case '--summarize': o.summarize = val(); break;
+      default: throw new Error(`unknown option ${argv[i]}`);
+    }
+  }
+  if (o.summarize) return o;
+  if (!o.out) throw new Error('--out DIR is required');
+  const [w, h] = o.size.split('x').map(Number);
+  if (!w || !h) throw new Error('--size is WxH');
+  o.height = h;
+  if (!(o.runs >= 1) || !(o.seconds > 0) || !(o.lead >= 0) || !(o.gap >= 0)) throw new Error('--runs >= 1, --seconds > 0, --lead and --gap >= 0');
+  o.profileList = parseProfiles(o.profiles);
+  o.armList = parseArms(o.arms);
+  if (o.displays) {
+    o.positions = o.displays.split(';').map((p) => p.split(',').map(Number));
+    if (o.positions.some((p) => p.length !== 2 || p.some(Number.isNaN))) throw new Error('--displays is "x,y;x,y"');
+  }
+  return o;
+}
+
+// "4000:3:20[:300]" -> { label: '4000-3-20', rateKbps: 4000, lossPct: 3, rttMs: 20, queueMs: 300 }.
+function parseProfiles(s) {
+  const list = s.split(',').map((p) => p.trim()).filter(Boolean).map((p) => {
+    const parts = p.split(':').map(Number);
+    if (parts.length < 3 || parts.length > 4 || parts.some((v) => !Number.isFinite(v) || v < 0)) {
+      throw new Error(`--profiles: "${p}" is not rateKbps:lossPct:rttMs[:queueMs]`);
+    }
+    const [rateKbps, lossPct, rttMs, queueMs = 300] = parts;
+    return { label: parts.length === 4 ? `${rateKbps}-${lossPct}-${rttMs}-q${queueMs}` : `${rateKbps}-${lossPct}-${rttMs}`, spec: p, rateKbps, lossPct, rttMs, queueMs };
+  });
+  if (!list.length) throw new Error('--profiles is empty');
+  if (new Set(list.map((p) => p.label)).size !== list.length) throw new Error('--profiles lists a profile twice');
+  return list;
+}
+
+// "base=;p3=--preset p3|WS_X=1 WS_Y=2" -> [{ name: 'base', args: [], env: {} }, { name: 'p3', args: [...], env: {...} }].
+function parseArms(s) {
+  const list = s.split(';').map((a) => a.trim()).filter(Boolean).map((a) => {
+    const eq = a.indexOf('=');
+    if (eq <= 0) throw new Error(`--arms: "${a}" is not name=<host args>[|ENV=V ...]`);
+    const name = a.slice(0, eq).trim();
+    if (!/^[\w.]+$/.test(name)) throw new Error(`--arms: the name "${name}" must be letters, digits, _ or . (it names folders)`);
+    const [args = '', envs = ''] = a.slice(eq + 1).split('|');
+    const env = {};
+    for (const kv of envs.split(/\s+/).filter(Boolean)) {
+      const i = kv.indexOf('=');
+      if (i <= 0) throw new Error(`--arms: "${kv}" in arm ${name} is not ENV=V`);
+      env[kv.slice(0, i)] = kv.slice(i + 1);
+    }
+    return { name, args: args.split(/\s+/).filter(Boolean), env };
+  });
+  if (!list.length) throw new Error('--arms is empty');
+  if (new Set(list.map((a) => a.name)).size !== list.length) throw new Error('--arms names an arm twice');
+  return list;
+}
+
+// Every run in the order it happens (see Order in the header).
+function runOrder(o) {
+  const order = [];
+  for (let rep = 1; rep <= o.runs; rep++) {
+    o.profileList.forEach((profile, pi) => {
+      for (const arm of o.armList) order.push({ rep, profile, arm, seed: o.seedBase + rep * 100 + pi, dir: `${rep}-${profile.label}-${arm.name}` });
+    });
+  }
+  return order;
+}
+
+// In the client page: the busiest inbound stream of each kind (an idle lane can sit beside the
+// live one; the same rule as probe.js), with every field this harness reads, its codec, the
+// selected pair's RTT, and the moment the figures were taken. probe.js's stats() has no FIR,
+// silent concealment, time-stretch or jitter-buffer target, so this reads getStats itself, from
+// the peer connections probe.js keeps.
+async function pageStats() {
+  const KEEP = ['packetsReceived', 'packetsLost', 'bytesReceived', 'framesReceived', 'framesDecoded', 'framesDropped', 'keyFramesDecoded',
+    'freezeCount', 'totalFreezesDuration', 'pauseCount', 'totalPausesDuration', 'pliCount', 'firCount', 'nackCount',
+    'jitterBufferDelay', 'jitterBufferEmittedCount', 'jitterBufferTargetDelay', 'jitterBufferMinimumDelay', 'totalDecodeTime',
+    'totalInterFrameDelay', 'concealedSamples', 'silentConcealedSamples', 'concealmentEvents', 'insertedSamplesForDeceleration',
+    'removedSamplesForAcceleration', 'totalSamplesReceived', 'totalSamplesDuration', 'retransmittedPacketsReceived',
+    'frameWidth', 'frameHeight', 'decoderImplementation', 'codecId'];
+  const t = performance.timeOrigin + performance.now();
+  const P = window.__probe;
+  const pc = P && (P.pcs.findLast((p) => p.connectionState === 'connected') || P.pcs.at(-1));
+  if (!pc) return { t, video: null, audio: null, rttMs: null };
+  const report = await pc.getStats();
+  const out = { t, video: null, audio: null, rttMs: null };
+  report.forEach((r) => {
+    if (r.type === 'inbound-rtp' && (r.kind === 'video' || r.kind === 'audio') && (r.bytesReceived ?? 0) >= (out[r.kind]?.bytesReceived ?? -1)) {
+      const o = {};
+      for (const k of KEEP) if (r[k] !== undefined) o[k] = r[k];
+      out[r.kind] = o;
+    } else if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') {
+      out.rttMs = r.currentRoundTripTime != null ? r.currentRoundTripTime * 1000 : null;
+    }
+  });
+  for (const kind of ['video', 'audio']) {
+    const c = out[kind]?.codecId && report.get(out[kind].codecId);
+    if (c) Object.assign(out[kind], { mimeType: c.mimeType, clockRate: c.clockRate });
+  }
+  return out;
+}
+
+const round = (v, d = 1) => (v == null || !Number.isFinite(v) ? null : Math.round(v * 10 ** d) / 10 ** d);
+const delta = (a, b, k) => (typeof a?.[k] === 'number' && typeof b?.[k] === 'number' ? b[k] - a[k] : null);
+const ratioMs = (num, den) => (num != null && den ? (num / den) * 1000 : null);
+const perSec = (n, secs) => (n != null && secs > 0 ? n / secs : null);
+
+// The client figures over [s0, s1]: counter deltas and the means a jitter buffer reports.
+function clientDeltas(s0, s1) {
+  const secs = (s1.t - s0.t) / 1000;
+  const v0 = s0.video, v1 = s1.video, a0 = s0.audio, a1 = s1.audio;
+  const dv = (k) => delta(v0, v1, k);
+  const da = (k) => delta(a0, a1, k);
+  // Audio counters are in samples at the codec's clock (48 kHz for Opus).
+  const rate = a1?.clockRate || 48000;
+  const samplesMs = (k) => (da(k) == null ? null : round((da(k) / rate) * 1000));
+  const video = v1 && v0 ? {
+    framesDecoded: dv('framesDecoded'), framesDropped: dv('framesDropped'), framesReceived: dv('framesReceived'),
+    freezeCount: dv('freezeCount'), freezeMs: dv('totalFreezesDuration') == null ? null : round(dv('totalFreezesDuration') * 1000),
+    pauseCount: dv('pauseCount'),
+    pliCount: dv('pliCount'), firCount: dv('firCount'), nackCount: dv('nackCount'),
+    packetsLost: dv('packetsLost'), packetsReceived: dv('packetsReceived'), bytesReceived: dv('bytesReceived'),
+    retransmittedPacketsReceived: dv('retransmittedPacketsReceived'),
+    keyFramesDecoded: dv('keyFramesDecoded'),
+    vjbMs: round(ratioMs(dv('jitterBufferDelay'), dv('jitterBufferEmittedCount')), 2),
+    vjbTargetMs: round(ratioMs(dv('jitterBufferTargetDelay'), dv('jitterBufferEmittedCount')), 2),
+    decodeMsPerFrame: round(ratioMs(dv('totalDecodeTime'), dv('framesDecoded')), 2),
+    fps: round(perSec(dv('framesDecoded'), secs)),
+    decoder: v1.decoderImplementation ?? null,
+    codec: v1.mimeType ?? null,
+    codecAtStart: v0.mimeType ?? null,
+    size: v1.frameWidth ? `${v1.frameWidth}x${v1.frameHeight}` : null,
+  } : null;
+  const audio = a1 && a0 ? {
+    concealedMs: samplesMs('concealedSamples'), silentConcealedMs: samplesMs('silentConcealedSamples'),
+    concealmentEvents: da('concealmentEvents'),
+    insertedForDecelerationMs: samplesMs('insertedSamplesForDeceleration'), removedForAccelerationMs: samplesMs('removedSamplesForAcceleration'),
+    receivedMs: samplesMs('totalSamplesReceived'),
+    packetsLost: da('packetsLost'), packetsReceived: da('packetsReceived'), bytesReceived: da('bytesReceived'),
+    ajbMs: round(ratioMs(da('jitterBufferDelay'), da('jitterBufferEmittedCount')), 2),
+    ajbTargetMs: round(ratioMs(da('jitterBufferTargetDelay'), da('jitterBufferEmittedCount')), 2),
+    ajbMinimumMs: round(ratioMs(da('jitterBufferMinimumDelay'), da('jitterBufferEmittedCount')), 2),
+    codec: a1.mimeType ?? null,
+  } : null;
+  return {
+    seconds: round(secs, 3),
+    video,
+    audio,
+    videoKbps: video?.bytesReceived != null ? round((video.bytesReceived * 8) / secs / 1000) : null,
+    audioKbps: audio?.bytesReceived != null ? round((audio.bytesReceived * 8) / secs / 1000) : null,
+    rttMs: s1.rttMs != null ? round(s1.rttMs) : null,
+  };
+}
+
+// Exactly `seconds` of the stream, with a sample every second: the edges give the deltas, the rest
+// show resolution steps and the rate as they happen. The schedule is kept against the window's
+// start so a slow getStats doesn't stretch the window.
+async function measure(client, seconds) {
+  const samples = [await client.evaluate(pageStats)];
+  const start = Date.now();
+  for (let i = 1; i <= seconds; i++) {
+    await sleep(Math.max(0, start + i * 1000 - Date.now()));
+    samples.push(await client.evaluate(pageStats));
+  }
+  const perSecond = samples.slice(1).map((s, i) => {
+    const p = samples[i];
+    const secs = (s.t - p.t) / 1000;
+    const bytes = delta(p.video, s.video, 'bytesReceived');
+    return {
+      t: Math.round(s.t),
+      w: s.video?.frameWidth ?? null,
+      h: s.video?.frameHeight ?? null,
+      kbps: bytes == null ? null : round((bytes * 8) / secs / 1000),
+      fps: round(perSec(delta(p.video, s.video, 'framesDecoded'), secs)),
+      freezes: delta(p.video, s.video, 'freezeCount'),
+    };
+  });
+  return { from: samples[0].t, to: samples.at(-1).t, first: samples[0], last: samples.at(-1), perSecond };
+}
+
+const proxyDelta = (a, b) => Object.fromEntries(['down', 'up'].map((dir) => [dir, Object.fromEntries(Object.keys(b[dir]).map((k) => [k, b[dir][k] - a[dir][k]]))]));
+
+// One run, start to finish. Never throws: a failure is recorded in the run and the soak goes on.
+async function oneRun(o, item, ctx) {
+  const dir = join(o.out, item.dir);
+  await mkdir(dir, { recursive: true });
+  const { profile, arm, rep, seed } = item;
+  const settings = { resolution: String(o.height), fps: o.fps, bitrate: String(o.kbps), mouseMode: 'absolute', mic: false, codec: 'h264', minScale: 100, ...o.settings };
+  const hostArgs = ['--size', o.size, '--fps', String(o.fps), '--kbps', String(o.kbps), '--codec', 'h264', '--display', String(o.display), ...arm.args];
+  const diagFile = join(dir, 'ws-diag.log');
+  const env = { WS_DIAG: diagFile, ...arm.env };
+  const shape = { delayMs: profile.rttMs / 2, loss: profile.lossPct / 100, rateKbps: profile.rateKbps, queueMs: profile.queueMs };
+  const rec = {
+    rep, profile: profile.label, profileSpec: profile, arm: arm.name, seed, dir: item.dir, valid: false, reasons: [], warnings: [],
+    window: null, shape, hostArgs, env: arm.env, settings,
+  };
+  const chrome = browsers({ chrome: o.chrome, onProblem: (m) => rec.warnings.push(m) });
+  const cleanups = [];
+  const t = { after: (fn) => cleanups.push(fn) }; // the shape lib/host.js wants
+  // Conditions first, so the GPU sampler covers the whole run, start-up included.
+  const cond = await startConditions(dir, { harness: 'soak', hostBin: o.hostBin, hostArgs, env: arm.env, diagFile, rep, arm: arm.name, profile, seed, shape,
+    settings, quality: settings.priority ?? 'balanced (client default)', leadSeconds: o.lead, windowSeconds: o.seconds, keepAwake: ctx.awake?.active ?? false,
+  }).catch((e) => {
+    rec.warnings.push(`no conditions.json: ${e.message}`);
+    return null;
+  });
+  // For the Ctrl+C handler in main(): process.exit there never reaches the finally below, and the
+  // sampler (a windowless nvidia-smi, not on this console) would otherwise outlive the soak.
+  ctx.cond = cond;
+  let host = null;
+  let done = false;
+  const teardown = async () => {
+    if (done) return;
+    done = true;
+    await chrome.closeAll();
+    if (host && host.proc.exitCode == null) {
+      const exited = new Promise((r) => host.proc.once('exit', r));
+      host.proc.kill();
+      await Promise.race([exited, sleep(5000)]);
+    }
+    for (const fn of cleanups.reverse()) await Promise.resolve().then(fn).catch(() => {});
+  };
+  ctx.teardown = teardown;
+  let errors = [];
+  try {
+    // 1. Something to capture: the stamped source on every display, and its beep for game audio.
+    const sources = [];
+    for (const [i, [x, y]] of ctx.positions.entries()) sources.push(await chrome.openOn(x, y, 'source.html', `?display=${i}`));
+    await sources[0].evaluate(() => window.__startAudio());
+    await sleep(1000);
+
+    // 2. The host on loopback without ICE-TCP, so the only way to it is the proxy's UDP port
+    // (probe.js rewrites the host's UDP candidate to it): no path around the impairment.
+    host = await startHost(t, hostArgs, { bin: o.hostBin, env });
+    const net = await startImpairment({ port: host.port, seed });
+    t.after(() => net.close());
+    // The host listens on 127.0.0.1 only, so every packet goes through the proxy; Chrome gathers no
+    // loopback candidates on a PC with a LAN unless told to, and then ICE never connects.
+    const client = await chrome.launch(['--use-fake-device-for-media-stream', '--allow-loopback-in-peer-connection'], { headless: true });
+    rec.chrome = client.version();
+    const session = await connect(client, host, { proxyPort: net.port, settings });
+    errors = session.errors;
+    rec.streamingConfig = (host.out.match(/streaming display=\d+ config=(.*)/) ?? [])[1] ?? null;
+
+    // 3. Clean link, then the profile from the first measured moment.
+    net.set({});
+    await sleep(o.lead * 1000);
+    const p0 = net.stats();
+    net.set(shape);
+    const m = await measure(session.page, o.seconds);
+    const p1 = net.stats();
+    rec.window = [Math.round(m.from), Math.round(m.to)];
+    rec.client = clientDeltas(m.first, m.last);
+    rec.perSecond = m.perSecond;
+    rec.heights = [...new Set(m.perSecond.map((s) => s.h).filter((h) => h != null))];
+    rec.resolutionSteps = m.perSecond.reduce((n, s, i) => n + (i > 0 && s.h != null && m.perSecond[i - 1].h != null && s.h !== m.perSecond[i - 1].h ? 1 : 0), 0);
+    rec.stamps = summarize(await collect(session.page), m.from, m.to);
+    rec.proxy = { window: proxyDelta(p0, p1), total: p1 };
+    // Still running here unless it died on its own (the teardown below is what stops it).
+    if (host.proc.exitCode != null) rec.hostExit = host.proc.exitCode;
+    if (rec.client.video && rec.client.video.codecAtStart !== rec.client.video.codec) rec.warnings.push(`video codec changed in the window: ${rec.client.video.codecAtStart} -> ${rec.client.video.codec}`);
+  } catch (e) {
+    rec.error = String(e.stack ?? e).split('\n').slice(0, 6).join('\n');
+  } finally {
+    if (errors.length) rec.warnings.push(`client page errors: ${errors.slice(0, 5).join('; ')}`);
+    await teardown();
+    ctx.teardown = null;
+    if (host) await writeFile(join(dir, 'host.log'), host.out).catch(() => {});
+    await cond?.finish({ chrome: rec.chrome ?? null, window: rec.window }).catch((e) => rec.warnings.push(`conditions.json not finished: ${e.message}`));
+    ctx.cond = null;
+  }
+
+  // The host's side of the same window, from its diag log (read once the host is gone).
+  if (rec.window) {
+    try {
+      rec.host = hostCounters(parseLog(await readFile(diagFile, 'utf8')), rec.window[0], rec.window[1]);
+      if (rec.host.diagDropped) rec.warnings.push(`the diag log dropped ${rec.host.diagDropped} lines in the window: host counts may be short`);
+      if (!rec.host.lines) rec.warnings.push('no diag lines in the window');
+    } catch (e) {
+      rec.host = null;
+      rec.warnings.push(`no diag log: ${e.message}`);
+    }
+  }
+
+  // Validity: kept either way, but a run that measured nothing must not pass for a clean one.
+  if (rec.error) rec.reasons.push(`error: ${rec.error.split('\n')[0]}`);
+  if (rec.client?.videoKbps == null || rec.client.videoKbps < 100) rec.reasons.push(`videoKbps ${rec.client?.videoKbps ?? 'none'} < 100`);
+  if (!rec.stamps?.frames) rec.reasons.push('no stamped frames in the window');
+  if (rec.proxy && !rec.proxy.window.down.sent) rec.reasons.push('no media went through the proxy in the window (the impairment did not apply)');
+  // Capture broke in the window: the stalls it causes are not the link's (see the header).
+  if (rec.hostExit != null) rec.reasons.push(`host exited (${rec.hostExit}) during the run`);
+  if (rec.host?.dxgiLost) rec.reasons.push(`capture lost ${rec.host.dxgiLost}x in the window (display off or desktop switch)`);
+  if (rec.host?.captureErrors) rec.reasons.push(`encoder rebuilt ${rec.host.captureErrors}x in the window`);
+  rec.valid = rec.reasons.length === 0;
+
+  await writeFile(join(dir, 'run.json'), JSON.stringify(rec, null, 2));
+  // The jsonl line leaves out the per-second samples (run.json has them) to stay one short line.
+  appendFileSync(join(o.out, 'soak.jsonl'), JSON.stringify({ ...rec, perSecond: undefined }) + '\n');
+  return rec;
+}
+
+const pliFir = (r) => (r.client?.video ? (r.client.video.pliCount ?? 0) + (r.client.video.firCount ?? 0) : null);
+const per1000 = (n, frames) => (n != null && frames ? (n / frames) * 1000 : null);
+
+// One line a person can scan while the soak runs.
+function runLine(r, k, n) {
+  const v = r.client?.video, a = r.client?.audio, h = r.host;
+  const head = `[${k}/${n}] rep ${r.rep} ${r.profile} ${r.arm}: ${r.valid ? 'ok' : `INVALID (${r.reasons.join('; ')})`}`;
+  if (!v) return head;
+  return `${head} | ${v.fps} fps ${r.client.videoKbps} kb/s h ${r.heights?.join('/') || '?'} | vjb ${v.vjbMs} ajb ${a?.ajbMs ?? '?'} concealed ${a?.concealedMs ?? '?'} ms`
+    + ` | freezes ${v.freezeCount} pli+fir ${pliFir(r)} dropped ${v.framesDropped}`
+    + (h ? ` | late ${h.lateDrops} idr ${h.frames.idrRecovery}+${h.frames.idrRestart} holds ${h.holds.starts} bwe p50 ${h.bweKbps.p50} dxgi lost ${h.dxgiLost}` : ' | no host counts')
+    + ` | stamp p50 ${r.stamps?.latencyMs?.p50 ?? '?'} ms${r.warnings.length ? ` | ${r.warnings.length} warning(s)` : ''}`;
+}
+
+// --summarize: per profile x arm, the median and range of each per-run figure over the valid runs,
+// and the pooled event counts with their exposure. The per-run variance/mean of each count says
+// which test fits later (GOAL-50 R5: Poisson, or negative binomial above 1.5).
+function summarizeDir(dir) {
+  const file = join(dir, 'soak.jsonl');
+  if (!existsSync(file)) throw new Error(`no soak.jsonl in ${dir}`);
+  const rows = readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+  const groups = new Map();
+  for (const r of rows) {
+    const key = `${r.profile} x ${r.arm}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(r);
+  }
+  const fmt = (xs) => {
+    const ys = xs.filter((x) => x != null && Number.isFinite(x));
+    if (!ys.length) return 'n/a';
+    return `${round(median(ys), 2)} [${round(Math.min(...ys), 2)}-${round(Math.max(...ys), 2)}]`;
+  };
+  const sum = (xs) => xs.reduce((a, b) => a + (b ?? 0), 0);
+  const dispersion = (xs) => {
+    const ys = xs.filter((x) => x != null);
+    if (ys.length < 2) return null;
+    const mean = sum(ys) / ys.length;
+    const variance = sum(ys.map((y) => (y - mean) ** 2)) / (ys.length - 1);
+    return mean > 0 ? round(variance / mean, 2) : null;
+  };
+  console.log(`${rows.length} runs in ${file}`);
+  for (const [key, all] of groups) {
+    const rs = all.filter((r) => r.valid);
+    const seconds = sum(rs.map((r) => r.client?.seconds));
+    const hostFrames = sum(rs.map((r) => r.host?.frames.encoded));
+    const decoded = sum(rs.map((r) => r.client?.video?.framesDecoded));
+    console.log(`\n${key}: ${rs.length}/${all.length} valid, ${round(seconds, 0)} s, ${hostFrames} host frames encoded, ${decoded} decoded`);
+    for (const r of all.filter((x) => !x.valid)) console.log(`  invalid ${r.dir}: ${r.reasons.join('; ')}`);
+    if (!rs.length) continue;
+    const col = (f) => rs.map(f);
+    const lines = [
+      ['vjb ms', col((r) => r.client?.video?.vjbMs)],
+      ['ajb ms', col((r) => r.client?.audio?.ajbMs)],
+      ['concealed ms', col((r) => r.client?.audio?.concealedMs)],
+      ['freezes/run', col((r) => r.client?.video?.freezeCount)],
+      ['PLI+FIR/run', col(pliFir)],
+      ['framesDropped/run', col((r) => r.client?.video?.framesDropped)],
+      ['late drops/1000 frames', col((r) => per1000(r.host?.lateDrops, r.host?.frames.encoded))],
+      ['recovery IDRs/1000 frames', col((r) => per1000(r.host?.frames.idrRecovery, r.host?.frames.encoded))],
+      ['videoKbps', col((r) => r.client?.videoKbps)],
+      ['fps', col((r) => r.client?.video?.fps)],
+      ['stamp latency p50 ms', col((r) => r.stamps?.latencyMs?.p50)],
+      ['holds/run', col((r) => r.host?.holds.starts)],
+      ['bwe p50 kb/s', col((r) => r.host?.bweKbps.p50)],
+    ];
+    for (const [name, xs] of lines) console.log(`  ${name.padEnd(26)} ${fmt(xs)}`);
+    // Pooled counts: total over the valid runs, with the exposure, and the per-run var/mean.
+    const counts = [
+      ['freezes', col((r) => r.client?.video?.freezeCount), 'frames decoded', decoded],
+      ['PLI+FIR', col(pliFir), 'seconds', seconds],
+      ['framesDropped', col((r) => r.client?.video?.framesDropped), 'frames decoded', decoded],
+      ['late drops', col((r) => r.host?.lateDrops), 'host frames', hostFrames],
+      ['recovery IDRs', col((r) => r.host?.frames.idrRecovery), 'host frames', hostFrames],
+      ['holds', col((r) => r.host?.holds.starts), 'seconds', seconds],
+      ['host PLIs (video_egress)', col((r) => r.host?.egress.plis), 'seconds', seconds],
+      ['host NACKs (video_egress)', col((r) => r.host?.egress.nacks), 'seconds', seconds],
+    ];
+    // Which IDRs these were (diaglog.mjs): "requested" is a browser or transport keyframe request,
+    // "start_or_handoff_drop" a new encoder or a frame lost before the transport. Recovery IDRs
+    // leave out the ones that only start a new size after a resolution step (restart).
+    const why = {};
+    for (const r of rs) for (const [k, v] of Object.entries(r.host?.frames.idrByWhy ?? {})) why[k] = (why[k] ?? 0) + v;
+    const resizes = sum(rs.map((r) => r.host?.captureResizes.length));
+    const restarts = sum(rs.map((r) => r.host?.frames.idrRestart));
+    console.log(`  IDRs by cause: ${Object.entries(why).map(([k, v]) => `${k} ${v}`).join(', ') || 'none'}; of them after a size change ${restarts}; capture resizes ${resizes}`);
+    console.log('  pooled (count; exposure; per-run var/mean):');
+    for (const [name, xs, unit, exposure] of counts) {
+      const have = xs.filter((x) => x != null);
+      console.log(`    ${name.padEnd(26)} ${sum(have)} in ${round(exposure, 0)} ${unit} over ${have.length} runs; var/mean ${dispersion(have) ?? 'n/a'}`);
+    }
+  }
+}
+
+function median(xs) {
+  const s = [...xs].sort((a, b) => a - b);
+  const mid = s.length >> 1;
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+
+async function main() {
+  const o = parseArgs(process.argv.slice(2));
+  if (o.summarize) return summarizeDir(o.summarize);
+  o.out = resolve(o.out);
+  o.hostBin = resolve(o.hostBin ?? defaultHostBin());
+  if (!existsSync(o.hostBin)) throw new Error(`host not found at ${o.hostBin}: build it (cargo build --release -p ws-host --example test-host) or pass --host-bin`);
+  if (existsSync(join(o.out, 'soak.jsonl'))) throw new Error(`${join(o.out, 'soak.jsonl')} exists: pick a new --out so runs from two soaks don't mix`);
+  await mkdir(o.out, { recursive: true });
+
+  const ctx = { positions: o.positions, teardown: null, cond: null, awake: null };
+  if (!ctx.positions) {
+    const { displays, error } = await listDisplays();
+    ctx.positions = displays.filter((d) => d.x != null).map((d) => [d.x, d.y]);
+    if (!ctx.positions.length) throw new Error(`could not list the displays (${error ?? 'displays.ps1 printed nothing'}): pass --displays "x,y;..."`);
+  }
+  const order = runOrder(o);
+  const perRun = o.lead + o.seconds + o.gap + 20; // + start-up and teardown, about 20 s
+  await writeFile(join(o.out, 'plan.json'), JSON.stringify({ startedAt: new Date().toISOString(), options: o, positions: ctx.positions, order: order.map((r) => ({ dir: r.dir, seed: r.seed })) }, null, 2));
+  console.log(`${order.length} runs (${o.runs} x ${o.profileList.length} profiles x ${o.armList.length} arms), about ${Math.round((order.length * perRun) / 60)} min; source pages at ${ctx.positions.map((p) => p.join(',')).join(' ')}`);
+
+  if (o.keepAwake) {
+    ctx.awake = keepDisplaysAwake();
+    await sleep(1500);
+    if (!ctx.awake.active) console.log(`warning: could not hold the displays on (${ctx.awake.error}); a display that blanks will stall capture`);
+  }
+  // Ctrl+C, Ctrl+Break, a console window closing (SIGHUP) or a SIGTERM from node: close the run's
+  // windows, proxy and host, stop its GPU sampler and the keep-awake child, then exit. process.exit
+  // skips oneRun's finally, so the sampler is stopped here; common.mjs also kills every child it
+  // started when this process exits, as a backstop. Windows ends the process about 10 s after its
+  // console closes, hence the deadline; a second signal exits at once (the backstop still runs).
+  let stopping = false;
+  const interrupt = async (signal) => {
+    if (stopping) process.exit(130);
+    stopping = true;
+    console.log(`\ninterrupted (${signal}): closing the windows, the proxy and the host`);
+    setTimeout(() => process.exit(130), 8000);
+    await ctx.teardown?.().catch(() => {});
+    await ctx.cond?.finish().catch(() => {});
+    await ctx.awake?.stop();
+    process.exit(130);
+  };
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGBREAK', 'SIGHUP']) process.on(signal, interrupt);
+
+  let valid = 0;
+  try {
+    for (const [i, item] of order.entries()) {
+      const r = await oneRun(o, item, ctx);
+      if (r.valid) valid++;
+      console.log(runLine(r, i + 1, order.length));
+      if (i < order.length - 1) await sleep(o.gap * 1000);
+    }
+  } finally {
+    await ctx.awake?.stop();
+  }
+  console.log(`\n${valid}/${order.length} valid runs; results in ${o.out}\n`);
+  summarizeDir(o.out);
+}
+
+try {
+  await main();
+  process.exit(0);
+} catch (e) {
+  console.error(e.stack ?? e);
+  process.exit(1);
+}

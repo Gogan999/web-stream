@@ -114,7 +114,8 @@
     if (!pc) return null;
     const out = {};
     (await pc.getStats()).forEach((r) => {
-      if (r.type === 'inbound-rtp') {
+      // The session can hold more than one inbound stream of a kind (an idle lane): report the busiest.
+      if (r.type === 'inbound-rtp' && (r.bytesReceived ?? 0) >= (out[r.kind]?.bytesReceived ?? -1)) {
         out[r.kind] = {
           packetsReceived: r.packetsReceived, packetsLost: r.packetsLost, bytesReceived: r.bytesReceived,
           framesDecoded: r.framesDecoded, framesDropped: r.framesDropped, keyFramesDecoded: r.keyFramesDecoded,

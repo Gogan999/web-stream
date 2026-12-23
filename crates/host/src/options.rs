@@ -44,7 +44,7 @@ host options:
   --no-audio           don't send game audio
   --audio-device NAME  output device to capture game audio from, default the
                        Windows default output (follows it when it changes)
-  --audio-kbps K       game audio Opus bitrate, 32-510, default 128
+  --audio-kbps K       game audio Opus bitrate, 32-510, default 192
   --audio-frame-ms 10|20  game audio Opus frame; 20 sounds better, 10 ms sooner
   --gamepad xbox360|ds4  virtual controller for browser gamepads, default xbox360
   --allow-resolution-change  let the browser change the streamed display's
@@ -386,7 +386,7 @@ impl ServeOptions {
 }
 
 /// Opus bitrate for game audio, as `ws_audio::DEFAULT_BITRATE`.
-pub const DEFAULT_AUDIO_KBPS: u32 = 128;
+pub const DEFAULT_AUDIO_KBPS: u32 = 192;
 
 /// An origin as browsers send it: `https://name[:port]`, no path.
 fn parse_origin(s: &str) -> anyhow::Result<String> {

@@ -1,17 +1,11 @@
 // End-to-end: client page <-> dev mock host page over real WebRTC in headless Chromium.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
-
-const port = 18000 + Math.floor(Math.random() * 1000);
-const base = `http://127.0.0.1:${port}`;
+import { startDevServer } from '../lib/dev-server.js';
 
 test('client streams from mock host, sends input and switches display', { timeout: 60000 }, async (t) => {
-  const server = spawn(process.execPath, [fileURLToPath(new URL('../../dev/server.mjs', import.meta.url)), String(port)], { stdio: ['ignore', 'pipe', 'inherit'] });
-  t.after(() => server.kill());
-  await new Promise((r) => server.stdout.once('data', r));
+  const base = await startDevServer(t);
 
   const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', '--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'] });
   t.after(() => browser.close());
@@ -106,7 +100,6 @@ test('client streams from mock host, sends input and switches display', { timeou
   await client.click('#more-toggle');
   assert.equal(await client.isVisible('#priority'), true);
   assert.equal(await client.isVisible('#resolution'), true);
-  await client.click('#set-advanced > summary');
   await client.selectOption('#bitrate', '30000');
   await host.waitForFunction(() => window.mockLog.some((e) => e.type === 'setVideoConfig' && e.config.bitrateKbps === 30000));
 
@@ -151,7 +144,6 @@ test('client streams from mock host, sends input and switches display', { timeou
   assert.equal(await client.getAttribute('#mic-toggle', 'aria-pressed'), 'false');
   assert.equal(await client.evaluate(() => window.__pcs.at(-1).getSenders().find((x) => x.track)?.track ?? null), null);
   assert.ok((await hostLog()).some((e) => e.type === 'setAudioConfig' && e.bitrateKbps === null && e.frameMs === null));
-  // Audio quality is under Advanced (opened above).
   assert.equal(await client.isVisible('#audio-kbps'), true);
   await client.selectOption('#audio-kbps', '256');
   await client.selectOption('#audio-frame', '20');
@@ -165,6 +157,8 @@ test('client streams from mock host, sends input and switches display', { timeou
 
   // Absolute mouse + keyboard.
   await client.selectOption('#mouse-mode', 'absolute');
+  // Nothing reaches the host while Settings is open.
+  await client.keyboard.press('Escape');
   const box = await client.locator('#video').boundingBox();
   await client.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   await client.mouse.down();
@@ -186,11 +180,11 @@ test('client streams from mock host, sends input and switches display', { timeou
   await client.waitForSelector('#clipboard', { state: 'visible' });
   await host.evaluate(() => window.__control.send(JSON.stringify({ type: 'clipboard', text: 'h\u00e9llo from the PC' })));
   await client.waitForFunction(async () => (await navigator.clipboard.readText()) === 'h\u00e9llo from the PC');
+  // From here: the click's focus sync may reach the host before Ctrl+V is even pressed.
+  const clipFrom = await host.evaluate(() => window.mockLog.length);
   await client.evaluate(() => navigator.clipboard.writeText('typed on the client \u4e16'));
   await client.waitForFunction(() => navigator.permissions.query({ name: 'clipboard-read' }).then((p) => p.state === 'granted'));
   await client.click('#video');
-  const keyEvents = () => host.evaluate(() => window.mockLog.length);
-  const clipFrom = await keyEvents();
   await client.keyboard.down('Control');
   await client.keyboard.press('KeyV');
   await client.keyboard.up('Control');
@@ -338,7 +332,6 @@ test('client streams from mock host, sends input and switches display', { timeou
   // Stats overlay fills in.
   await closeSettings();
   await client.click('#more-toggle');
-  // Advanced stays unfolded from the audio step.
   await client.selectOption('#stats-level', 'detailed');
   await client.click('#stats-toggle');
   await client.keyboard.press('Escape');

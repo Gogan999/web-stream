@@ -1,18 +1,11 @@
 // End-to-end: one page saves a second PC, connects to it, and swaps between PCs.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
+import { spawnDevServer, startDevServer } from '../lib/dev-server.js';
 
-const serverJs = fileURLToPath(new URL('../../dev/server.mjs', import.meta.url));
-
-async function devServer(t, port) {
-  const server = spawn(process.execPath, [serverJs, String(port)], { stdio: ['ignore', 'pipe', 'inherit'] });
-  t.after(() => server.kill());
-  await new Promise((r) => server.stdout.once('data', r));
-  return server;
-}
+// The dev server by name: a second origin, with its own cookies.
+const asLocalhost = (base) => base.replace('127.0.0.1', 'localhost');
 
 async function mockHost(ctx, base) {
   const page = await ctx.newPage();
@@ -25,12 +18,8 @@ const connected = (page) => page.waitForFunction(() => document.getElementById('
   && document.getElementById('video').videoWidth > 0, null, { timeout: 20000 });
 
 test('a saved second PC pairs by token, connects, survives a reload and swaps', { timeout: 90000 }, async (t) => {
-  const portA = 19000 + Math.floor(Math.random() * 500);
-  const portB = portA + 500;
-  const baseA = `http://127.0.0.1:${portA}`;
-  const baseB = `http://localhost:${portB}`;
-  const serverA = await devServer(t, portA);
-  await devServer(t, portB);
+  const baseA = await startDevServer(t);
+  const baseB = asLocalhost(await startDevServer(t));
 
   const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'] });
   t.after(() => browser.close());
@@ -90,12 +79,9 @@ test('a saved second PC pairs by token, connects, survives a reload and swaps', 
 });
 
 test('the app opens from cache when its own PC is off, and offers the saved PCs', { timeout: 90000 }, async (t) => {
-  const portA = 19000 + Math.floor(Math.random() * 500);
-  const portB = portA + 500;
-  const baseA = `http://localhost:${portA}`;
-  const baseB = `http://127.0.0.1:${portB}`;
-  const serverA = await devServer(t, portA);
-  await devServer(t, portB);
+  const { server: serverA, base } = await spawnDevServer(t);
+  const baseA = asLocalhost(base);
+  const baseB = await startDevServer(t);
   const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] });
   t.after(() => browser.close());
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });

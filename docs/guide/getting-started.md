@@ -93,8 +93,8 @@ keeps working when the PC's address changes. A PC reached through a
 [Cloudflare Tunnel](cloudflare-tunnel.md) needs no certificate.
 
 **Using it away from home too?** If you were sent a Cloudflare Tunnel token,
-open **Settings**, set **Cloudflare Tunnel** to **Named (token)**, paste it
-in **Tunnel token** and save: the window then shows your own address (like
+open the **Network** tab, set **Tunnel** to **Named (token)**, paste it in
+**Token** and save: the **Home** tab then shows your own address (like
 `https://alex.example.com/`). Then follow
 [Connecting from outside your home](remote-access.md) for the stream's
 ports, and come back.
@@ -109,11 +109,10 @@ shows.
 
 ## 3. Away from home (optional)
 
-At home on the same Wi-Fi nothing more is needed. From elsewhere, open
-**Remote access (away from home)** in the host window. If you were sent a
-Cloudflare Tunnel token, open **Settings**, set **Cloudflare Tunnel** to
-**Named (token)**, paste it in **Tunnel token** and save: the window then
-shows your own address (like `https://alex.example.com/`). Then follow
+At home on the same Wi-Fi nothing more is needed. From elsewhere, open the
+**Network** tab in the host window. If you were sent a Cloudflare Tunnel
+token, set **Tunnel** to **Named (token)**, paste it in **Token** and save:
+the **Home** tab then shows your own address (like `https://alex.example.com/`). Then follow
 [Connecting from outside your home](remote-access.md) for the stream's
 ports.
 

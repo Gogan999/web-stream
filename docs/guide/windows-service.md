@@ -15,11 +15,12 @@ To reach those too, install the host as a Windows service. This is what
 
 ## Installing the service
 
-In the host app's settings, under **Windows service**, click **Install the
-service** and accept the administrator prompt. It copies the host to
+On the host app's **System** tab, under **Windows service**, click **Install
+the service** and accept the administrator prompt. It copies the host to
 `C:\Program Files\web-stream`, registers the **web-stream** service (which
 starts with Windows) and starts it, using the saved settings. A message says
-how it went. **Reinstall with these settings** changes the settings later.
+how it went. To change the settings later, edit them and press **Save and
+apply to the service**.
 
 The service then keeps a host running on the PC's screen from the sign-in
 screen on: before anyone signs in, while the PC is locked, after signing out

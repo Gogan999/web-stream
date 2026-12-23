@@ -17,15 +17,44 @@ limits noted under [Phones and tablets](#phones-and-tablets).
   The browser may warn about the certificate the first time; that is
   expected and explained in Getting started.
 
-Not connected, a large **Connect** button sits in the middle of the page.
+While there is no live picture, the middle of the page says why and holds the
+next step, fullscreen included:
+
+| It says | Button |
+|---|---|
+| Not connected | **Connect** |
+| Connecting to the PC | **Cancel** |
+| Connected, waiting for the picture | **Disconnect** |
+| Connection interrupted, waiting for it to return (after 2 seconds) | **Disconnect** |
+| Connection lost, trying again | **Disconnect** |
+| The connection failed, or the PC ended the session, with what to do about it | **Connect again** |
+| Can't reach the PC: check it is on and on this network or tunnel | **Try again** |
+| This browser isn't paired with the PC | **Pair this browser** (without saved PCs the pairing form opens by itself) |
+
+Leaving fullscreen is automatic when the pairing form has to be shown.
+
 Connected, the toolbar holds **Connect/Disconnect** and the status, then:
 a **display** switch (only when the host has two or more displays), **Mouse**
 (Game / Desktop; Trackpad / Direct on a touch screen), **Mic** (on/off),
 **Ctrl+Alt+Del**, **Files** (only when files are offered or accepted),
-**Fullscreen** and **Settings ▾**. Settings is one flat dropdown of the
-things you change now and then; everything you set once is under its folded
-**Advanced** section (remembered). Click outside the dropdown or press Esc
-to close it.
+**Fullscreen** and **Settings ▾**. Settings is one scrolling dropdown with
+the sections **Display**, **Video**, **Audio**, **Controls**, **Stats** and
+**Host**; the row at its top jumps to each. Click outside the dropdown or
+press Esc to close it; a click or tap on the stream only closes it, and does
+not reach the host (the **Files** list closes the same way). While either is
+open, the keyboard and mouse work the panel and not the host: Tab moves
+through its controls. A game controller keeps driving the host.
+Narrow phones show **⚙** for Settings, and keep Mic (unless it is on) and
+Ctrl+Alt+Del out of the toolbar: they are in Settings and under **Keys**. At
+360 px wide and below the display switch leaves it too (**Settings >
+Display**).
+
+In fullscreen there is no toolbar. Move the mouse to the top edge to show a
+**Settings** button, or press **Ctrl+Alt+Shift+O**, which also releases a
+captured mouse (click the video to close Settings, and again to capture
+the mouse). On a touch screen
+**Settings** is with the buttons over the stream. Nothing you do in Settings
+goes to the host.
 
 ## Mouse and keyboard
 
@@ -48,6 +77,7 @@ All hotkeys are **Ctrl+Alt+Shift** plus:
 |---|---|
 | 1–9 | Switch display |
 | F | Fullscreen |
+| O | Open or close Settings |
 | M | Toggle relative and absolute mouse |
 | Q | Release the mouse |
 | E | Send Esc to the host |
@@ -56,7 +86,7 @@ All hotkeys are **Ctrl+Alt+Shift** plus:
 
 ## Stream settings
 
-Settings are remembered in this browser. **Reset to defaults** (Advanced)
+Settings are remembered in this browser. **Reset to defaults** (under Host)
 puts them all back. The host adapts the stream to the connection; these
 choices are the limits and the preference it works within.
 
@@ -68,8 +98,8 @@ In Settings:
   frame is coded as close to the desktop as the encoder allows, and the
   frame rate, up to Max FPS, drops to stay within the bitrate, so a still
   screen stays sharp and fast motion drops frames instead of going soft.
-  Choosing it also sets host-native resolution, 60 fps, Auto resolution
-  floor Off and Auto bitrate). Replaces the old *Quality*; a saved Speed,
+  Choosing it also sets host-native resolution, 60 fps, *Shrink picture if
+  slow: Never* and Auto bitrate). Replaces the old *Quality*; a saved Speed,
   Balanced or Clarity becomes Smooth, Balanced or Sharp, and a saved
   *Source* stays Source.
 - **Max resolution:** *Match this screen* (default) streams at this
@@ -79,8 +109,9 @@ In Settings:
 - **Max FPS:** the highest frame rate to ask for.
 - **Second monitor** streams another host display next to the first, each
   at its own full detail, as a second video. It needs about as much
-  bandwidth again. *Pop out* moves it to a window of its own, which you can
-  put on another screen of yours (double-click it for fullscreen; the
+  bandwidth again. *Pop out* (shown when the host has two or more displays)
+  moves it to a window of its own, turning it on first if it is off; you can
+  put that window on another screen of yours (double-click it for fullscreen; the
   browser may ask you to allow pop-ups first). Mouse, wheel and keys work in
   both. With *Mouse: Desktop*, moving across from one video to the other
   crosses between the host's monitors; in Game mode the host pointer simply
@@ -92,7 +123,7 @@ In Settings:
   [Microphone](audio-and-gamepads.md#microphone)).
 - **Show stats** toggles the overlay.
 
-In Advanced:
+Also in Settings:
 
 - **Codec:** *Auto* (the default) lets the host pick a codec its GPU encodes
   and this device decodes well, preferring hardware decoding; the menu shows
@@ -102,14 +133,15 @@ In Advanced:
 - **Max bitrate:** *Auto* picks from resolution and frame rate (20 Mb/s at
   1080p60). It is a ceiling: the host follows the network's measured
   bandwidth below it.
-- **Auto resolution floor:** how far the host may shrink the picture while
-  the connection is too slow (On = as low as needed, 75%, 50%, Off).
+- **Shrink picture if slow:** how small the host may make the picture while
+  the connection can't keep up with the full size (*As needed*, *Down to
+  75%*, *Down to 50%* or *Never*).
 - **Keyframe size**, **Skip dropped frames**, **Match host resolution**
   (switches the host display to the largest resolution that fits this
   screen, undone on disconnect; off by default; the host must also allow
   it in its settings).
 - **Audio bitrate** and **Audio frame:** game audio quality. *Host setting*
-  keeps the host's own (128 kb/s and 10 ms unless changed). 20 ms frames
+  keeps the host's own (192 kb/s and 10 ms unless changed). 20 ms frames
   sound better at the same bitrate and arrive 10 ms later. Changes apply
   immediately.
 - **Stats level**, and the shortcut list.
@@ -186,8 +218,13 @@ limits below.
 
 - The Settings dropdown spans a narrow screen and its controls are
   finger-sized. Buttons over the stream (top right) stay available in
-  fullscreen: **Fit** (while zoomed), **Keyboard**, **Keys** and
-  **Fullscreen**.
+  fullscreen: **Settings** (fullscreen only), **Fit** (while zoomed),
+  **Keyboard**, **Keys** and **Fullscreen**. **Keyboard** and **Keys** appear
+  once connected, and are greyed out while the connection is interrupted or
+  being retried.
+- Pinching the toolbar, Settings, or the pairing and connect screens zooms
+  the page. While the page is zoomed, touches on the stream only move the
+  page and nothing is sent to the host: pinch back out to carry on.
 - **Mouse: Trackpad** (Game) works as a trackpad: drag moves the cursor, tap
   clicks, two-finger tap right-clicks, two-finger drag scrolls. To drag
   (move a window, select text), tap and then touch again straight away and
@@ -196,6 +233,9 @@ limits below.
 - **Mouse: Direct** (Desktop) is direct touch: the cursor goes where your finger
   is. Tap clicks there, drag drags, hold or two-finger tap right-clicks,
   two-finger drag scrolls. A three-finger tap middle-clicks in both modes.
+- **Where to find the gestures:** **Settings > Controls** lists those of the
+  mode you are in. The first time you connect from a touch screen they also
+  show low on the stream until you press **Got it**.
 - **Pinch** zooms into the stream on the phone (the host's screen doesn't
   change), and moving the pinch pans. A two-finger drag still scrolls on the
   host; turn on **Pan** (shown while zoomed) to make it pan the view

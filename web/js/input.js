@@ -51,7 +51,9 @@ export function videoPoint(clientX, clientY, rect, videoW, videoH, clamp = false
 }
 
 export class InputCapture {
-  constructor({ session, video, video2 = null, stage, onHotkey, keyTarget = null, onKeySent = null, onReleaseAll = null, displaySize = null, displaySize2 = null, zoom = null, onBeforePaste = null }) {
+  constructor({ session, video, video2 = null, stage, onHotkey, keyTarget = null, onKeySent = null, onReleaseAll = null, displaySize = null, displaySize2 = null, zoom = null, onBeforePaste = null, blocked = null, pageZoomed = null }) {
+    this.blocked = blocked; // page UI is in use: nothing goes to the host
+    this.pageZoomed = pageZoomed; // touches move the page back, not the host
     this.session = session;
     this.video = video;
     this.video2 = video2;
@@ -118,6 +120,7 @@ export class InputCapture {
 
   // Input reaches the host only while the user has clearly handed it to the stream.
   get active() {
+    if (this.blocked?.()) return false;
     return this.locked || (this.mode === 'absolute' && this.stageFocused) || this.touchActive ||
       (!!this.keyTarget && document.activeElement === this.keyTarget);
   }
@@ -134,17 +137,24 @@ export class InputCapture {
 
     // Mouse events are taken at the document; ours() keeps toolbar clicks out of the stream.
     const fromTouch = (e) => e.sourceCapabilities?.firesTouchEvents === true;
-    const ours = (e) => (this.locked || e.target === v || (!!this.video2 && e.target === this.video2)) && !fromTouch(e);
-    document.addEventListener('mousedown', (e) => { if (ours(e)) this.onMouseDown(e); }, opt);
+    const ours = (e) => (this.locked || e.target === v || (!!this.video2 && e.target === this.video2)) && !fromTouch(e) && !this.pageZoomed?.() && !this.blocked?.();
+    // A pointer already on the video when capture starts gets no mouseenter. A locked pointer's
+    // events say nothing about where it is.
+    const onStage = (e) => {
+      if (!ours(e)) return false;
+      if (!this.locked) this.stageFocused = true;
+      return true;
+    };
+    document.addEventListener('mousedown', (e) => { if (onStage(e)) this.onMouseDown(e); }, opt);
     document.addEventListener('mouseup', (e) => { if (ours(e)) this.onMouseUp(e); }, opt);
     // Motion uses pointerrawupdate where it exists.
     const raw = 'onpointerrawupdate' in window;
     if (raw) {
       document.addEventListener('pointerrawupdate', (e) => {
-        if (e.pointerType !== 'touch' && ours(e)) this.onMouseMove(e);
+        if (e.pointerType !== 'touch' && onStage(e)) this.onMouseMove(e);
       }, opt);
     }
-    document.addEventListener('mousemove', (e) => { if (!raw && ours(e)) this.onMouseMove(e); }, opt);
+    document.addEventListener('mousemove', (e) => { if (onStage(e) && !raw) this.onMouseMove(e); }, opt);
     document.addEventListener('wheel', (e) => { if (ours(e)) this.onWheel(e); }, { ...opt, passive: false });
     v.addEventListener('contextmenu', (e) => e.preventDefault(), opt);
     this.stage.addEventListener('mouseenter', (e) => { if (!fromTouch(e)) this.stageFocused = true; }, opt);
@@ -157,6 +167,7 @@ export class InputCapture {
     if ('ontouchstart' in window) {
       // Touch events where there are any.
       const each = (e, fn) => {
+        if (this.pageZoomed?.()) return;
         e.preventDefault();
         const t = performance.now();
         this.batchTouch(() => { for (const c of e.changedTouches) fn(c, t); });
@@ -167,7 +178,7 @@ export class InputCapture {
       v.addEventListener('touchend', (e) => each(e, (c, t) => this.onTouchUp(c.identifier, t)), active);
       v.addEventListener('touchcancel', () => this.gestures.cancel(), opt);
     } else {
-      const touch = (e) => e.pointerType === 'touch';
+      const touch = (e) => e.pointerType === 'touch' && !this.pageZoomed?.();
       v.addEventListener('pointerdown', (e) => {
         if (!touch(e)) return;
         e.preventDefault();
@@ -403,6 +414,8 @@ export class InputCapture {
     if (!usage) return;
     e.preventDefault();
     e.stopPropagation();
+    // The auto-repeat of an Esc that closed a panel.
+    if (down && e.repeat && e.code === 'Escape' && !this.heldKeys.has(usage)) return;
     if (down) this.heldKeys.add(usage);
     else if (!this.heldKeys.delete(usage)) return;
     this.sendKey(usage, down);

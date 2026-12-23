@@ -391,6 +391,7 @@ impl Session {
                     self.sched.bitrate_cut();
                 }
             }
+            Command::Pause(paused) => self.sched.set_paused(Instant::now(), paused),
             Command::Resize(width, height, reply) => {
                 let result = self.resize(width, height);
                 if let Err(e) = &result {

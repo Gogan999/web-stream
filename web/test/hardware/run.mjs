@@ -29,6 +29,8 @@
 //   --skip LIST         comma list of: switch,input,mic,audio
 //   --chrome FILE       a Chrome to use instead of the installed Google Chrome
 //   --report FILE       where the JSON goes (default hardware-report.json)
+//   --headed-client     run the client Chrome with a window (hardware decode as a real user has it)
+//                       instead of headless; it opens small, low on the left of the first display
 //   --settings JSON     client settings merged over the defaults below, e.g. '{"codec":"h264","minScale":100}'
 //                       (without a codec the host picks one from what the browser decodes, and can change it)
 //   --synthetic[=N]     development: stream the host's synthetic source (needs a host built with
@@ -65,6 +67,7 @@ function parseArgs(argv) {
       case '--chrome': o.chrome = val(); break;
       case '--report': o.report = val(); break;
       case '--settings': o.settings = JSON.parse(val()); break;
+      case '--headed-client': o.headedClient = true; break;
       case '--synthetic': o.synthetic = Number(inline || 2); break;
       default: throw new Error(`unknown option ${argv[i]}`);
     }
@@ -191,7 +194,10 @@ async function run() {
   // 2. The host (every LAN address, as it runs for real) and the client.
   const host = await startHost(t, hostArgs, { bin: exe, ip: null, iceTcp: true });
   report.hostArgs = hostArgs;
-  const clientBrowser = await launch(['--use-fake-device-for-media-stream'], { headless: true });
+  const [x0, y0] = opts.positions[0];
+  const clientBrowser = opts.headedClient
+    ? await launch(['--use-fake-device-for-media-stream', `--window-position=${x0},${y0 + 900}`, '--window-size=640,400'])
+    : await launch(['--use-fake-device-for-media-stream'], { headless: true });
   const settings = { resolution: String(opts.height), fps: opts.fps, bitrate: String(opts.kbps), mouseMode: 'absolute', mic: false, ...opts.settings };
   const { page: client, errors } = await connect(clientBrowser, host, { settings });
   const [, config] = host.out.match(/streaming display=\d+ config=(.*)/) ?? [];

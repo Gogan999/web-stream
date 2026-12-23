@@ -56,6 +56,10 @@
 //   --runs N            repetitions of the whole profile x arm set (default 1)
 //   --seconds S         the impaired window measured (default 50)
 //   --lead S            clean link before the impairment, not measured (default 15)
+//   --shaped-lead       the lead runs on the profile too, from before the browser connects, so the
+//                       window measures the steady state on that link; without it, the window
+//                       starts with a step from a clean link (where the estimate has grown to
+//                       20+ Mb/s) down to the profile, which measures recovery from a capacity drop
 //   --gap S             pause between runs, for the GPU to settle (default 10)
 //   --seed-base N       first proxy seed (default 0); see Order
 //   --display N         the host display captured, as the host numbers them, from 1 (default 2)
@@ -84,6 +88,19 @@ import { hostCounters, parseLog } from './diaglog.mjs';
 
 const DEFAULT_PROFILES = '4000:3:20,2000:0:20,8000:0:20,4000:1:20,0:3:20';
 
+
+// Whether the host scaled the stream below the size the client asked for at any point in the
+// window (the stamps can't be read then, and a misread gives nonsense latencies).
+function scaledDown(r) {
+  const hs = r.heights ?? [];
+  return hs.length > 0 && Math.min(...hs) < Math.max(...hs, Number(String(r.settings?.resolution ?? 0)) || 0);
+}
+// A run counts in the summary if it is valid, or (soak.jsonl written before scaled-down runs were
+// kept) its only reason was the unreadable stamps of a scaled-down stream.
+function inSummary(r) {
+  return r.valid || (scaledDown(r) && r.reasons.length === 1 && r.reasons[0] === 'no stamped frames in the window');
+}
+
 function parseArgs(argv) {
   const o = { profiles: DEFAULT_PROFILES, arms: 'base=', runs: 1, seconds: 50, lead: 15, gap: 10, seedBase: 0, display: 2,
     size: '1920x1080', fps: 60, kbps: 20000, settings: {}, keepAwake: true };
@@ -106,6 +123,7 @@ function parseArgs(argv) {
       case '--runs': o.runs = number(); break;
       case '--seconds': o.seconds = number(); break;
       case '--lead': o.lead = number(); break;
+      case '--shaped-lead': o.shapedLead = true; break;
       case '--gap': o.gap = number(); break;
       case '--seed-base': o.seedBase = number(); break;
       case '--display': o.display = number(); break;
@@ -316,7 +334,7 @@ async function oneRun(o, item, ctx) {
   const t = { after: (fn) => cleanups.push(fn) }; // the shape lib/host.js wants
   // Conditions first, so the GPU sampler covers the whole run, start-up included.
   const cond = await startConditions(dir, { harness: 'soak', hostBin: o.hostBin, hostArgs, env: arm.env, diagFile, rep, arm: arm.name, profile, seed, shape,
-    settings, quality: settings.priority ?? 'balanced (client default)', leadSeconds: o.lead, windowSeconds: o.seconds, keepAwake: ctx.awake?.active ?? false,
+    settings, quality: settings.priority ?? 'balanced (client default)', leadSeconds: o.lead, shapedLead: !!o.shapedLead, windowSeconds: o.seconds, keepAwake: ctx.awake?.active ?? false,
   }).catch((e) => {
     rec.warnings.push(`no conditions.json: ${e.message}`);
     return null;
@@ -355,12 +373,13 @@ async function oneRun(o, item, ctx) {
     // loopback candidates on a PC with a LAN unless told to, and then ICE never connects.
     const client = await chrome.launch(['--use-fake-device-for-media-stream', '--allow-loopback-in-peer-connection'], { headless: true });
     rec.chrome = client.version();
+    if (o.shapedLead) net.set(shape);
     const session = await connect(client, host, { proxyPort: net.port, settings });
     errors = session.errors;
     rec.streamingConfig = (host.out.match(/streaming display=\d+ config=(.*)/) ?? [])[1] ?? null;
 
-    // 3. Clean link, then the profile from the first measured moment.
-    net.set({});
+    // 3. Clean link (unless --shaped-lead), then the profile from the first measured moment.
+    net.set(o.shapedLead ? shape : {});
     await sleep(o.lead * 1000);
     const p0 = net.stats();
     net.set(shape);
@@ -402,7 +421,9 @@ async function oneRun(o, item, ctx) {
   // Validity: kept either way, but a run that measured nothing must not pass for a clean one.
   if (rec.error) rec.reasons.push(`error: ${rec.error.split('\n')[0]}`);
   if (rec.client?.videoKbps == null || rec.client.videoKbps < 100) rec.reasons.push(`videoKbps ${rec.client?.videoKbps ?? 'none'} < 100`);
-  if (!rec.stamps?.frames) rec.reasons.push('no stamped frames in the window');
+  // The stamp blocks are only readable at full height: a stream the host has scaled down (the
+  // default minScale lets it) measures everything else, so it stays valid, without stamp latency.
+  if (!rec.stamps?.frames) (scaledDown(rec) ? rec.warnings : rec.reasons).push('no stamped frames in the window');
   if (rec.proxy && !rec.proxy.window.down.sent) rec.reasons.push('no media went through the proxy in the window (the impairment did not apply)');
   // Capture broke in the window: the stalls it causes are not the link's (see the header).
   if (rec.hostExit != null) rec.reasons.push(`host exited (${rec.hostExit}) during the run`);
@@ -458,12 +479,12 @@ function summarizeDir(dir) {
   };
   console.log(`${rows.length} runs in ${file}`);
   for (const [key, all] of groups) {
-    const rs = all.filter((r) => r.valid);
+    const rs = all.filter(inSummary);
     const seconds = sum(rs.map((r) => r.client?.seconds));
     const hostFrames = sum(rs.map((r) => r.host?.frames.encoded));
     const decoded = sum(rs.map((r) => r.client?.video?.framesDecoded));
     console.log(`\n${key}: ${rs.length}/${all.length} valid, ${round(seconds, 0)} s, ${hostFrames} host frames encoded, ${decoded} decoded`);
-    for (const r of all.filter((x) => !x.valid)) console.log(`  invalid ${r.dir}: ${r.reasons.join('; ')}`);
+    for (const r of all.filter((x) => !inSummary(x))) console.log(`  invalid ${r.dir}: ${r.reasons.join('; ')}`);
     if (!rs.length) continue;
     const col = (f) => rs.map(f);
     const lines = [
@@ -477,7 +498,7 @@ function summarizeDir(dir) {
       ['recovery IDRs/1000 frames', col((r) => per1000(r.host?.frames.idrRecovery, r.host?.frames.encoded))],
       ['videoKbps', col((r) => r.client?.videoKbps)],
       ['fps', col((r) => r.client?.video?.fps)],
-      ['stamp latency p50 ms', col((r) => r.stamps?.latencyMs?.p50)],
+      ['stamp latency p50 ms', col((r) => (scaledDown(r) ? null : r.stamps?.latencyMs?.p50))],
       ['holds/run', col((r) => r.host?.holds.starts)],
       ['bwe p50 kb/s', col((r) => r.host?.bweKbps.p50)],
     ];

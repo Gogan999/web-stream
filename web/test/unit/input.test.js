@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { videoPoint, wheelToDelta } from '../../js/input.js';
+import { videoPoint, wheelToDelta, InputCapture } from '../../js/input.js';
 
 test('videoPoint maps through letterboxing', () => {
   // 16:9 video in a 1000x1000 box: picture is 1000x562.5, top bar 218.75.
@@ -32,7 +32,8 @@ test('pairing error messages', () => {
   assert.match(pairingError(423, { error: 'locked' }), /Pair a device/);
   assert.match(pairingError(409, { error: 'busy' }), /Another device is pairing right now; try again in a minute/);
   assert.match(pairingError(410, {}), /Request code/);
-  assert.match(pairingError(500), /Pairing failed \(500\)/);
+  assert.match(pairingError(404), /Pairing failed \(404\)/);
+  assert.match(pairingError(500), /Can't reach the PC \(500\)/);
 });
 
 import { pictureScale } from '../../js/input.js';
@@ -52,4 +53,26 @@ test('absolute points leave out bars the host drew for a display of another shap
   assert.deepEqual(videoPoint(960, 134, rect, 1920, 1080, false, display), { x: 0.5, y: 0 });
   assert.equal(videoPoint(960, 100, rect, 1920, 1080, false, display), null);
   assert.deepEqual(pictureRect(1920, 1080, { width: 3840, height: 2160 }), { x: 0, y: 0, width: 1920, height: 1080 });
+});
+
+test('nothing is active while page UI blocks input, even with the pointer on the stream', () => {
+  let blocked = false;
+  const ic = new InputCapture({ session: {}, video: {}, stage: {}, blocked: () => blocked });
+  Object.defineProperty(ic, 'locked', { value: false });
+  ic.touchActive = true;
+  assert.equal(ic.active, true);
+  blocked = true;
+  assert.equal(ic.active, false);
+});
+
+test('the auto-repeat of an Esc whose press was not the host\'s stays here', () => {
+  const sent = [];
+  const ic = new InputCapture({ session: { sendInput: (_, buf) => sent.push(buf) }, video: {}, stage: {} });
+  Object.defineProperty(ic, 'active', { get: () => true });
+  const esc = (repeat) => ({ code: 'Escape', key: 'Escape', repeat, preventDefault() {}, stopPropagation() {} });
+  ic.onKey(esc(true), true);
+  assert.equal(sent.length, 0);
+  ic.onKey(esc(false), true);
+  ic.onKey(esc(true), true);
+  assert.equal(sent.length, 2, 'a held Esc pressed on the stream repeats');
 });

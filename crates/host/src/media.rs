@@ -13,11 +13,22 @@
 //! nothing is captured or encoded for an unpaired browser (GOAL-50 G-D2). Until the transport
 //! connects, the opened pipeline waits like a parked one ([`Parked`]), except that its frames are
 //! held back on this side of the transport ([`Gate`]) until it is in use and has produced a
-//! keyframe, so nothing leaves the host. It is dropped if nobody connects within [`PARK_FOR`] (a
-//! timer rather than the end of the signaling session, which this loop is not told about) or if it
-//! stops by itself. On connect it is picked up and asked for a keyframe; a connection that comes
-//! up while it is still opening waits for it instead of opening a second one. Game audio starts after the video is in place, so its start-up no longer sits in front of
-//! the first frame. The encoder probe runs when the host starts (`ws_capture::warm_encoders`).
+//! keyframe, so nothing leaves the host. It is dropped when the signaling session ends without
+//! connecting ([`Peer::live`]), when nobody connects within [`PARK_FOR`] (a backstop for a session
+//! that stays open while its peer connection never comes up), or if it stops by itself. On
+//! connect it is picked up and asked for a keyframe; a connection that comes up while it is still
+//! opening waits for it instead of opening a second one. It was opened before the browser's answer
+//! said which codecs it takes, so one in a codec the answer turned down is replaced at once
+//! ([`Media::use_prewarmed`]). Game audio starts after the video is in place, so its start-up no
+//! longer sits in front of the first frame. The encoder probe runs when the host starts
+//! (`ws_capture::warm_encoders`).
+//!
+//! Monitors that are asleep are woken when the transport connects, and video waits for them
+//! ([`wake`]). Nothing is opened ahead of the connection unless Windows says the monitors are on,
+//! and a connection that has to wait for them drops whatever was opened ahead, so the wait and
+//! the display it ends on are those of the old order. Waking the monitors at signaling time
+//! instead would move the pointer nudge in front of the connection, a change the user sees, so it
+//! is not done here.
 //!
 //! **Measurement switch:** `WS_G50_TTFF=old` (read once, `ws_capture::ttff_old`) restores the
 //! previous order exactly: nothing opens before the transport connects, audio starts before
@@ -55,12 +66,11 @@ use crate::scale::{self, AutoScale};
 use crate::serve::Event;
 use crate::update;
 use crate::uploads::{self, UploadMsg, UploadSession};
+use crate::wake::{self, Absent, Nudge, Report, Step, Wake};
 
 /// Encoded frames waiting for the hop to the transport.
 const FRAME_QUEUE: usize = 1;
-/// About 320 ms of 10 ms Opus packets. Audio is tiny; a queue shorter than a
-/// scheduling hiccup turns each hiccup into an audible dropout, while the
-/// browser's jitter buffer absorbs a burst far better than a gap.
+/// About 320 ms of 10 ms packets: a queue shorter than a scheduling hiccup drops audio.
 const AUDIO_QUEUE: usize = 32;
 const CONTROL_QUEUE: usize = 64;
 /// A pipeline that stopped by itself is restarted after this pause.
@@ -98,6 +108,9 @@ pub struct Peer {
     pub count: u64,
     /// The paired device the current one is for.
     pub device: String,
+    /// Whether its signaling session is still current. Once it ends, a pipeline opened ahead of
+    /// its connection is dropped (see the module docs).
+    pub live: bool,
 }
 
 /// What signaling tells media about the current peer connection.
@@ -161,6 +174,7 @@ pub async fn run(
     let (cursor_target, _) = watch::channel(CursorTarget::default());
     let Signaled { codecs, mut peers } = signaled;
     let clipboard = open_clipboard(&opts, &control_tx);
+    platform::watch_display_state();
     let mut media = Media {
         transport,
         config: opts.video.clone(),
@@ -168,6 +182,7 @@ pub async fn run(
         second: None,
         mic_enabled: false,
         audio: (opts.audio_kbps, opts.audio_frame_ms),
+        audio_redundant: Arc::default(),
         opts,
         control_tx,
         clipboard,
@@ -190,6 +205,9 @@ pub async fn run(
         refused_codecs: Vec::new(),
         decoders: None,
         live: None,
+        waking: None,
+        last_nudge: None,
+        absent: Absent::default(),
         parked: None,
         transfers: None,
         peer: 0,
@@ -280,6 +298,8 @@ enum Later {
     TransfersExpire { peer: u64 },
     /// The connection has been down for [`PARK_FOR`] since `session` ended.
     ParkExpire { session: u64 },
+    /// Time to look again for the monitors [`Media::waking`] waits for.
+    WakeTick { session: u64 },
     /// A pipeline opened ahead of the connection (see the module docs) is ready, or failed.
     Prewarmed(Box<Prewarmed>),
 }
@@ -362,6 +382,9 @@ struct Media {
     mic_enabled: bool,
     /// Game audio bitrate (kb/s) and Opus frame length (ms).
     audio: (u32, u32),
+    /// Set while the transport sends audio twice, so that every capture keeps frames small enough
+    /// for two to fit a packet.
+    audio_redundant: Arc<AtomicBool>,
     control_tx: mpsc::Sender<HostControl>,
     /// The shared clipboard; `None` when it is off (`--no-clipboard`) or this session cannot open
     /// the Windows clipboard.
@@ -403,6 +426,11 @@ struct Media {
     /// What the browser of this device last said it decodes; `None` until it says.
     decoders: Option<BrowserDecoders>,
     live: Option<Live>,
+    /// Set while the monitors are waking; video that isn't running yet starts when it ends.
+    waking: Option<Wake>,
+    /// Kept across connections: monitors woken for one may still be coming back for the next.
+    last_nudge: Option<Nudge>,
+    absent: Absent,
     /// Capture and game audio of the last connection, kept running for [`PARK_FOR`] after it
     /// dropped.
     parked: Option<Parked>,
@@ -532,6 +560,7 @@ impl Media {
                 let sent = std::mem::take(&mut *self.sent.lock().expect("sent stats lock"));
                 self.check_scale(&s, &sent);
                 self.check_bottleneck(&s, &sent);
+                follow_redundancy(&self.audio_redundant, &s);
                 self.report_stats(&s, sent);
             }
             TransportEvent::ChannelOpen(c) => {
@@ -592,6 +621,9 @@ impl Media {
     }
 
     fn start(&mut self) {
+        let started = Instant::now();
+        // Before anything chooses a display.
+        self.wake_monitors();
         if let Some(live) = &self.live {
             if let Some(v) = &live.video {
                 v.pipeline.request_keyframe();
@@ -601,7 +633,6 @@ impl Media {
             }
             return;
         }
-        let started = Instant::now();
         let old = ws_capture::ttff_old();
         tracing::info!("browser connected; starting media");
         let rumble = {
@@ -611,6 +642,7 @@ impl Media {
             }
         };
         let display_rect = self.chosen_display().map(|d| rect(&d));
+        let no_display = display_rect.is_none();
         let input = InputThread::start(display_rect, self.opts.gamepad, rumble)
             .inspect_err(|e| tracing::error!("input thread: {e}"))
             .ok();
@@ -622,16 +654,23 @@ impl Media {
         let (parked_video, mut parked_audio) = match parked {
             Some(p) => {
                 let chosen = self.chosen_display();
-                let video = if chosen.as_ref().map(|d| d.id) == Some(p.display) {
-                    let prewarmed = p.prewarmed.zip(chosen);
-                    Some((p.video, p.bitrate_kbps, prewarmed))
-                } else {
-                    if p.prewarmed.is_some() {
-                        ws_diag::diag!("prewarm", "dropped why=other_display");
-                    }
-                    drop_blocking(p.video);
-                    None
-                };
+                // Capture that ran while the monitors slept may have moved to another one.
+                let video =
+                    if self.waking.is_none() && chosen.as_ref().map(|d| d.id) == Some(p.display) {
+                        let prewarmed = p.prewarmed.zip(chosen);
+                        Some((p.video, p.bitrate_kbps, prewarmed))
+                    } else {
+                        if p.prewarmed.is_some() {
+                            let why = if self.waking.is_some() {
+                                "waking"
+                            } else {
+                                "other_display"
+                            };
+                            ws_diag::diag!("prewarm", "dropped why={why}");
+                        }
+                        drop_blocking(p.video);
+                        None
+                    };
                 (video, p.audio)
             }
             None => (None, None),
@@ -661,8 +700,11 @@ impl Media {
         }
         let how = if let Some((video, bitrate_kbps, prewarmed)) = parked_video {
             if let Some((gate, info)) = prewarmed {
-                self.use_prewarmed(video, &info, &gate);
-                "prewarmed"
+                if self.use_prewarmed(video, &info, &gate) {
+                    "prewarmed"
+                } else {
+                    "prewarm_outdated"
+                }
             } else {
                 tracing::info!("picking up the running capture");
                 self.attach_video(0, &video.pipeline);
@@ -677,15 +719,22 @@ impl Media {
                 self.sync_second();
                 "parked"
             }
-        } else if !old && self.prewarming.is_some() {
-            // It is attached when it is ready (`Later::Prewarmed`).
-            "waiting"
         } else {
-            if let Err(e) = self.start_video() {
-                tracing::error!("video: {e}");
-                self.error(format!("video is not available: {e}"));
+            if no_display && self.waking.is_none() {
+                self.wait_for_displays(Wake::new(Instant::now()));
             }
-            "opened"
+            if self.waking.is_some() {
+                // Video starts once the monitors are back (`Media::wake_tick`). A pipeline still
+                // opening was opened with the monitors on, but they went off or away since.
+                self.drop_prewarm("waking");
+                "waking"
+            } else if !old && self.prewarming.is_some() {
+                // It is attached when it is ready (`Later::Prewarmed`).
+                "waiting"
+            } else {
+                self.first_video();
+                "opened"
+            }
         };
         if !old {
             let audio = self.start_audio(parked_audio);
@@ -712,6 +761,7 @@ impl Media {
                 device: self.opts.audio_device.clone(),
                 bitrate: self.audio.0 * 1000,
                 frame_ms: self.audio.1,
+                redundant: self.audio_redundant.clone(),
             };
             match block_in_place(|| platform::start_loopback(config, tx)) {
                 Ok(capture) => {
@@ -728,19 +778,38 @@ impl Media {
         }
     }
 
+    /// Starts the video of a new connection.
+    fn first_video(&mut self) {
+        if let Err(e) = self.start_video() {
+            tracing::error!("video: {e}");
+            self.error(format!("video is not available: {e}"));
+        }
+    }
+
     /// Starts opening the video pipeline for the connection a paired browser's new signaling
-    /// session is setting up (see the module docs), unless video is already running or opening.
-    fn prewarm(&mut self) {
-        if !should_prewarm(
+    /// session is setting up (see the module docs), unless video is already running or opening,
+    /// or the session already ended (`session_live` false).
+    fn prewarm(&mut self, session_live: bool) {
+        let skip = prewarm_skip(
             ws_capture::ttff_old(),
             self.live.is_some() || self.parked.is_some() || self.prewarming.is_some(),
-        ) {
-            return;
+            session_live,
+            platform::display_state(),
+        );
+        match skip {
+            None => {}
+            // Both are what happens without the lever, so they are not logged.
+            Some(PrewarmSkip::Old | PrewarmSkip::Running) => return,
+            Some(why) => {
+                ws_diag::diag!("prewarm", "skipped why={}", why.name());
+                return;
+            }
         }
         let Some(info) = self.chosen_display() else {
             return;
         };
-        // The answer's codecs are not known yet: a pick it rules out is rebuilt on connect.
+        // The answer's codecs are not known yet: a pick it rules out is replaced on connect
+        // (`Media::use_prewarmed`).
         let Some(choice) = self.codec_choice() else {
             return;
         };
@@ -781,6 +850,20 @@ impl Media {
         });
     }
 
+    /// Gives up on the pipeline opened ahead of a connection, whether it is still opening (its
+    /// result is dropped when it comes) or parked waiting for the connection.
+    fn drop_prewarm(&mut self, why: &str) {
+        if let Some(id) = self.prewarming.take() {
+            ws_diag::diag!("prewarm", "dropped why={why} id={id}");
+        }
+        if self.parked.as_ref().is_some_and(|p| p.prewarmed.is_some()) {
+            ws_diag::diag!("prewarm", "dropped why={why}");
+            if let Some(parked) = self.parked.take() {
+                drop_blocking(parked);
+            }
+        }
+    }
+
     /// Takes a pipeline [`Media::prewarm`] opened: into the connection waiting for it, else parked
     /// until one comes up.
     fn prewarmed(&mut self, ready: Prewarmed) {
@@ -813,10 +896,7 @@ impl Media {
                 tracing::debug!("opening video ahead of the connection failed: {e}");
                 if waiting {
                     // The usual path, with its codec fallback and its message to the browser.
-                    if let Err(e) = self.start_video() {
-                        tracing::error!("video: {e}");
-                        self.error(format!("video is not available: {e}"));
-                    }
+                    self.first_video();
                 }
                 return;
             }
@@ -857,6 +937,8 @@ impl Media {
             audio: None,
             prewarmed: Some(gate),
         });
+        // A backstop: the end of the signaling session drops it sooner (`Media::sync_peer`), but
+        // a session can stay open without its peer connection ever coming up.
         let (tx, session) = (self.later_tx.clone(), self.session);
         tokio::spawn(async move {
             tokio::time::sleep(PARK_FOR).await;
@@ -865,16 +947,38 @@ impl Media {
     }
 
     /// Streams a pipeline opened ahead of the connection on `info`, as [`Media::start_video`]
-    /// would have.
-    fn use_prewarmed(&mut self, video: Video, info: &DisplayInfo, gate: &Gate) {
+    /// would have. `false` if it doesn't stream what the connection wants, most often because the
+    /// browser's answer, which came after it started opening, turned its codec down: then it is
+    /// dropped and the video opened again at once, as the old order does on connect. Waiting for a
+    /// rebuild instead ([`MIN_RESTART_GAP`]) would leave the browser a second of frames the
+    /// transport skips for their codec.
+    fn use_prewarmed(&mut self, video: Video, info: &DisplayInfo, gate: &Gate) -> bool {
+        if self.live.is_none() {
+            drop_blocking(video);
+            return false;
+        }
+        if !prewarm_fits(&video.config, self.wanted_video().as_ref()) {
+            ws_diag::diag!(
+                "prewarm",
+                "dropped why=outdated codec={:?} wanted={:?}",
+                video.config.codec,
+                self.streaming_codec()
+            );
+            tracing::debug!("the capture opened for this connection doesn't fit it; opening again");
+            drop_blocking(video);
+            self.first_video();
+            return false;
+        }
         tracing::info!("picking up the capture opened for this connection");
         self.attach_video(0, &video.pipeline);
         gate.open();
         video.pipeline.request_keyframe();
         let config = video.config.clone();
+        let displays = ws_capture::list_displays().unwrap_or_default();
+        self.absent.seen(&displays);
         let Some(live) = &mut self.live else {
             drop_blocking(video);
-            return;
+            return false;
         };
         live.bitrate_kbps = config.bitrate_kbps;
         live.video = Some(video);
@@ -891,10 +995,96 @@ impl Media {
             info.id.0
         );
         self.apply_bitrate(false);
-        if self.video_outdated() {
-            self.request_rebuild();
-        }
         self.sync_second();
+        true
+    }
+
+    /// What a pipeline opened now would be started with, its bitrate aside; `None` if the browser
+    /// accepted none of the codecs the host encodes.
+    fn wanted_video(&self) -> Option<VideoConfig> {
+        let codec = self.streaming_codec()?;
+        let (width, height) = scale::size(self.config.width, self.config.height, self.scale_step());
+        Some(VideoConfig {
+            codec,
+            width,
+            height,
+            ..self.config.clone()
+        })
+    }
+
+    /// Nudges monitors that aren't on, or takes up the wait for ones an earlier connection woke.
+    fn wake_monitors(&mut self) {
+        let state = platform::display_state();
+        if wake::should_nudge(state) {
+            block_in_place(platform::wake_displays);
+            let now = Instant::now();
+            self.last_nudge = Some(Nudge::new(now, state));
+            if self.waking.is_none() {
+                self.wait_for_displays(Wake::new(now));
+            }
+            if let Some(waking) = &mut self.waking {
+                waking.nudged(now, state);
+            }
+        } else if let (None, Some(nudge)) = (&self.waking, self.last_nudge) {
+            let displays = block_in_place(ws_capture::list_displays).unwrap_or_default();
+            let wanted = self.absent.wanted(&displays, self.display, self.second);
+            if let Some(wake) = nudge.resume(Instant::now(), &displays, &wanted) {
+                self.wait_for_displays(wake);
+            }
+        }
+    }
+
+    /// Waits for the monitors off the event loop.
+    fn wait_for_displays(&mut self, wake: Wake) {
+        self.waking = Some(wake);
+        self.schedule_wake_tick();
+    }
+
+    fn schedule_wake_tick(&self) {
+        let (tx, session) = (self.later_tx.clone(), self.session);
+        tokio::spawn(async move {
+            tokio::time::sleep(wake::TICK).await;
+            let _ = tx.send(Later::WakeTick { session }).await;
+        });
+    }
+
+    fn wake_tick(&mut self) {
+        let Some(mut waking) = self.waking.take() else {
+            return;
+        };
+        let displays = block_in_place(ws_capture::list_displays).unwrap_or_default();
+        let wanted = self.absent.wanted(&displays, self.display, self.second);
+        let state = platform::display_state();
+        match waking.step(Instant::now(), state, &displays, &wanted) {
+            Step::Wait { nudge } => {
+                if nudge {
+                    block_in_place(platform::wake_displays);
+                    self.last_nudge = Some(Nudge::new(Instant::now(), state));
+                }
+                self.waking = Some(waking);
+                self.schedule_wake_tick();
+            }
+            Step::Done(report) => {
+                self.absent.wait_ended(&displays, self.second);
+                match report {
+                    Some(Report::Woke(after)) => tracing::info!(
+                        ms = after.as_millis() as u64,
+                        "the monitors were asleep; woke them"
+                    ),
+                    Some(Report::DidNotWake(after)) => tracing::warn!(
+                        ms = after.as_millis() as u64,
+                        "the monitors did not all come on"
+                    ),
+                    None => {}
+                }
+                if self.live.as_ref().is_some_and(|l| l.video.is_none()) {
+                    self.first_video();
+                    // The list the browser has may be from before they woke.
+                    self.send_displays();
+                    self.display_changed();
+                }
+            }
+        }
     }
 
     /// Whether the running pipeline differs from what the current config asks for.
@@ -946,6 +1136,7 @@ impl Media {
             self.previous_bwe = Some((bps, Instant::now()));
         }
         self.rebuild_pending = false;
+        self.waking = None;
         self.autoscale.reset();
         self.bottleneck.reset();
         self.client_stats = None;
@@ -956,6 +1147,7 @@ impl Media {
         self.cursor_target.send_replace(CursorTarget::default());
         self.mic_enabled = false;
         self.audio = (self.opts.audio_kbps, self.opts.audio_frame_ms);
+        self.audio_redundant.store(false, Ordering::Relaxed);
         *self.sent.lock().expect("sent stats lock") = SentFrames::default();
         self.transport.clear_input_sink();
         if let Some(old) = self.parked.take() {
@@ -995,7 +1187,15 @@ impl Media {
     /// for the same one, transfers in progress end but the offers stay, and are made again once its
     /// `control` channel opens.
     fn sync_peer(&mut self) {
-        let Peer { count, device } = self.peers.borrow().clone();
+        let Peer {
+            count,
+            device,
+            live,
+        } = self.peers.borrow().clone();
+        if !live {
+            // Nobody is coming for a pipeline opened ahead of this session's connection.
+            self.drop_prewarm("ended");
+        }
         if count == self.peer {
             return;
         }
@@ -1014,7 +1214,7 @@ impl Media {
             }
         }
         // A paired browser's signaling session is setting up a peer connection.
-        self.prewarm();
+        self.prewarm(live);
     }
 
     fn new_uploads(&self) -> UploadSession {
@@ -1078,6 +1278,7 @@ impl Media {
         }
         self.stop_second();
         let displays = ws_capture::list_displays()?;
+        self.absent.seen(&displays);
         let info = pick_display(&displays, self.display)
             .ok_or_else(|| anyhow::anyhow!("no display to capture"))?
             .clone();
@@ -1442,7 +1643,8 @@ impl Media {
                     self.keyframe_requests.fetch_add(1, Ordering::Relaxed);
                     v.pipeline.request_keyframe();
                 }
-                if self.browser_asks_stalled(Instant::now()) {
+                // A restart now would settle for whichever monitor woke first.
+                if self.waking.is_none() && self.browser_asks_stalled(Instant::now()) {
                     tracing::warn!("the browser keeps asking for a keyframe; restarting video");
                     ws_diag::diag!("media_event", "stalled_restart");
                     if let Err(e) = self.start_video() {
@@ -1599,11 +1801,12 @@ impl Media {
         tracing::info!(kbps, frame_ms, "game audio");
     }
 
-    fn send_displays(&self) {
+    fn send_displays(&mut self) {
         let displays = ws_capture::list_displays().unwrap_or_else(|e| {
             tracing::debug!("list displays: {e}");
             Vec::new()
         });
+        self.absent.seen(&displays);
         let active = pick_display(&displays, self.display).map(|d| d.id);
         let second = self.second.filter(|id| Some(*id) != active);
         self.reply(HostControl::Displays {
@@ -1657,6 +1860,14 @@ impl Media {
                 .is_some_and(|t| t.elapsed() < MIN_RESTART_GAP)
         {
             self.error("the host resolution is still changing; try again in a moment".into());
+            return;
+        }
+        // Until it is back, another display would be changed in its place.
+        if self.waking.is_some()
+            && !block_in_place(ws_capture::list_displays)
+                .is_ok_and(|d| wake::listed(&d, &[self.display]))
+        {
+            self.error("the monitors are still waking; try again in a moment".into());
             return;
         }
         let Some(id) = self.chosen_display().map(|d| d.id) else {
@@ -1771,6 +1982,11 @@ impl Media {
                 }
             }
             Later::Prewarmed(ready) => self.prewarmed(*ready),
+            Later::WakeTick { session } => {
+                if session == self.session && self.live.is_some() {
+                    self.wake_tick();
+                }
+            }
             Later::TransfersExpire { peer } => {
                 if peer == self.peer && self.live.is_none() && self.transfers.take().is_some() {
                     tracing::info!("connection still down; file transfers ended");
@@ -2140,7 +2356,10 @@ impl Media {
         let accepted = self.codecs.borrow().clone();
         let browser = self.decoders.as_ref().filter(|b| b.auto);
         let encoders = if browser.is_some() {
-            ws_capture::encoders()
+            // Usually the cached result, but it probes (~170 ms: a D3D11 device and an encoder
+            // session per GPU) after a failed open dropped that, or while the probe at host start
+            // is still running, so it stays off the runtime's worker.
+            block_in_place(ws_capture::encoders)
         } else {
             &[]
         };
@@ -2246,10 +2465,51 @@ fn event_name(ev: &TransportEvent) -> &'static str {
     }
 }
 
-/// Whether a new signaling session should start opening video ahead of its connection: not with
-/// `WS_G50_TTFF=old`, and not when video is already `running` (live, parked or opening).
-fn should_prewarm(old: bool, running: bool) -> bool {
-    !old && !running
+/// Why a new signaling session does not open video ahead of its connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrewarmSkip {
+    /// `WS_G50_TTFF=old`.
+    Old,
+    /// Video is already live, parked or opening.
+    Running,
+    /// The signaling session ended before this loop heard of it.
+    Ended,
+    /// The monitors are off, dimmed or in an unknown state: they are woken on connect, and video
+    /// waits for them then (see [`Media::prewarm`]).
+    DisplaysOff,
+}
+
+impl PrewarmSkip {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Old => "old",
+            Self::Running => "running",
+            Self::Ended => "ended",
+            Self::DisplaysOff => "displays_off",
+        }
+    }
+}
+
+/// See [`PrewarmSkip`]; `None` to open video ahead of the connection. `running`: video is live,
+/// parked or opening; `session_live`: the signaling session is still current; `displays`: the
+/// console display state.
+fn prewarm_skip(
+    old: bool,
+    running: bool,
+    session_live: bool,
+    displays: Option<wake::DisplayState>,
+) -> Option<PrewarmSkip> {
+    if old {
+        Some(PrewarmSkip::Old)
+    } else if running {
+        Some(PrewarmSkip::Running)
+    } else if !session_live {
+        Some(PrewarmSkip::Ended)
+    } else if wake::should_nudge(displays) {
+        Some(PrewarmSkip::DisplaysOff)
+    } else {
+        None
+    }
 }
 
 /// Where a pipeline opened ahead of the connection goes when it is ready.
@@ -2271,6 +2531,19 @@ fn prewarm_place(live: Option<bool>, parked: bool) -> PrewarmPlace {
         None if !parked => PrewarmPlace::Parked,
         _ => PrewarmPlace::Unused,
     }
+}
+
+/// Whether a pipeline opened ahead of the connection with `opened` streams what the connection
+/// wants: `wanted` (see [`Media::wanted_video`]) apart from the bitrate, which changes without a
+/// new pipeline. `None` (no codec the browser accepted) never fits.
+fn prewarm_fits(opened: &VideoConfig, wanted: Option<&VideoConfig>) -> bool {
+    wanted.is_some_and(|w| {
+        *opened
+            == VideoConfig {
+                bitrate_kbps: opened.bitrate_kbps,
+                ..w.clone()
+            }
+    })
 }
 
 /// Holds back a pipeline opened ahead of the connection (see the module docs) until it is in use,
@@ -2376,6 +2649,10 @@ fn worth_changing(current: u32, target: u32) -> bool {
     f64::from(target.abs_diff(current)) >= f64::from(current) * step
 }
 
+fn follow_redundancy(flag: &AtomicBool, stats: &TransportStats) {
+    flag.store(stats.redundant_audio, Ordering::Relaxed);
+}
+
 /// Encoder bitrate for a bandwidth estimate, capped by the configured rate.
 fn target_kbps(bwe_bps: u64, max_kbps: u32) -> u32 {
     let kbps = (bwe_bps as f64 * BWE_HEADROOM / 1000.0) as u64;
@@ -2394,6 +2671,21 @@ fn computer_name() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_capture_follows_whether_the_transport_sends_audio_twice() {
+        let flag = AtomicBool::new(false);
+        // Loss alone does not count: the transport knows whether the receiver takes RED.
+        let mut stats = TransportStats {
+            egress_loss: Some(0.2),
+            ..Default::default()
+        };
+        follow_redundancy(&flag, &stats);
+        assert!(!flag.load(Ordering::Relaxed));
+        stats.redundant_audio = true;
+        follow_redundancy(&flag, &stats);
+        assert!(flag.load(Ordering::Relaxed));
+    }
+
     #[test]
     fn clipboard_text_is_not_logged() {
         let secret = "hunter2-correct-horse";
@@ -2476,12 +2768,71 @@ mod tests {
 
     #[test]
     fn video_opens_ahead_of_the_connection_only_in_the_new_arm() {
-        assert!(should_prewarm(false, false));
+        use wake::DisplayState::{Dimmed, Off, On};
+        assert_eq!(prewarm_skip(false, false, true, Some(On)), None);
         // Already live, parked or opening.
-        assert!(!should_prewarm(false, true));
+        assert_eq!(
+            prewarm_skip(false, true, true, Some(On)),
+            Some(PrewarmSkip::Running)
+        );
         // WS_G50_TTFF=old waits for the connection, as before.
-        assert!(!should_prewarm(true, false));
-        assert!(!should_prewarm(true, true));
+        assert_eq!(
+            prewarm_skip(true, false, true, Some(On)),
+            Some(PrewarmSkip::Old)
+        );
+        assert_eq!(
+            prewarm_skip(true, true, false, None),
+            Some(PrewarmSkip::Old)
+        );
+        // The session ended before its connection came up.
+        assert_eq!(
+            prewarm_skip(false, false, false, Some(On)),
+            Some(PrewarmSkip::Ended)
+        );
+        // Monitors that may be asleep are woken on connect, and video waits for them then.
+        for state in [Some(Off), Some(Dimmed), None] {
+            assert_eq!(
+                prewarm_skip(false, false, true, state),
+                Some(PrewarmSkip::DisplaysOff),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_prewarmed_pipeline_in_a_codec_the_answer_turned_down_is_replaced() {
+        let opened = VideoConfig {
+            codec: VideoCodec::H265,
+            bitrate_kbps: 8_000,
+            ..VideoConfig::default()
+        };
+        // Opened before the answer: the configured H.265, as nothing ruled it out yet.
+        assert_eq!(
+            codec::pick_codec(VideoCodec::H265, None, &[]),
+            Some(VideoCodec::H265)
+        );
+        // The answer only takes H.264, so the connection wants H.264.
+        let answer = [VideoCodec::H264];
+        let codec = codec::pick_codec(VideoCodec::H265, Some(&answer), &[]).unwrap();
+        let wanted = VideoConfig {
+            codec,
+            ..opened.clone()
+        };
+        assert!(!prewarm_fits(&opened, Some(&wanted)));
+        // No codec at all never fits: the usual open reports it to the browser.
+        assert!(!prewarm_fits(&opened, None));
+        // The same stream fits, whatever bitrate it was opened at.
+        let same = VideoConfig {
+            bitrate_kbps: 2_000,
+            ..opened.clone()
+        };
+        assert!(prewarm_fits(&opened, Some(&same)));
+        // Any other difference (a size from another scale step) does not.
+        let smaller = VideoConfig {
+            width: opened.width / 2,
+            ..opened.clone()
+        };
+        assert!(!prewarm_fits(&opened, Some(&smaller)));
     }
 
     #[test]

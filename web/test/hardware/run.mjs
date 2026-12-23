@@ -29,6 +29,8 @@
 //   --skip LIST         comma list of: switch,input,mic,audio
 //   --chrome FILE       a Chrome to use instead of the installed Google Chrome
 //   --report FILE       where the JSON goes (default hardware-report.json)
+//   --settings JSON     client settings merged over the defaults below, e.g. '{"codec":"h264","minScale":100}'
+//                       (without a codec the host picks one from what the browser decodes, and can change it)
 //   --synthetic[=N]     development: stream the host's synthetic source (needs a host built with
 //                       --features synthetic) and skip the pages, input and mic
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -62,6 +64,7 @@ function parseArgs(argv) {
       case '--skip': o.skip = val().split(','); break;
       case '--chrome': o.chrome = val(); break;
       case '--report': o.report = val(); break;
+      case '--settings': o.settings = JSON.parse(val()); break;
       case '--synthetic': o.synthetic = Number(inline || 2); break;
       default: throw new Error(`unknown option ${argv[i]}`);
     }
@@ -125,6 +128,8 @@ async function measure(client, ms) {
   const v0 = before.video, v1 = after.video, secs = (to - from) / 1000;
   return {
     ...s,
+    // Wall-clock span measured (ms since the epoch, this PC's clock), so host logs can be cut to it.
+    window: [Math.round(from), Math.round(to)],
     receivedFps: v1 && v0 ? +((v1.framesDecoded - v0.framesDecoded) / secs).toFixed(1) : null,
     receivedMbps: v1 && v0 ? +(((v1.bytesReceived - v0.bytesReceived) * 8) / secs / 1e6).toFixed(2) : null,
     framesDropped: v1.framesDropped - v0.framesDropped,
@@ -187,7 +192,7 @@ async function run() {
   const host = await startHost(t, hostArgs, { bin: exe, ip: null, iceTcp: true });
   report.hostArgs = hostArgs;
   const clientBrowser = await launch(['--use-fake-device-for-media-stream'], { headless: true });
-  const settings = { resolution: String(opts.height), fps: opts.fps, bitrate: String(opts.kbps), mouseMode: 'absolute', mic: false };
+  const settings = { resolution: String(opts.height), fps: opts.fps, bitrate: String(opts.kbps), mouseMode: 'absolute', mic: false, ...opts.settings };
   const { page: client, errors } = await connect(clientBrowser, host, { settings });
   const [, config] = host.out.match(/streaming display=\d+ config=(.*)/) ?? [];
   report.streamingConfig = config ?? null;
@@ -206,9 +211,15 @@ async function run() {
   }
 
   // 4. Display switching.
+  let switchOrder = [1, 0, 1, 0];
   const ids = Array.from({ length: synthetic ? opts.synthetic : opts.positions.length }, (_, i) => i);
   if (!opts.skip.includes('switch') && ids.length > 1) {
-    report.phases.switch = await switching(client, [1, 0, 1, 0]);
+    // Away from the display the stream started on and back, twice, so the later phases measure
+    // the same display as the steady one (--host-arg --display picks it).
+    const start = steady.displays[0] ?? 0;
+    const other = ids.find((i) => i !== start);
+    switchOrder = [other, start, other, start];
+    report.phases.switch = await switching(client, switchOrder);
     say(`display switches: ${report.phases.switch.map((s) => `${s.to}:${s.switchMs}ms${s.mixed ? ' MIXED' : ''}`).join(' ')}`);
   } else if (!opts.skip.includes('switch')) {
     say('display switching skipped: only one display in --displays');
@@ -280,7 +291,7 @@ async function run() {
     const l = report.phases.loaded;
     say(`  under load: ${l.receivedFps} fps, latency p50 ${l.latencyMs.p50} / p95 ${l.latencyMs.p95} ms, ${l.freezes} freezes, ${l.framesDropped} dropped`);
     if (!opts.skip.includes('switch') && ids.length > 1) {
-      report.phases.loadedSwitch = await switching(client, [1, 0, 1, 0]);
+      report.phases.loadedSwitch = await switching(client, switchOrder);
       say(`display switches under load: ${report.phases.loadedSwitch.map((s) => `${s.to}:${s.switchMs}ms`).join(' ')}`);
     }
     await load.context().browser().close().catch(() => {});

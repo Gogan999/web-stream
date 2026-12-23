@@ -30,7 +30,7 @@ function setup({ permission = 'granted', writes = true, reads = true, text = '' 
   const storage = new Map();
   const clip = new ClipboardSync({
     sendControl: (m) => sent.push(m), notify: (t) => notes.push(t), onChange: () => changes++,
-    nav, doc, ackTimeoutMs: 20,
+    nav, doc, ackTimeoutMs: 20, lateAnswerMs: 100,
     storage: { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v) },
   });
   return { clip, sent, notes, board, storage, changes: () => changes };
@@ -201,4 +201,72 @@ test('other keys are not delayed', () => {
   cap.sendKey = InputCapture.prototype.sendKey;
   cap.sendKey(HID.KeyC, true);
   assert.deepEqual(log, [0x05]);
+});
+
+test('a second sender of text still on its way waits for the host too', async () => {
+  const { clip, sent } = setup({ text: 'new' });
+  clip.setAvailable(true);
+  const first = clip.pushText('new');
+  let pasted = false;
+  const paste = clip.pushText('new').then((ok) => { pasted = true; return ok; });
+  await new Promise((r) => setTimeout(r));
+  assert.equal(pasted, false, 'the keys wait');
+  assert.equal(sent.length, 1);
+  clip.onControl({ type: 'clipboardSet', ok: true });
+  assert.deepEqual(await Promise.all([first, paste]), [true, true]);
+  assert.equal(await clip.pushText('new'), true, 'once set, nothing to wait for');
+  assert.equal(sent.length, 1);
+});
+
+test('text the host refused or never acknowledged is sent again', async () => {
+  for (const [how, answer] of [['refused', (clip) => clip.onControl({ type: 'clipboardSet', ok: false })], ['timed out', () => {}]]) {
+    const { clip, sent } = setup({ text: 'new' });
+    clip.setAvailable(true);
+    const both = [clip.pushText('new'), clip.pushText('new')];
+    answer(clip);
+    assert.deepEqual(await Promise.all(both), [false, false], how);
+    assert.equal(sent.length, 1, how);
+    const again = clip.pushText('new');
+    assert.equal(sent.length, 2, how);
+    clip.onControl({ type: 'clipboardSet', ok: true });
+    assert.equal(await again, true, how);
+  }
+});
+
+test('an answer that comes after the timeout does not answer for the next text', async () => {
+  const { clip } = setup();
+  clip.lateAnswerMs = 200;
+  clip.setAvailable(true);
+  assert.equal(await clip.pushText('one'), false);
+  let second;
+  const two = clip.pushText('two').then((ok) => { second = ok; });
+  clip.onControl({ type: 'clipboardSet', ok: true }); // one's, late
+  await settle();
+  assert.equal(second, undefined, 'two still waits');
+  clip.onControl({ type: 'clipboardSet', ok: false }); // two's own
+  await two;
+  assert.equal(second, false);
+  assert.equal(clip.waiters.length, 0);
+});
+
+test('a dropped answer stops counting after a while', async () => {
+  const { clip } = setup();
+  clip.lateAnswerMs = 30;
+  clip.setAvailable(true);
+  assert.equal(await clip.pushText('one'), false); // never answered
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(clip.waiters.length, 0);
+  const two = clip.pushText('two');
+  clip.onControl({ type: 'clipboardSet', ok: true });
+  assert.equal(await two, true);
+});
+
+test('answers in time go to their own texts, in order', async () => {
+  const { clip } = setup();
+  clip.setAvailable(true);
+  const both = [clip.pushText('one'), clip.pushText('two')];
+  clip.onControl({ type: 'clipboardSet', ok: true });
+  clip.onControl({ type: 'clipboardSet', ok: false });
+  assert.deepEqual(await Promise.all(both), [true, false]);
+  assert.equal(clip.waiters.length, 0);
 });

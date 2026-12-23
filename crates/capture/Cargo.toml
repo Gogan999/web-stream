@@ -6,6 +6,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[[example]]
+name = "quality"
+# Its BD-rate maths is unit tested.
+test = true
+
 [dependencies]
 ws-proto.workspace = true
 ws-diag.workspace = true

@@ -2,6 +2,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,8 @@ const MAX_MANIFEST: u64 = 1 << 20;
 /// Largest installer size a manifest may claim.
 const MAX_INSTALLER: u64 = 1 << 30;
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the installer download may bring nothing. It has no limit as a whole.
+const DOWNLOAD_IDLE: Duration = Duration::from_secs(60);
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -112,12 +115,22 @@ fn agent(https_only: bool) -> ureq::Agent {
 
 /// Asks GitHub for the latest release; `Some` if it is newer than this app.
 pub fn check_latest() -> anyhow::Result<Option<Release>> {
-    check_url(&agent(true), MANIFEST_URL, VERSION)
+    check_url(&agent(true), MANIFEST_URL, VERSION, TIMEOUT)
 }
 
-fn check_url(agent: &ureq::Agent, url: &str, current: &str) -> anyhow::Result<Option<Release>> {
+fn check_url(
+    agent: &ureq::Agent,
+    url: &str,
+    current: &str,
+    body_timeout: Duration,
+) -> anyhow::Result<Option<Release>> {
+    // A check that never ends blocks every later one. Set here, not on the agent: the installer is
+    // large and may take any time on a slow line.
     let mut resp = agent
         .get(url)
+        .config()
+        .timeout_recv_body(Some(body_timeout))
+        .build()
         .call()
         .map_err(|e| anyhow::anyhow!("could not reach GitHub: {e}"))?;
     let body = resp
@@ -133,9 +146,18 @@ fn check_url(agent: &ureq::Agent, url: &str, current: &str) -> anyhow::Result<Op
 pub fn download(
     release: &Release,
     dir: &Path,
+    cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64),
 ) -> anyhow::Result<PathBuf> {
-    download_from(&agent(true), &release.url(), release, dir, progress)
+    download_from(
+        &agent(true),
+        &release.url(),
+        release,
+        dir,
+        DOWNLOAD_IDLE,
+        cancel,
+        progress,
+    )
 }
 
 fn download_from(
@@ -143,17 +165,21 @@ fn download_from(
     url: &str,
     release: &Release,
     dir: &Path,
+    idle: Duration,
+    cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64),
 ) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
     clean_dir(dir);
     let target = dir.join(&release.name);
-    let part = dir.join(format!("{}.part", release.name));
-    let result = fetch_to(agent, url, release, &part, progress)
+    // Its own name: a cancelled download that is still stalled must not touch a later one's file.
+    static ATTEMPT: AtomicU64 = AtomicU64::new(0);
+    let attempt = ATTEMPT.fetch_add(1, Ordering::Relaxed);
+    let part = dir.join(format!("{}.{attempt}.part", release.name));
+    let result = fetch_to(agent, url, release, &part, idle, cancel, progress)
         .and_then(|()| std::fs::rename(&part, &target).context("could not save the download"));
     if let Err(e) = result {
         let _ = std::fs::remove_file(&part);
-        let _ = std::fs::remove_file(&target);
         return Err(e);
     }
     Ok(target)
@@ -164,10 +190,15 @@ fn fetch_to(
     url: &str,
     release: &Release,
     part: &Path,
+    idle: Duration,
+    cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64),
 ) -> anyhow::Result<()> {
     let resp = agent
         .get(url)
+        .config()
+        .timeout_per_read(Some(idle))
+        .build()
         .call()
         .map_err(|e| anyhow::anyhow!("could not download the update: {e}"))?;
     let mut body = resp.into_body();
@@ -179,9 +210,21 @@ fn fetch_to(
     let mut total = 0u64;
     let mut last = Instant::now();
     loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| anyhow::anyhow!("the download was interrupted: {e}"))?;
+        let n = reader.read(&mut buf).map_err(|e| {
+            let inner = e.get_ref().and_then(|e| e.downcast_ref::<ureq::Error>());
+            if matches!(inner, Some(ureq::Error::Timeout(_))) {
+                anyhow::anyhow!(
+                    "the download stalled: nothing arrived for {} s; press Check for updates to \
+                     try again",
+                    idle.as_secs()
+                )
+            } else {
+                anyhow::anyhow!("the download was interrupted: {e}")
+            }
+        })?;
+        if cancel.load(Ordering::Relaxed) {
+            bail!("the download was cancelled");
+        }
         if n == 0 {
             break;
         }
@@ -329,75 +372,299 @@ pub enum State {
     Failed(String),
 }
 
+/// Where releases come from: GitHub, or a stand-in in tests.
+pub trait Source: Send + Sync {
+    fn latest(&self) -> anyhow::Result<Option<Release>>;
+    fn download(
+        &self,
+        release: &Release,
+        dir: &Path,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+    ) -> anyhow::Result<PathBuf>;
+}
+
+struct GitHub;
+
+impl Source for GitHub {
+    fn latest(&self) -> anyhow::Result<Option<Release>> {
+        check_latest()
+    }
+
+    fn download(
+        &self,
+        release: &Release,
+        dir: &Path,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+    ) -> anyhow::Result<PathBuf> {
+        download(release, dir, cancel, progress)
+    }
+}
+
+const ASKING: &str = "Asking GitHub...";
+
+struct Inner {
+    state: State,
+    /// The latest download's own flag. Once set, whatever that download still reports is ignored.
+    cancel: Arc<AtomicBool>,
+    /// Whether the check that is running should fetch what it finds.
+    fetch: bool,
+    /// How looking again went while a release is [`State::Ready`], which stays as it is.
+    note: Option<String>,
+}
+
 /// The check and the download run on their own threads; the window reads [`Updater::state`].
+/// Nothing here installs anything.
 #[derive(Clone)]
 pub struct Updater {
-    state: Arc<Mutex<State>>,
+    inner: Arc<Mutex<Inner>>,
     repaint: Arc<dyn Fn() + Send + Sync>,
     dir: PathBuf,
+    source: Arc<dyn Source>,
 }
 
 impl Updater {
     pub fn new(data_dir: &Path, repaint: impl Fn() + Send + Sync + 'static) -> Self {
+        Self::with_source(data_dir, repaint, Arc::new(GitHub))
+    }
+
+    pub fn with_source(
+        data_dir: &Path,
+        repaint: impl Fn() + Send + Sync + 'static,
+        source: Arc<dyn Source>,
+    ) -> Self {
         Self {
-            state: Arc::new(Mutex::new(State::Idle)),
+            inner: Arc::new(Mutex::new(Inner {
+                state: State::Idle,
+                cancel: Arc::default(),
+                fetch: false,
+                note: None,
+            })),
             repaint: Arc::new(repaint),
             dir: updates_dir(data_dir),
+            source,
         }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().expect("updater lock")
     }
 
     pub fn state(&self) -> State {
-        self.state.lock().expect("updater lock").clone()
+        self.lock().state.clone()
     }
 
     pub fn set(&self, s: State) {
-        *self.state.lock().expect("updater lock") = s;
+        self.lock().state = s;
         (self.repaint)();
     }
 
-    /// Looks for a newer release, unless one is already running.
-    pub fn check(&self) {
-        {
-            let mut s = self.state.lock().expect("updater lock");
-            if matches!(*s, State::Checking | State::Downloading(..)) {
-                return;
+    pub fn note(&self) -> Option<String> {
+        self.lock().note.clone()
+    }
+
+    /// Looks for a newer release; `download`: and fetches it. While one is ready it stays ready
+    /// unless there is a different one to fetch.
+    pub fn check(&self, download: bool) {
+        let ready = {
+            let mut inner = self.lock();
+            match &inner.state {
+                State::Checking => {
+                    // The check already running takes over the request.
+                    inner.fetch |= download;
+                    return;
+                }
+                State::Downloading(..) => return,
+                State::Ready(r, _) => {
+                    if !download || inner.note.as_deref() == Some(ASKING) {
+                        return;
+                    }
+                    let r = r.clone();
+                    inner.note = Some(ASKING.into());
+                    Some(r)
+                }
+                _ => {
+                    inner.state = State::Checking;
+                    inner.note = None;
+                    inner.fetch = download;
+                    None
+                }
             }
-            *s = State::Checking;
-        }
-        (self.repaint)();
-        let me = self.clone();
-        std::thread::spawn(move || {
-            let next = match check_latest() {
-                Ok(Some(r)) => State::Available(r),
-                Ok(None) => State::UpToDate,
-                Err(e) => State::Failed(format!("{e:#}")),
-            };
-            me.set(next);
-        });
-    }
-
-    /// Downloads and verifies the available release.
-    pub fn download(&self) {
-        let release = {
-            let mut s = self.state.lock().expect("updater lock");
-            let State::Available(r) = &*s else { return };
-            let r = r.clone();
-            *s = State::Downloading(r.clone(), 0);
-            r
         };
         (self.repaint)();
         let me = self.clone();
         std::thread::spawn(move || {
-            let mut progress = |n| {
-                *me.state.lock().expect("updater lock") = State::Downloading(release.clone(), n);
-                (me.repaint)();
-            };
-            let next = match download(&release, &me.dir, &mut progress) {
-                Ok(path) => State::Ready(release.clone(), path),
+            let found = me.source.latest();
+            match ready {
+                Some(ready) => me.looked_again(&ready, found),
+                None => me.looked(found),
+            }
+        });
+    }
+
+    fn looked(&self, found: anyhow::Result<Option<Release>>) {
+        let fetch = {
+            let mut inner = self.lock();
+            inner.state = match found {
+                Ok(Some(r)) => State::Available(r),
+                Ok(None) => State::UpToDate,
                 Err(e) => State::Failed(format!("{e:#}")),
             };
-            me.set(next);
+            inner.fetch
+        };
+        (self.repaint)();
+        if fetch {
+            self.download();
+        }
+    }
+
+    fn looked_again(&self, ready: &Release, found: anyhow::Result<Option<Release>>) {
+        let newer = {
+            let mut inner = self.lock();
+            // An install that failed meanwhile has replaced the state with its error.
+            if !matches!(&inner.state, State::Ready(r, _) if r == ready) {
+                inner.note = None;
+                return;
+            }
+            match found {
+                Ok(Some(r)) if r != *ready => {
+                    inner.note = None;
+                    inner.state = State::Available(r);
+                    true
+                }
+                Ok(_) => {
+                    inner.note = Some("There is nothing newer than the downloaded version.".into());
+                    false
+                }
+                Err(e) => {
+                    inner.note = Some(format!("could not look for a newer version: {e:#}"));
+                    false
+                }
+            }
+        };
+        (self.repaint)();
+        if newer {
+            self.download();
+        }
+    }
+
+    /// Downloads and verifies the available release.
+    pub fn download(&self) {
+        let (release, cancel) = {
+            let mut inner = self.lock();
+            let State::Available(r) = &inner.state else {
+                return;
+            };
+            let r = r.clone();
+            inner.state = State::Downloading(r.clone(), 0);
+            inner.cancel = Arc::default();
+            (r, inner.cancel.clone())
+        };
+        (self.repaint)();
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let mut progress = |n| me.report(&cancel, State::Downloading(release.clone(), n));
+            let result = me
+                .source
+                .download(&release, &me.dir, &cancel, &mut progress);
+            let next = match result {
+                Ok(path) => State::Ready(release, path),
+                Err(e) => State::Failed(format!("{e:#}")),
+            };
+            me.report(&cancel, next);
         });
+    }
+
+    /// A download's news, unless it was cancelled.
+    fn report(&self, cancel: &AtomicBool, state: State) {
+        {
+            let mut inner = self.lock();
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            inner.state = state;
+        }
+        (self.repaint)();
+    }
+
+    /// Offers the release again at once, without waiting for the running download to notice. Does
+    /// nothing to a finished one.
+    pub fn cancel(&self) {
+        {
+            let mut inner = self.lock();
+            let State::Downloading(r, _) = &inner.state else {
+                return;
+            };
+            let r = r.clone();
+            inner.cancel.store(true, Ordering::Relaxed);
+            inner.state = State::Available(r);
+        }
+        (self.repaint)();
+    }
+}
+
+/// A release source that does what the test says, without a network.
+#[cfg(test)]
+pub mod fake {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    /// Ends one download: `Ok`, or the error it fails with.
+    pub type Finish = mpsc::Sender<Result<(), &'static str>>;
+
+    pub struct Fake {
+        /// Each download hands the test its way to end it.
+        downloads: mpsc::Sender<Finish>,
+        /// Held by a test to keep a check waiting.
+        pub latest: Mutex<Option<Release>>,
+    }
+
+    pub fn release() -> Release {
+        Release {
+            version: "9.0.0".into(),
+            notes: String::new(),
+            name: "web-stream-setup-9.0.0.exe".into(),
+            size: 2_000_000,
+            sha256: "0".repeat(64),
+        }
+    }
+
+    pub fn source(release: Option<Release>) -> (Arc<Fake>, mpsc::Receiver<Finish>) {
+        let (downloads, started) = mpsc::channel();
+        let latest = Mutex::new(release);
+        (Arc::new(Fake { downloads, latest }), started)
+    }
+
+    impl Source for Fake {
+        fn latest(&self) -> anyhow::Result<Option<Release>> {
+            Ok(self.latest.lock().expect("fake release").clone())
+        }
+
+        fn download(
+            &self,
+            release: &Release,
+            dir: &Path,
+            _: &AtomicBool,
+            progress: &mut dyn FnMut(u64),
+        ) -> anyhow::Result<PathBuf> {
+            let (finish, outcome) = mpsc::channel();
+            self.downloads.send(finish)?;
+            outcome.recv()?.map_err(|e| anyhow::anyhow!(e))?;
+            progress(release.size);
+            // Never written: nothing a test does can run it.
+            Ok(dir.join(&release.name))
+        }
+    }
+
+    /// Waits for the updater's threads to reach a state.
+    pub fn wait(updater: &Updater, reached: impl Fn(&State) -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !reached(&updater.state()) {
+            assert!(Instant::now() < end, "stuck at {:?}", updater.state());
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -496,6 +763,34 @@ mod tests {
         format!("http://127.0.0.1:{port}/setup.exe")
     }
 
+    #[test]
+    fn a_manifest_that_stalls_after_its_headers_fails_the_check() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/manifest.json", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = [0u8; 2048];
+                let _ = s.read(&mut req);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+                // Sends no body, and holds the connection until the client drops it.
+                while s.read(&mut req).is_ok_and(|n| n > 0) {}
+            }
+        });
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let timeout = Duration::from_millis(300);
+            let _ = done.send(check_url(&agent(false), &url, "0.0.1", timeout));
+        });
+        let err = result
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the check never ended")
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("could not read the update manifest"),
+            "{err:#}"
+        );
+    }
+
     fn release_for(body: &[u8]) -> Release {
         Release {
             version: "0.3.0".into(),
@@ -517,12 +812,84 @@ mod tests {
             &url,
             &release_for(&body),
             dir.path(),
+            DOWNLOAD_IDLE,
+            &AtomicBool::new(false),
             &mut |n| last = n,
         )
         .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), body);
         assert_eq!(last, body.len() as u64);
-        assert!(!dir.path().join("web-stream-setup-0.3.0.exe.part").exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// Serves `body` on localhost in ten pieces, `gap` apart, stopping after `pieces` of them
+    /// without closing the connection.
+    fn serve_slowly(body: Vec<u8>, pieces: usize, gap: Duration) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/setup.exe", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = [0u8; 2048];
+                let _ = s.read(&mut req);
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                let _ = s.write_all(head.as_bytes());
+                for piece in body.chunks(body.len().div_ceil(10)).take(pieces) {
+                    std::thread::sleep(gap);
+                    let _ = s.write_all(piece);
+                }
+                while s.read(&mut req).is_ok_and(|n| n > 0) {}
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn a_download_that_stalls_fails_and_leaves_nothing() {
+        let body = vec![7u8; 100_000];
+        let url = serve_slowly(body.clone(), 4, Duration::ZERO);
+        let dir = tempfile::tempdir().unwrap();
+        let release = release_for(&body);
+        let path = dir.path().to_path_buf();
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(download_from(
+                &agent(false),
+                &url,
+                &release,
+                &path,
+                Duration::from_secs(1),
+                &AtomicBool::new(false),
+                &mut |_| {},
+            ));
+        });
+        let err = result
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the download never ended")
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("stalled") && format!("{err:#}").contains("try again"),
+            "{err:#}"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_slow_download_that_keeps_arriving_finishes() {
+        let body = vec![7u8; 100_000];
+        // Twice the idle limit from end to end, never a quarter of it without data.
+        let url = serve_slowly(body.clone(), 10, Duration::from_millis(200));
+        let dir = tempfile::tempdir().unwrap();
+        let path = download_from(
+            &agent(false),
+            &url,
+            &release_for(&body),
+            dir.path(),
+            Duration::from_secs(1),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), body);
     }
 
     #[test]
@@ -535,6 +902,8 @@ mod tests {
             &url,
             &release_for(&body),
             dir.path(),
+            DOWNLOAD_IDLE,
+            &AtomicBool::new(false),
             &mut |_| {},
         )
         .unwrap_err();
@@ -553,6 +922,8 @@ mod tests {
                 &short,
                 &release_for(&body),
                 dir.path(),
+                DOWNLOAD_IDLE,
+                &AtomicBool::new(false),
                 &mut |_| {}
             )
             .is_err()
@@ -564,6 +935,8 @@ mod tests {
                 &long,
                 &release_for(&body),
                 dir.path(),
+                DOWNLOAD_IDLE,
+                &AtomicBool::new(false),
                 &mut |_| {}
             )
             .is_err()
@@ -634,10 +1007,139 @@ mod tests {
     #[test]
     #[ignore = "needs the internet"]
     fn live_manifest_parses() {
-        let r = check_url(&agent(true), MANIFEST_URL, "0.0.1")
+        let r = check_url(&agent(true), MANIFEST_URL, "0.0.1", TIMEOUT)
             .unwrap()
             .unwrap();
         println!("{r:?}");
         assert!(r.name.starts_with("web-stream-setup-"));
+    }
+
+    #[test]
+    fn a_cancelled_download_leaves_nothing_behind() {
+        let body = vec![7u8; 300_000];
+        let url = serve_once(body.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let err = download_from(
+            &agent(false),
+            &url,
+            &release_for(&body),
+            dir.path(),
+            DOWNLOAD_IDLE,
+            &AtomicBool::new(true),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("cancelled"), "{err:#}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    type Started = std::sync::mpsc::Receiver<fake::Finish>;
+
+    fn updater(release: Option<Release>) -> (Updater, Started, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, started) = fake::source(release);
+        (
+            Updater::with_source(dir.path(), || {}, source),
+            started,
+            dir,
+        )
+    }
+
+    fn next(started: &Started) -> fake::Finish {
+        started.recv_timeout(Duration::from_secs(5)).unwrap()
+    }
+
+    #[test]
+    fn a_check_that_downloads_ends_ready() {
+        let (u, started, _dir) = updater(Some(fake::release()));
+        u.check(true);
+        next(&started).send(Ok(())).unwrap();
+        fake::wait(&u, |s| matches!(s, State::Ready(..)));
+        // A cancel that comes too late changes nothing.
+        u.cancel();
+        assert!(matches!(u.state(), State::Ready(..)));
+    }
+
+    #[test]
+    fn asking_to_download_during_a_check_that_only_looks_downloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, started) = fake::source(Some(fake::release()));
+        let u = Updater::with_source(dir.path(), || {}, source.clone());
+        let held = source.latest.lock().unwrap();
+        u.check(false);
+        u.check(true);
+        drop(held);
+        next(&started).send(Ok(())).unwrap();
+        fake::wait(&u, |s| matches!(s, State::Ready(..)));
+        assert!(started.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_ready_release_stays_until_there_is_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, started) = fake::source(Some(fake::release()));
+        let u = Updater::with_source(dir.path(), || {}, source.clone());
+        u.check(true);
+        next(&started).send(Ok(())).unwrap();
+        fake::wait(&u, |s| matches!(s, State::Ready(..)));
+        let looked = |u: &Updater| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while u.note().as_deref() == Some(ASKING) {
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // The same release again, then none at all.
+        for latest in [Some(fake::release()), None] {
+            *source.latest.lock().unwrap() = latest;
+            u.check(true);
+            looked(&u);
+            assert!(matches!(u.state(), State::Ready(..)));
+            assert!(u.note().unwrap().starts_with("There is nothing newer"));
+        }
+        assert!(started.try_recv().is_err());
+
+        let newer = Release {
+            version: "9.1.0".into(),
+            ..fake::release()
+        };
+        *source.latest.lock().unwrap() = Some(newer.clone());
+        u.check(true);
+        next(&started).send(Ok(())).unwrap();
+        fake::wait(&u, |s| matches!(s, State::Ready(r, _) if *r == newer));
+        assert_eq!(u.note(), None);
+    }
+
+    #[test]
+    fn a_check_that_only_looks_downloads_nothing() {
+        let (u, started, _dir) = updater(Some(fake::release()));
+        u.check(false);
+        fake::wait(&u, |s| matches!(s, State::Available(_)));
+        assert!(started.recv_timeout(Duration::from_millis(100)).is_err());
+        u.download();
+        next(&started).send(Err("no space")).unwrap();
+        fake::wait(&u, |s| matches!(s, State::Failed(e) if e == "no space"));
+
+        let (u, started, _dir) = updater(None);
+        u.check(true);
+        fake::wait(&u, |s| matches!(s, State::UpToDate));
+        assert!(started.try_recv().is_err());
+    }
+
+    #[test]
+    fn cancel_leaves_a_stalled_download_at_once() {
+        let (u, started, _dir) = updater(Some(fake::release()));
+        u.check(true);
+        let stalled = next(&started);
+        u.cancel();
+        assert!(matches!(u.state(), State::Available(_)));
+        u.download();
+        let second = next(&started);
+        // The first one comes back to life; what it says no longer counts.
+        stalled.send(Err("connection reset")).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(matches!(u.state(), State::Downloading(_, 0)));
+        second.send(Ok(())).unwrap();
+        fake::wait(&u, |s| matches!(s, State::Ready(..)));
     }
 }

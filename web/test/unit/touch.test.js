@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { TouchGestures, HOLD_MS, TAP_DRAG_MS, SECOND_FINGER_MS } from '../../js/touch.js';
+import { TouchGestures, GESTURES, HOLD_MS, TAP_DRAG_MS, SECOND_FINGER_MS } from '../../js/touch.js';
 
 function rig(mode, pans = false) {
   const log = [];
@@ -227,5 +227,53 @@ test('a three-finger tap middle-clicks in both modes; moving or holding does not
     g.move(3, 300, 160);
     g.up(1, 2100); g.up(2, 2110); g.up(3, 2120);
     assert.ok(!log.some((e) => e[0] === 'down' || e[0] === 'up'), mode);
+  }
+});
+
+// Every line of the page's gesture help, done on the recogniser. A new line needs its moves here.
+test('the gesture help says what each gesture does', () => {
+  const two = (g, a, b) => {
+    g.down(1, 100, 100, 0);
+    g.down(2, 200, 100, 10);
+    if (a) g.move(1, ...a, 50);
+    if (b) g.move(2, ...b, 60);
+    g.up(1, 100);
+    g.up(2, 110);
+  };
+  const moves = {
+    Drag: (g) => { g.down(1, 100, 100, 0); g.move(1, 140, 100, 200); g.up(1, 300); },
+    Tap: (g) => { g.down(1, 100, 100, 0); g.up(1, 50); },
+    'Touch and hold': (g) => { g.down(1, 100, 100, 0); g.tick(HOLD_MS); g.up(1, HOLD_MS + 50); },
+    'Touch and hold, then drag': (g) => { g.down(1, 100, 100, 0); g.tick(HOLD_MS); g.move(1, 140, 100, 600); g.up(1, 700); },
+    'Tap, then drag at once': (g) => {
+      moves.Tap(g);
+      g.down(1, 100, 100, 100);
+      g.move(1, 140, 100, 300);
+      g.up(1, 400);
+    },
+    'Two-finger tap': (g) => two(g),
+    'Three-finger tap': (g) => {
+      for (const id of [1, 2, 3]) g.down(id, id * 50, 100, id * 10);
+      for (const id of [1, 2, 3]) g.up(id, 100 + id);
+    },
+    'Two-finger drag': (g) => two(g, [100, 160], [200, 160]),
+    Pinch: (g) => two(g, [40, 100], [260, 100]),
+  };
+  const did = (log) => {
+    const down = log.filter(([kind]) => kind === 'down').map(([, button]) => button);
+    const moved = log.findIndex(([kind]) => kind === 'move' || kind === 'to');
+    const held = moved > log.findIndex(([kind]) => kind === 'down') && moved < log.findLastIndex(([kind]) => kind === 'up');
+    if (log.some(([kind]) => kind === 'wheel')) return 'Scroll';
+    if (log.some(([kind]) => kind === 'pinch')) return 'Zoom';
+    if (!down.length) return moved >= 0 ? 'Move the pointer' : 'nothing';
+    if (down.at(-1) === 0 && held) return 'Drag';
+    return ['Click', 'Middle-click', 'Right-click'][down.at(-1)];
+  };
+  for (const [mode, rows] of Object.entries(GESTURES)) {
+    for (const [gesture, result] of rows) {
+      const { g, log } = rig(mode);
+      moves[gesture](g);
+      assert.equal(did(log), result, `${mode}: ${gesture}`);
+    }
   }
 });

@@ -4,6 +4,7 @@ mod convert;
 mod display;
 mod duplication;
 mod encode;
+pub(crate) mod experiment;
 mod mf;
 mod mode;
 mod nvenc;
@@ -36,8 +37,9 @@ pub(crate) fn list_displays() -> Result<Vec<DisplayInfo>> {
 }
 
 /// The hardware encoders on each adapter, probed on a thread of its own so the caller's COM state
-/// is left alone, and the LUID of every adapter looked at (see [`luid_key`]).
-pub(crate) fn probe_encoders() -> (Vec<crate::caps::EncoderInfo>, Vec<u64>) {
+/// is left alone, the LUID of every adapter looked at (see [`luid_key`]), and those whose probe
+/// failed.
+pub(crate) fn probe_encoders() -> crate::ProbeResult {
     let once_per_gpu = !crate::ttff_old();
     let probe = std::thread::Builder::new()
         .name("ws-encoder-probe".into())
@@ -45,8 +47,8 @@ pub(crate) fn probe_encoders() -> (Vec<crate::caps::EncoderInfo>, Vec<u64>) {
             mf::init_com();
             probe_adapters(once_per_gpu)
         });
-    let (found, adapters) = match probe.map(|t| t.join()) {
-        Ok(Ok(found)) => found,
+    let result: crate::ProbeResult = match probe.map(|t| t.join()) {
+        Ok(Ok(result)) => result,
         Ok(Err(_)) => {
             tracing::debug!("encoder probe panicked");
             Default::default()
@@ -56,11 +58,11 @@ pub(crate) fn probe_encoders() -> (Vec<crate::caps::EncoderInfo>, Vec<u64>) {
             Default::default()
         }
     };
-    for e in &found {
+    for e in &result.found {
         let codecs: Vec<_> = e.codecs.iter().map(|c| c.codec).collect();
         tracing::info!(backend = e.backend.name(), adapter = %e.adapter, ?codecs, "hardware encoder");
     }
-    (found, adapters)
+    result
 }
 
 /// What makes two DXGI adapters the same GPU model on the same driver, and so give the same probe
@@ -85,13 +87,23 @@ fn first_of_each<K: PartialEq>(keys: &[K]) -> Vec<bool> {
         .collect()
 }
 
+/// The LUIDs of the adapters whose key is that of an adapter whose probe failed (`failed`, by index
+/// into `keys`): an adapter left out as a duplicate shares its probe's result, failure included.
+fn failed_luids<K: PartialEq>(keys: &[K], luids: &[u64], failed: &[usize]) -> Vec<u64> {
+    keys.iter()
+        .zip(luids)
+        .filter(|(k, _)| failed.iter().any(|&i| keys[i] == **k))
+        .map(|(_, &luid)| luid)
+        .collect()
+}
+
 /// An adapter LUID as one number, for [`crate::encoders_on`].
 pub(crate) fn luid_key(luid: windows::Win32::Foundation::LUID) -> u64 {
     (u64::from(luid.HighPart as u32) << 32) | u64::from(luid.LowPart)
 }
 
 /// Probes every hardware adapter, or with `once_per_gpu` one adapter per [`AdapterKey`].
-fn probe_adapters(once_per_gpu: bool) -> (Vec<crate::caps::EncoderInfo>, Vec<u64>) {
+fn probe_adapters(once_per_gpu: bool) -> crate::ProbeResult {
     use crate::caps::{EncoderBackend, EncoderInfo};
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
@@ -145,8 +157,12 @@ fn probe_adapters(once_per_gpu: bool) -> (Vec<crate::caps::EncoderInfo>, Vec<u64
         probe.iter().filter(|p| **p).count()
     );
     let mut found = Vec::new();
-    for (((adapter, desc), key), _) in adapters.iter().zip(keys).zip(probe).filter(|(_, p)| *p) {
-        let name = key.name;
+    // Probes that returned an error rather than a list, by index into `adapters`: the GPU or its
+    // driver may not have been ready (the probe runs at host start, often at boot), so the cache
+    // probes again when a pipeline opens on one (`crate::encoders_on`).
+    let mut failed = Vec::new();
+    for (i, (adapter, desc)) in adapters.iter().enumerate().filter(|(i, _)| probe[*i]) {
+        let name = keys[i].name.clone();
         if desc.VendorId == NVIDIA {
             match Gpu::new(adapter).and_then(|gpu| crate::nvenc::probe(&nvenc::D3d::new(&gpu))) {
                 Ok(codecs) if !codecs.is_empty() => found.push(EncoderInfo {
@@ -155,7 +171,14 @@ fn probe_adapters(once_per_gpu: bool) -> (Vec<crate::caps::EncoderInfo>, Vec<u64
                     codecs,
                 }),
                 Ok(_) => {}
-                Err(e) => tracing::debug!(adapter = %name, "NVENC probe: {e}"),
+                Err(e) => {
+                    tracing::debug!(adapter = %name, "NVENC probe: {e}");
+                    ws_diag::diag!(
+                        "encoder_probe_failed",
+                        "backend=nvenc adapter={name} error={e}"
+                    );
+                    failed.push(i);
+                }
             }
         }
         match mf::probe(desc.AdapterLuid) {
@@ -165,10 +188,22 @@ fn probe_adapters(once_per_gpu: bool) -> (Vec<crate::caps::EncoderInfo>, Vec<u64
                 codecs,
             }),
             Ok(_) => {}
-            Err(e) => tracing::debug!(adapter = %name, "Media Foundation probe: {e}"),
+            Err(e) => {
+                tracing::debug!(adapter = %name, "Media Foundation probe: {e}");
+                ws_diag::diag!(
+                    "encoder_probe_failed",
+                    "backend=mf adapter={name} error={e}"
+                );
+                failed.push(i);
+            }
         }
     }
-    (found, luids)
+    let failed = failed_luids(&keys, &luids, &failed);
+    crate::ProbeResult {
+        found,
+        adapters: luids,
+        failed,
+    }
 }
 
 /// The PCI vendor ID of NVIDIA adapters.
@@ -333,6 +368,18 @@ mod tests {
         );
         assert_eq!(first_of_each(&[other]), [true]);
         assert!(first_of_each::<AdapterKey>(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_failed_probe_covers_the_duplicates_it_stood_for() {
+        let rtx = key(0x2206, "NVIDIA GeForce RTX 3080");
+        let other = key(0x56a0, "Intel(R) Arc(TM) A770");
+        let keys = [rtx.clone(), rtx.clone(), other, rtx];
+        let luids = [1, 2, 3, 4];
+        // The RTX was probed once, at index 0, and failed.
+        assert_eq!(failed_luids(&keys, &luids, &[0]), [1, 2, 4]);
+        assert_eq!(failed_luids(&keys, &luids, &[2]), [3]);
+        assert!(failed_luids(&keys, &luids, &[]).is_empty());
     }
 
     #[test]

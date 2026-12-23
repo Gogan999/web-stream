@@ -75,7 +75,7 @@ async function api(req, res, url) {
   }
   if (url.pathname === '/api/unpair') {
     devices.delete(requestToken(req));
-    return json(res, 200, {}, { 'set-cookie': `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0` });
+    return json(res, 200, { paired: false }, { 'set-cookie': `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0` });
   }
   return json(res, 404, { error: 'not_found' });
 }
@@ -130,4 +130,4 @@ server.on('upgrade', (req, socket, head) => {
   });
 });
 
-server.listen(port, '127.0.0.1', () => console.log(`dev server on http://localhost:${port}`));
+server.listen(port, '127.0.0.1', () => console.log(`dev server on http://localhost:${server.address().port}`));

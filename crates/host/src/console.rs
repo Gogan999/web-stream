@@ -536,6 +536,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_device_that_reconnects_stays_connected() {
+        let started = Event::Notice(Notice::SessionStarted {
+            device_name: "phone".into(),
+        });
+        let ended = Event::Notice(Notice::SessionEnded {
+            device_name: "phone".into(),
+        });
+        let mut snapshot = Snapshot::default();
+        // A replaced session's end is announced before its successor's start.
+        for e in [&started, &ended, &started] {
+            snapshot.update(e);
+        }
+        assert_eq!(snapshot.events(), vec![started]);
+    }
+
     #[tokio::test]
     async fn a_text_console_is_not_told_of_pairing() {
         let (ours, theirs) = tokio::io::duplex(4096);

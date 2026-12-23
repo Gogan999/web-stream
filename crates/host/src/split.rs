@@ -101,6 +101,9 @@ enum Down {
     Peer {
         count: u64,
         device: String,
+        /// See [`media::Peer::live`]; absent from a build that predates it.
+        #[serde(default)]
+        live: bool,
     },
     Started {
         port: u16,
@@ -152,6 +155,9 @@ enum Report {
         bwe: Option<u64>,
         bytes_tx: u64,
         trouble: [u32; 5],
+        /// Absent from an older service, which never sends audio twice.
+        #[serde(default)]
+        redundant_audio: bool,
     },
 }
 
@@ -580,7 +586,7 @@ pub async fn serve_network_with(
             }
             Ok(()) = peers.changed() => {
                 let peer = peers.borrow_and_update().clone();
-                send(&Down::Peer { count: peer.count, device: peer.device });
+                send(&Down::Peer { count: peer.count, device: peer.device, live: peer.live });
             }
             Some(notice) = notices.recv() => send(&Down::Notice(notice)),
         }
@@ -657,6 +663,7 @@ fn report(ev: TransportEvent) -> (Report, Vec<u8>) {
                 s.trouble.send_drops,
                 s.trouble.recovered,
             ],
+            redundant_audio: s.redundant_audio,
         },
     };
     (report, Vec::new())
@@ -702,6 +709,7 @@ fn event(report: Report, payload: Vec<u8>) -> Option<TransportEvent> {
             bwe,
             bytes_tx,
             trouble,
+            redundant_audio,
         } => TransportEvent::Stats(TransportStats {
             rtt: rtt_us.map(Duration::from_micros),
             egress_loss,
@@ -714,6 +722,7 @@ fn event(report: Report, payload: Vec<u8>) -> Option<TransportEvent> {
                 send_drops: trouble[3],
                 recovered: trouble[4],
             },
+            redundant_audio,
         }),
     })
 }
@@ -773,8 +782,8 @@ pub async fn serve_media(
                     Down::Codecs(accepted) => {
                         codecs_tx.send_replace(accepted);
                     }
-                    Down::Peer { count, device } => {
-                        peers_tx.send_replace(media::Peer { count, device });
+                    Down::Peer { count, device, live } => {
+                        peers_tx.send_replace(media::Peer { count, device, live });
                     }
                     Down::Started { port, ips, fingerprint, self_signed, web_root, data_dir } => {
                         let _ = events.send(Event::Started {
@@ -919,6 +928,17 @@ mod tests {
         };
         assert_eq!(link, "secret");
         assert_eq!(remaining_secs, None);
+    }
+
+    #[test]
+    fn stats_from_an_older_service_mean_audio_goes_once() {
+        let old = r#"{"Stats":{"rtt_us":null,"egress_loss":0.1,"bwe":9000000,"bytes_tx":7,"trouble":[0,0,0,0,0]}}"#;
+        let report: Report = serde_json::from_str(old).unwrap();
+        let Some(TransportEvent::Stats(stats)) = event(report, Vec::new()) else {
+            panic!("not Stats");
+        };
+        assert!(!stats.redundant_audio);
+        assert_eq!(stats.bytes_tx, 7);
     }
 
     #[test]
@@ -1126,6 +1146,7 @@ mod tests {
                 send_drops: 4,
                 recovered: 5,
             },
+            redundant_audio: true,
         };
         let events = [
             TransportEvent::Connected,

@@ -45,6 +45,7 @@ static WINDOW: AtomicIsize = AtomicIsize::new(0);
 /// Set by the tray's "Check for updates"; the window takes it on its next frame (see
 /// [`take_update_request`]).
 static UPDATE_REQUESTED: AtomicBool = AtomicBool::new(false);
+static PAIR_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// The named event setup and uninstall signal to make the app quit cleanly.
 const QUIT_EVENT: windows::core::PCWSTR = w!("Local\\web-stream-host-gui-quit");
@@ -83,6 +84,11 @@ thread_local! {
 /// True once per click on the tray's "Check for updates".
 pub fn take_update_request() -> bool {
     UPDATE_REQUESTED.swap(false, Ordering::Relaxed)
+}
+
+/// Whether the tray's "Pair a device" was clicked since last asked.
+pub fn take_pair_request() -> bool {
+    PAIR_REQUESTED.swap(false, Ordering::Relaxed)
 }
 
 /// Names the newer version in the tray menu and tooltip (UI thread only); `None` puts the plain
@@ -351,6 +357,7 @@ pub fn create_tray(host: Host, ctx: eframe::egui::Context) -> anyhow::Result<()>
         "open" => show(),
         "pair" => {
             host.command(Command::OpenPairing);
+            PAIR_REQUESTED.store(true, Ordering::Relaxed);
             // The code shows up in the window.
             show();
         }

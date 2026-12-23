@@ -7,8 +7,13 @@
 //! first frame. [`warm_encoders`] now runs that probe once when the host starts, on a thread of its
 //! own, and every later open reuses it. The result is only thrown away when it can be stale: a
 //! pipeline opened on a GPU the probe never saw (a new GPU, or a driver update or reset, both of
-//! which give the adapter a new LUID), or an open where no encoder started. The probe also no
+//! which give the adapter a new LUID), a pipeline opened on a GPU whose probe failed (at boot the
+//! GPU or its driver may not be ready yet; at most [`FAILED_REPROBES`] times, so a GPU that always
+//! fails is not probed on every open), or an open where no encoder started. The probe also no
 //! longer opens the same GPU more than once when DXGI lists it several times.
+//!
+//! A probe holds the cache's lock, so [`encoders`] can block for one. Callers on an async runtime
+//! run it with `block_in_place` (the host's media loop does).
 //!
 //! **Measurement switch:** `WS_G50_TTFF=old` (read once, see [`ttff_old`]) restores the previous
 //! behaviour exactly: the probe runs on first use, inside the first pipeline open, is never
@@ -21,6 +26,9 @@ mod bitstream;
 pub mod caps;
 #[cfg(any(windows, target_os = "linux"))]
 mod encode;
+#[cfg(any(windows, target_os = "linux"))]
+#[doc(hidden)]
+pub mod experiment;
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 mod layout;
 #[cfg(target_os = "linux")]
@@ -94,25 +102,74 @@ fn is_old(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim().eq_ignore_ascii_case("old"))
 }
 
-/// One probe's result.
-struct Probed {
-    found: &'static [caps::EncoderInfo],
+/// What one platform probe found.
+#[derive(Debug, Default)]
+pub(crate) struct ProbeResult {
+    pub(crate) found: Vec<caps::EncoderInfo>,
     /// Every GPU the probe looked at, by adapter LUID (Windows; empty elsewhere).
-    adapters: Vec<u64>,
+    pub(crate) adapters: Vec<u64>,
+    /// Those of `adapters` whose NVENC or Media Foundation probe returned an error rather than a
+    /// list, which may only mean the GPU was not ready yet.
+    pub(crate) failed: Vec<u64>,
 }
 
-/// The last probe's result; `None` before the first probe and after [`forget_encoders`].
+/// One probe's result, as cached.
+struct Probed {
+    found: &'static [caps::EncoderInfo],
+    adapters: Vec<u64>,
+    failed: Vec<u64>,
+}
+
+/// Why a cached probe result can't be trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stale {
+    /// A pipeline opens on a GPU the probe never saw.
+    NewAdapter,
+    /// A pipeline opens on a GPU whose probe failed.
+    ProbeFailed,
+    /// An encoder was tried and none started.
+    OpenFailed,
+}
+
+impl Stale {
+    fn name(self) -> &'static str {
+        match self {
+            Self::NewAdapter => "new_adapter",
+            Self::ProbeFailed => "probe_failed",
+            Self::OpenFailed => "open_failed",
+        }
+    }
+}
+
+/// How many times a GPU whose probe failed is probed again over the host's life. Enough to get
+/// past a GPU that was not ready when the host started; a GPU whose probe always fails would
+/// otherwise add a probe to every pipeline open.
+const FAILED_REPROBES: u32 = 2;
+
+/// See [`EncoderCache`].
+#[derive(Default)]
+struct CacheState {
+    /// `None` before the first probe and after [`forget_encoders`].
+    probed: Option<Probed>,
+    /// Probes run for [`Stale::ProbeFailed`] so far.
+    failed_reprobes: u32,
+}
+
+/// The last probe's result.
 ///
 /// A mutex rather than a `OnceLock` so a stale result can be replaced. Probing happens with the
 /// lock held, so a pipeline opening while [`warm_encoders`] is still probing waits for that probe
 /// instead of starting a second one. Each result is leaked to keep [`encoders`]' `'static`
 /// signature: a probe runs once per process plus once per stale result, so that is a few small
 /// vectors over the host's life.
-struct EncoderCache(std::sync::Mutex<Option<Probed>>);
+struct EncoderCache(std::sync::Mutex<CacheState>);
 
 impl EncoderCache {
     const fn new() -> Self {
-        Self(std::sync::Mutex::new(None))
+        Self(std::sync::Mutex::new(CacheState {
+            probed: None,
+            failed_reprobes: 0,
+        }))
     }
 
     /// The cached result, probing with `probe` first when there is none or when `stale` (with the
@@ -120,43 +177,64 @@ impl EncoderCache {
     fn get(
         &self,
         old: bool,
-        stale: impl FnOnce(&Probed) -> Option<&'static str>,
-        probe: impl FnOnce() -> (Vec<caps::EncoderInfo>, Vec<u64>),
+        stale: impl FnOnce(&Probed) -> Option<Stale>,
+        probe: impl FnOnce() -> ProbeResult,
     ) -> &'static [caps::EncoderInfo] {
-        let mut cached = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(probed) = cached.as_ref() {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(probed) = state.probed.as_ref() {
             match stale(probed).filter(|_| !old) {
                 None => return probed.found,
+                Some(Stale::ProbeFailed) if state.failed_reprobes >= FAILED_REPROBES => {
+                    return probed.found;
+                }
                 Some(why) => {
-                    tracing::debug!("encoder probe result is stale ({why}); probing again");
-                    ws_diag::diag!("encoder_probe_stale", "why={why}");
+                    if why == Stale::ProbeFailed {
+                        state.failed_reprobes += 1;
+                    }
+                    tracing::debug!(
+                        "encoder probe result is stale ({}); probing again",
+                        why.name()
+                    );
+                    ws_diag::diag!("encoder_probe_stale", "why={}", why.name());
                 }
             }
         }
         let started = std::time::Instant::now();
-        let (found, adapters) = probe();
+        let ProbeResult {
+            found,
+            adapters,
+            failed,
+        } = probe();
         let found: &'static [caps::EncoderInfo] = Box::leak(found.into_boxed_slice());
         ws_diag::diag!(
             "encoder_probe",
-            "ms={:.2} found={} adapters={} thread={}",
+            "ms={:.2} found={} adapters={} thread={} failed={}",
             started.elapsed().as_secs_f64() * 1000.0,
             found.len(),
             adapters.len(),
-            std::thread::current().name().unwrap_or("?")
+            std::thread::current().name().unwrap_or("?"),
+            failed.len()
         );
-        *cached = Some(Probed { found, adapters });
+        state.probed = Some(Probed {
+            found,
+            adapters,
+            failed,
+        });
         found
     }
 
     /// Drops the cached result, unless `old`.
-    fn forget(&self, old: bool, why: &str) {
+    fn forget(&self, old: bool, why: Stale) {
         if old {
             return;
         }
-        let mut cached = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if cached.take().is_some() {
-            tracing::debug!("encoder probe result is stale ({why}); probing again on next use");
-            ws_diag::diag!("encoder_probe_stale", "why={why}");
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.probed.take().is_some() {
+            tracing::debug!(
+                "encoder probe result is stale ({}); probing again on next use",
+                why.name()
+            );
+            ws_diag::diag!("encoder_probe_stale", "why={}", why.name());
         }
     }
 }
@@ -164,43 +242,55 @@ impl EncoderCache {
 static ENCODERS: EncoderCache = EncoderCache::new();
 
 /// Probes this platform's encoders, and lists the adapters it looked at.
-fn probe_platform() -> (Vec<caps::EncoderInfo>, Vec<u64>) {
+fn probe_platform() -> ProbeResult {
     #[cfg(windows)]
     {
         win::probe_encoders()
     }
     #[cfg(target_os = "linux")]
     {
-        (linux::probe_encoders(), Vec::new())
+        ProbeResult {
+            found: linux::probe_encoders(),
+            ..Default::default()
+        }
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        (Vec::new(), Vec::new())
+        ProbeResult::default()
     }
 }
 
 /// The hardware encoders on this PC. The first call probes them, and later calls reuse that result
 /// until it is found stale (see the crate docs). Empty when none were found or the platform has no
-/// probe.
+/// probe. Can block for a probe (see the crate docs).
 pub fn encoders() -> &'static [caps::EncoderInfo] {
     ENCODERS.get(ttff_old(), |_| None, probe_platform)
 }
 
-/// [`encoders`], probing again first if the last probe never saw the GPU with LUID `adapter`: that
-/// GPU is new, or its driver was updated or reset since.
+/// Why the cached probe can't be trusted for a pipeline on the GPU with LUID `adapter`.
+fn stale_for(adapter: u64) -> impl FnOnce(&Probed) -> Option<Stale> {
+    move |p| {
+        if !p.adapters.contains(&adapter) {
+            Some(Stale::NewAdapter)
+        } else if p.failed.contains(&adapter) {
+            Some(Stale::ProbeFailed)
+        } else {
+            None
+        }
+    }
+}
+
+/// [`encoders`], probing again first if the last probe never saw the GPU with LUID `adapter` (that
+/// GPU is new, or its driver was updated or reset since) or its probe of that GPU failed.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn encoders_on(adapter: u64) -> &'static [caps::EncoderInfo] {
-    ENCODERS.get(
-        ttff_old(),
-        |p| (!p.adapters.contains(&adapter)).then_some("new_adapter"),
-        probe_platform,
-    )
+    ENCODERS.get(ttff_old(), stale_for(adapter), probe_platform)
 }
 
 /// Marks the probe's result stale, so the next [`encoders`] call probes again. Does nothing with
 /// `WS_G50_TTFF=old`, which never re-probes.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn forget_encoders(why: &str) {
+pub(crate) fn forget_encoders(why: Stale) {
     ENCODERS.forget(ttff_old(), why);
 }
 
@@ -512,20 +602,21 @@ mod tests {
         }
     }
 
-    /// A probe that counts its runs and reports `adapters`.
-    fn prober(
-        runs: &std::cell::Cell<u32>,
+    /// A probe that counts its runs and reports `adapters`, of which `failed` failed.
+    fn prober<'a>(
+        runs: &'a std::cell::Cell<u32>,
         adapters: &[u64],
-    ) -> impl FnOnce() -> (Vec<caps::EncoderInfo>, Vec<u64>) {
-        let adapters = adapters.to_vec();
+        failed: &[u64],
+    ) -> impl FnOnce() -> ProbeResult + 'a {
+        let (adapters, failed) = (adapters.to_vec(), failed.to_vec());
         move || {
             runs.set(runs.get() + 1);
-            (vec![info(&format!("probe {}", runs.get()))], adapters)
+            ProbeResult {
+                found: vec![info(&format!("probe {}", runs.get()))],
+                adapters,
+                failed,
+            }
         }
-    }
-
-    fn unseen(adapter: u64) -> impl FnOnce(&Probed) -> Option<&'static str> {
-        move |p| (!p.adapters.contains(&adapter)).then_some("new_adapter")
     }
 
     #[test]
@@ -533,35 +624,64 @@ mod tests {
         let cache = EncoderCache::new();
         let runs = std::cell::Cell::new(0);
         assert_eq!(
-            cache.get(false, |_| None, prober(&runs, &[7]))[0].adapter,
+            cache.get(false, |_| None, prober(&runs, &[7], &[]))[0].adapter,
             "probe 1"
         );
         // Reused, whoever asks and for a GPU it saw.
         assert_eq!(
-            cache.get(false, |_| None, prober(&runs, &[7]))[0].adapter,
+            cache.get(false, |_| None, prober(&runs, &[7], &[]))[0].adapter,
             "probe 1"
         );
         assert_eq!(
-            cache.get(false, unseen(7), prober(&runs, &[7]))[0].adapter,
+            cache.get(false, stale_for(7), prober(&runs, &[7], &[]))[0].adapter,
             "probe 1"
         );
         assert_eq!(runs.get(), 1);
         // A GPU the probe never saw (new, or its driver was reset) probes again.
         assert_eq!(
-            cache.get(false, unseen(9), prober(&runs, &[9]))[0].adapter,
+            cache.get(false, stale_for(9), prober(&runs, &[9], &[]))[0].adapter,
             "probe 2"
         );
         assert_eq!(
-            cache.get(false, unseen(9), prober(&runs, &[9]))[0].adapter,
+            cache.get(false, stale_for(9), prober(&runs, &[9], &[]))[0].adapter,
             "probe 2"
         );
         // So does a failed open.
-        cache.forget(false, "open_failed");
+        cache.forget(false, Stale::OpenFailed);
         assert_eq!(
-            cache.get(false, |_| None, prober(&runs, &[9]))[0].adapter,
+            cache.get(false, |_| None, prober(&runs, &[9], &[]))[0].adapter,
             "probe 3"
         );
         assert_eq!(runs.get(), 3);
+    }
+
+    #[test]
+    fn a_gpu_whose_probe_failed_is_probed_again_a_few_times() {
+        let cache = EncoderCache::new();
+        let runs = std::cell::Cell::new(0);
+        // At boot, GPU 7's NVENC probe failed; GPU 8's worked.
+        cache.get(false, |_| None, prober(&runs, &[7, 8], &[7]));
+        // A pipeline on GPU 8 trusts it.
+        cache.get(false, stale_for(8), prober(&runs, &[7, 8], &[7]));
+        assert_eq!(runs.get(), 1);
+        // One on GPU 7 probes again: it may be ready now.
+        cache.get(false, stale_for(7), prober(&runs, &[7, 8], &[]));
+        assert_eq!(runs.get(), 2);
+        // It was, so it is trusted from then on.
+        cache.get(false, stale_for(7), prober(&runs, &[7, 8], &[]));
+        assert_eq!(runs.get(), 2);
+
+        // A GPU that always fails is probed again FAILED_REPROBES times in all, not on every open.
+        let cache = EncoderCache::new();
+        let runs = std::cell::Cell::new(0);
+        cache.get(false, |_| None, prober(&runs, &[7], &[7]));
+        for _ in 0..10 {
+            cache.get(false, stale_for(7), prober(&runs, &[7], &[7]));
+        }
+        assert_eq!(runs.get(), 1 + FAILED_REPROBES);
+        // A new GPU still probes.
+        cache.get(false, stale_for(9), prober(&runs, &[7, 9], &[7]));
+        assert_eq!(runs.get(), 2 + FAILED_REPROBES);
     }
 
     #[test]
@@ -569,16 +689,21 @@ mod tests {
         let cache = EncoderCache::new();
         let runs = std::cell::Cell::new(0);
         assert_eq!(
-            cache.get(true, unseen(9), prober(&runs, &[7]))[0].adapter,
+            cache.get(true, stale_for(9), prober(&runs, &[7], &[7]))[0].adapter,
             "probe 1"
         );
         assert_eq!(
-            cache.get(true, unseen(9), prober(&runs, &[7]))[0].adapter,
+            cache.get(true, stale_for(9), prober(&runs, &[7], &[7]))[0].adapter,
             "probe 1"
         );
-        cache.forget(true, "open_failed");
+        // Not even for a GPU whose probe failed.
         assert_eq!(
-            cache.get(true, |_| None, prober(&runs, &[7]))[0].adapter,
+            cache.get(true, stale_for(7), prober(&runs, &[7], &[7]))[0].adapter,
+            "probe 1"
+        );
+        cache.forget(true, Stale::OpenFailed);
+        assert_eq!(
+            cache.get(true, |_| None, prober(&runs, &[7], &[]))[0].adapter,
             "probe 1"
         );
         assert_eq!(runs.get(), 1);

@@ -157,7 +157,7 @@ impl Encode {
             // An encoder was tried and none started: the probe may be out of date (a driver
             // update, or a GPU that was not ready when it ran), so the next open probes again. An
             // empty list means the probe found nothing for this codec, which is no sign of that.
-            crate::forget_encoders("open_failed");
+            crate::forget_encoders(crate::Stale::OpenFailed);
         }
         let message = if errors.is_empty() {
             format!(

@@ -113,6 +113,7 @@ impl LoopbackCapture {
         }
         let mut encoder = OpusFrameEncoder::new(config.bitrate)?;
         encoder.set_frame_ms(config.frame_ms)?;
+        encoder.follow_redundancy(config.redundant.clone());
         let stop = Arc::new(AtomicBool::new(false));
         let bitrate = Arc::new(AtomicU32::new(config.bitrate));
         let frame_ms = Arc::new(AtomicU32::new(config.frame_ms));

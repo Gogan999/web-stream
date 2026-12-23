@@ -205,6 +205,7 @@ fn run(
     let setup = AudioThread::enter().and_then(|t| {
         let mut encoder = OpusFrameEncoder::new(tuning.bitrate.load(Ordering::Relaxed))?;
         encoder.set_frame_ms(tuning.frame_ms.load(Ordering::Relaxed))?;
+        encoder.follow_redundancy(config.redundant.clone());
         Ok((t, encoder))
     });
     let (_thread, mut encoder) = match setup {

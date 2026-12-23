@@ -78,6 +78,8 @@ pub struct Session {
     /// Overrides [`Redundancy`], for tests and measurements.
     pub force_redundancy: Option<bool>,
     dtx_run: DtxRun,
+    /// RTP packets of all streams, resends and probes included, sent since the last stats report.
+    rtp_sent: u64,
     channels: HashMap<ChannelId, &'static str>,
     /// Media can flow: DTLS is up and ICE is not disconnected.
     connected: bool,
@@ -159,6 +161,7 @@ impl Session {
             red_negotiated: false,
             force_redundancy: None,
             dtx_run: DtxRun::default(),
+            rtp_sent: 0,
             channels: chans,
             connected: false,
             dtls_up: false,
@@ -473,12 +476,15 @@ impl Session {
                         return t;
                     }
                 }
-                Ok(Output::Transmit(t)) => out(Step::Transmit {
-                    proto: t.proto,
-                    source: t.source,
-                    destination: t.destination,
-                    data: &t.contents,
-                }),
+                Ok(Output::Transmit(t)) => {
+                    self.rtp_sent += u64::from(is_rtp(&t.contents));
+                    out(Step::Transmit {
+                        proto: t.proto,
+                        source: t.source,
+                        destination: t.destination,
+                        data: &t.contents,
+                    });
+                }
                 Ok(Output::Event(e)) => {
                     if let Some(ev) = self.translate(e) {
                         out(Step::Event(ev));
@@ -601,7 +607,10 @@ impl Session {
             Event::PeerStats(s) => {
                 let bwe = s.bwe_tx.map(|b| b.as_u64());
                 let was = self.redundant_audio();
-                self.redundancy.update(s.egress_loss_fraction);
+                // Counted here rather than taken from str0m's per-stream totals: those arrive after
+                // this event, so they would be a second behind the loss they belong to.
+                let sent = std::mem::take(&mut self.rtp_sent);
+                self.redundancy.update(s.egress_loss_fraction, sent);
                 let on = self.note_redundancy(was, "report", s.egress_loss_fraction, None);
                 TransportEvent::Stats(TransportStats {
                     rtt: s.rtt,
@@ -640,6 +649,13 @@ impl Session {
     fn label(&self, id: ChannelId) -> Option<&'static str> {
         self.channels.get(&id).copied()
     }
+}
+
+/// Whether a datagram str0m hands over to send is RTP, rather than RTCP, DTLS or STUN on the same
+/// port. RFC 7983 tells RTP and RTCP from the rest by the first byte, RFC 5761 the two apart by the
+/// second; neither is encrypted.
+fn is_rtp(datagram: &[u8]) -> bool {
+    matches!(datagram, [first, second, ..] if first >> 6 == 2 && !(192..=223).contains(second))
 }
 
 /// The Opus DTX packets handed over in a row, which decides whether the next one may go out under
@@ -802,33 +818,35 @@ mod tests {
             session.accept_answer(&answer.to_sdp_string()).unwrap();
             assert!(!session.redundant_audio(), "nothing lost yet");
             for _ in 0..20 {
-                session.redundancy.update(Some(0.2));
+                session.redundancy.update(Some(0.2), 1000);
             }
             assert_eq!(session.redundant_audio(), takes_red);
         }
     }
 
-    #[test]
-    fn the_receivers_audio_loss_count_reaches_the_gate() {
-        let audio_stats = |mid, lost: Option<u64>| {
-            Event::MediaEgressStats(str0m::stats::MediaEgressStats {
-                mid,
-                rid: None,
-                bytes: 1000,
-                packets: 100,
-                firs: 0,
-                plis: 0,
-                nacks: 0,
-                rtt: None,
-                loss: None,
-                timestamp: Instant::now(),
-                remote: lost.map(|packets_lost| str0m::stats::RemoteIngressStats {
-                    jitter: 0,
-                    maximum_sequence_number: 100.into(),
-                    packets_lost,
-                }),
-            })
-        };
+    /// The audio stats str0m reports when the receiver has counted `lost` audio packets as lost.
+    fn audio_stats(mid: Mid, lost: Option<u64>) -> Event {
+        Event::MediaEgressStats(str0m::stats::MediaEgressStats {
+            mid,
+            rid: None,
+            bytes: 1000,
+            packets: 100,
+            firs: 0,
+            plis: 0,
+            nacks: 0,
+            rtt: None,
+            loss: None,
+            timestamp: Instant::now(),
+            remote: lost.map(|packets_lost| str0m::stats::RemoteIngressStats {
+                jitter: 0,
+                maximum_sequence_number: 100.into(),
+                packets_lost,
+            }),
+        })
+    }
+
+    /// A session whose receiver takes RED, with the shipped redundancy gate.
+    fn session_with_red() -> Session {
         let now = Instant::now();
         let address = "127.0.0.1:9".parse().unwrap();
         let candidate = Candidate::host(address, "udp").unwrap();
@@ -843,6 +861,12 @@ mod tests {
         let answer = peer.sdp_api().accept_offer(offer).unwrap();
         session.accept_answer(&answer.to_sdp_string()).unwrap();
         session.redundancy = Redundancy::shipped();
+        session
+    }
+
+    #[test]
+    fn the_receivers_audio_loss_count_reaches_the_gate() {
+        let mut session = session_with_red();
         let audio = session.audio;
         assert!(session.translate(audio_stats(audio, None)).is_none());
         assert!(session.translate(audio_stats(audio, Some(0))).is_none());
@@ -856,6 +880,48 @@ mod tests {
             session.redundant_audio(),
             "audio loss while the session settles"
         );
+    }
+
+    #[test]
+    fn the_packets_sent_since_the_last_report_reach_the_gate() {
+        let mut session = session_with_red();
+        session.translate(audio_stats(session.audio, Some(1)));
+        let mut report = |sent: u64| {
+            session.rtp_sent = sent;
+            session.translate(Event::PeerStats(str0m::stats::PeerStats {
+                peer_bytes_rx: 0,
+                peer_bytes_tx: 0,
+                bytes_rx: 0,
+                bytes_tx: 0,
+                timestamp: Instant::now(),
+                bwe_tx: None,
+                egress_loss_fraction: Some(0.0),
+                ingress_loss_fraction: None,
+                rtt: None,
+                selected_candidate_pair: None,
+            }));
+            assert_eq!(session.rtp_sent, 0, "counted from this report on");
+            session.redundant_audio()
+        };
+        // Settling, then loss-free reports with too few packets to count, then ones that do.
+        for sent in [1000; 8].into_iter().chain([20; 10]).chain([1000; 4]) {
+            assert!(report(sent));
+        }
+        assert!(!report(1000));
+    }
+
+    #[test]
+    fn only_rtp_counts_as_a_packet_sent() {
+        // Video, Opus, and RED with the marker bit.
+        for payload_type in [96, 0x80 | 96, 111, 63, 0x80 | 63] {
+            assert!(is_rtp(&[0x90, payload_type, 0, 1]), "{payload_type}");
+        }
+        // RTCP sender and receiver reports and transport feedback, then STUN and DTLS.
+        for datagram in [[0x80, 200], [0x81, 201], [0x8f, 205], [0, 1], [22, 254]] {
+            assert!(!is_rtp(&datagram), "{datagram:?}");
+        }
+        assert!(!is_rtp(&[]));
+        assert!(!is_rtp(&[0x80]));
     }
 
     #[test]

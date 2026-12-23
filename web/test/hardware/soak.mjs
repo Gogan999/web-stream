@@ -81,6 +81,8 @@
 //                       20+ Mb/s) down to the profile, which measures recovery from a capacity drop
 //   --gap S             pause between runs, for the GPU to settle (default 10)
 //   --seed-base N       first proxy seed (default 0); see Order
+//   --beep-every N      seconds between the source's 100 ms beeps (default 1). Opus DTX starts 2.2 s
+//                       into digital silence, so 1 never reaches it and 6 does
 //   --display N         the host display captured, as the host numbers them, from 1 (default 2)
 //   --size WxH --fps N --kbps N   what the client asks for, and the host starts at (default 1920x1080 60 20000)
 //   --settings JSON     client settings merged over the defaults: {"codec":"h264","minScale":100}, plus
@@ -124,7 +126,7 @@ function inSummary(r) {
 }
 
 export function parseArgs(argv) {
-  const o = { profiles: DEFAULT_PROFILES, arms: 'base=', runs: 1, seconds: 50, lead: 15, gap: 10, seedBase: 0, display: 2,
+  const o = { profiles: DEFAULT_PROFILES, arms: 'base=', runs: 1, seconds: 50, lead: 15, gap: 10, seedBase: 0, display: 2, beepEvery: 1,
     size: '1920x1080', fps: 60, kbps: 20000, settings: {}, keepAwake: true };
   for (let i = 0; i < argv.length; i++) {
     const [flag, inline] = argv[i].split(/=(.*)/s);
@@ -150,6 +152,7 @@ export function parseArgs(argv) {
       case '--gap': o.gap = number(); break;
       case '--seed-base': o.seedBase = number(); break;
       case '--display': o.display = number(); break;
+      case '--beep-every': o.beepEvery = number(); break;
       case '--size': o.size = val(); break;
       case '--fps': o.fps = number(); break;
       case '--kbps': o.kbps = number(); break;
@@ -430,7 +433,7 @@ async function oneRun(o, item, ctx) {
   try {
     // 1. Something to capture: the stamped source on every display, and its beep for game audio.
     const sources = [];
-    for (const [i, [x, y]] of ctx.positions.entries()) sources.push(await chrome.openOn(x, y, 'source.html', `?display=${i}`));
+    for (const [i, [x, y]] of ctx.positions.entries()) sources.push(await chrome.openOn(x, y, 'source.html', `?display=${i}&beep=${o.beepEvery}`));
     await sources[0].evaluate(() => window.__startAudio());
     await sleep(1000);
 

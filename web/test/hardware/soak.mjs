@@ -374,7 +374,7 @@ async function oneRun(o, item, ctx) {
     const client = await chrome.launch(['--use-fake-device-for-media-stream', '--allow-loopback-in-peer-connection'], { headless: true });
     rec.chrome = client.version();
     if (o.shapedLead) net.set(shape);
-    const session = await connect(client, host, { proxyPort: net.port, settings });
+    const session = await connect(client, host, { proxyPort: net.port, settings, ready: 'decoded' });
     errors = session.errors;
     rec.streamingConfig = (host.out.match(/streaming display=\d+ config=(.*)/) ?? [])[1] ?? null;
 

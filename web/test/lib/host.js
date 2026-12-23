@@ -56,7 +56,10 @@ export async function launchBrowser(t) {
 
 // Opens the client in a new context with the probe loaded, pairs it and waits for the stream.
 // `proxyPort` sends the media through an impairment proxy (impair.js) in front of the host.
-export async function connect(browser, host, { proxyPort, settings } = {}) {
+// `ready` is what counts as the stream being there: 'stamps' (30 readable stamps) or 'decoded'
+// (30 decoded frames), for a link so slow that the host may shrink the stream, and with it the
+// stamps, below what can be read before 30 of them arrive.
+export async function connect(browser, host, { proxyPort, settings, ready = 'stamps' } = {}) {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, ignoreHTTPSErrors: true });
   const page = await ctx.newPage();
   const errors = [];
@@ -76,7 +79,11 @@ export async function connect(browser, host, { proxyPort, settings } = {}) {
   const [, code] = await host.says(/PAIRING CODE (\d+)/, from);
   await page.fill('#pair-code', code);
   await page.click('#pair-confirm');
-  await page.waitForFunction(() => window.__probe.frames.filter((f) => !f.bad).length > 30, null, { timeout: 30000 });
+  if (ready === 'decoded') {
+    await page.waitForFunction(async () => ((await window.__probe.stats())?.video?.framesDecoded ?? 0) > 30, null, { timeout: 30000, polling: 250 });
+  } else {
+    await page.waitForFunction(() => window.__probe.frames.filter((f) => !f.bad).length > 30, null, { timeout: 30000 });
+  }
   return { ctx, page, errors };
 }
 

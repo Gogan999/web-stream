@@ -36,6 +36,20 @@ export function withStereoOpus(sdp) {
   return out;
 }
 
+// Ends the session `current()` returns when its page is closed or left for good. Without this the
+// host only finds out when ICE stops answering, 13-15 s later, and sends video until then.
+//
+// Only a `pagehide` with `persisted` false says that: the page is being destroyed and can't come
+// back. Switching apps or tabs or locking the phone fires `visibilitychange` alone, and a page
+// put in the back/forward cache has `persisted` true; both keep their session, as before. A page
+// that somehow survives connects again when it is next shown (main.js, `resumed`), since this is
+// not the user's Disconnect.
+export function endOnPageClose(page, current) {
+  page.addEventListener('pagehide', (e) => {
+    if (!e.persisted) current()?.close();
+  });
+}
+
 export class Session extends EventTarget {
   // `video2` shows the host's second video track, the second monitor, when it has one.
   constructor({ signalUrl, token = null, video, video2 = null }) {

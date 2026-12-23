@@ -582,6 +582,19 @@ impl VideoPipeline {
             Pipeline::Synthetic(ref p) => p.set_bitrate(kbps),
         }
     }
+
+    /// Stops encoding while keeping the capture and the encoder open, or starts it again: the
+    /// first frame after a pause is a keyframe of the newest desktop image, encoded as soon as the
+    /// capture thread sees the request (within about a frame). A bitrate change or a keyframe asked
+    /// for during the pause goes in with that frame.
+    pub fn set_paused(&self, paused: bool) {
+        match self.inner {
+            #[cfg(any(windows, target_os = "linux"))]
+            Pipeline::Platform(ref p) => p.set_paused(paused),
+            #[cfg(feature = "synthetic")]
+            Pipeline::Synthetic(ref p) => p.set_paused(paused),
+        }
+    }
 }
 
 /// See [`VideoPipeline::control`].

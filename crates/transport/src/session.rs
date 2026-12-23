@@ -1024,4 +1024,96 @@ mod tests {
             "Connected came with no packets before it"
         );
     }
+
+    /// Carries what each side has to send to the other once, and returns the session's events.
+    fn exchange(
+        session: &mut Session,
+        host: SocketAddr,
+        client: &mut Rtc,
+        peer: SocketAddr,
+    ) -> Vec<TransportEvent> {
+        let mut to_session = Vec::new();
+        while let Ok(out) = client.poll_output() {
+            match out {
+                Output::Transmit(t) => to_session.push(t.contents.to_vec()),
+                Output::Event(_) => {}
+                Output::Timeout(_) => break,
+            }
+        }
+        for p in to_session {
+            session.receive(Instant::now(), Protocol::Udp, peer, host, &p);
+        }
+        let mut to_client = Vec::new();
+        let mut events = Vec::new();
+        session.poll(|step| match step {
+            Step::Transmit { data, .. } => to_client.push(data.to_vec()),
+            Step::Event(ev) => events.push(ev),
+        });
+        for p in to_client {
+            let contents = p.as_slice().try_into().unwrap();
+            // A client that has closed may turn packets down.
+            let _ = client.handle_input(Input::Receive(
+                Instant::now(),
+                Receive {
+                    proto: Protocol::Udp,
+                    source: host,
+                    destination: peer,
+                    contents,
+                },
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        let _ = client.handle_input(Input::Timeout(Instant::now()));
+        events
+    }
+
+    /// GOAL-50 E11: a browser that closes its peer connection (the page does when it is closed)
+    /// ends the connection as soon as its close arrives, not when ICE gives up on it.
+    #[test]
+    fn a_browser_that_closes_ends_the_connection_at_once() {
+        use str0m::change::SdpOffer;
+
+        let host: SocketAddr = "127.0.0.1:10002".parse().unwrap();
+        let peer: SocketAddr = "127.0.0.1:10003".parse().unwrap();
+        let t0 = Instant::now();
+        let (mut session, offer) = Session::offer(
+            &TransportConfig::default(),
+            &[Candidate::host(host, "udp").unwrap()],
+            t0,
+        )
+        .unwrap();
+        let mut client = Rtc::builder().build(t0);
+        client.add_local_candidate(Candidate::host(peer, "udp").unwrap());
+        let answer = client
+            .sdp_api()
+            .accept_offer(SdpOffer::from_sdp_string(&offer).unwrap())
+            .unwrap();
+        session.accept_answer(&answer.to_sdp_string()).unwrap();
+
+        let connected = (0..200).any(|_| {
+            exchange(&mut session, host, &mut client, peer)
+                .iter()
+                .any(|e| matches!(e, TransportEvent::Connected))
+        });
+        assert!(connected, "the handshake never completed");
+        // The client's side of the handshake may end a packet later.
+        for _ in 0..10 {
+            exchange(&mut session, host, &mut client, peer);
+        }
+        assert!(session.is_connected());
+
+        client.close().unwrap();
+        let closed = Instant::now();
+        let mut ended = 0;
+        for _ in 0..50 {
+            ended += exchange(&mut session, host, &mut client, peer)
+                .iter()
+                .filter(|e| matches!(e, TransportEvent::Disconnected))
+                .count();
+        }
+        assert_eq!(ended, 1, "one Disconnected");
+        assert!(!session.is_connected());
+        // Well inside the time ICE takes to notice a peer that went silent.
+        assert!(closed.elapsed() < Duration::from_secs(4));
+    }
 }

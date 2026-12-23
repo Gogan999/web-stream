@@ -71,6 +71,15 @@
 //! ([`Scheduler::bitrate_cut`]), so it reaches the encoder within [`IDLE_REPEAT`] of the last
 //! encode, as before GOAL-50.
 //!
+//! # Pausing (GOAL-50 lever E11)
+//!
+//! A pipeline kept open for a browser that may come back has nobody to encode for: its frames
+//! were encoded and then thrown away. [`Scheduler::set_paused`] makes nothing due while capture
+//! goes on, so the converter always holds the newest image, and the first encode after the pause
+//! is an IDR of that image, at once. The pause is not motion or stillness the browser saw, so the
+//! encode history starts over with it: 15 s in the freeze cap's mean would let the first idle
+//! repeats of the new connection back off past the browser's freeze threshold.
+//!
 //! # Measurement switches (GOAL-50, G-D14)
 //!
 //! Both changes can be turned back, so one binary runs both arms of a paired comparison. The
@@ -264,6 +273,18 @@ impl Pacer {
     pub(crate) fn forget_source(&mut self) {
         self.last_source = None;
         self.source_interval = None;
+    }
+
+    /// Encoding stopped for a while and starts again now, for a browser that saw nothing of what
+    /// came before: the schedule and the freeze cap's history start over, as in a new pipeline.
+    /// The source went on delivering, so what is known of its rate stays.
+    pub(crate) fn forget_encodes(&mut self) {
+        self.next_due = None;
+        self.last_encode = None;
+        self.idle_repeats = 0;
+        self.gaps.clear();
+        self.gaps_sum = Duration::ZERO;
+        self.skipped_gap = None;
     }
 
     /// How far apart encodes are kept: the target interval, or just under the source's own when
@@ -627,6 +648,8 @@ pub(crate) struct Scheduler {
     /// Frames were invalidated: encode the frame that skips them now.
     repair_requested: bool,
     idr_next: bool,
+    /// Since when nothing is encoded, whatever is asked for ([`Self::set_paused`]).
+    paused: Option<Instant>,
 }
 
 impl Scheduler {
@@ -651,6 +674,31 @@ impl Scheduler {
             keyframe_requested: false,
             repair_requested: false,
             idr_next: true,
+            paused: None,
+        }
+    }
+
+    /// Stops encoding, or starts it again with a keyframe of the newest image, at once (see the
+    /// module docs). A keyframe requested during the pause is that same one. Does nothing if
+    /// already so.
+    pub(crate) fn set_paused(&mut self, now: Instant, paused: bool) {
+        match (self.paused, paused) {
+            (None, true) => {
+                self.paused = Some(now);
+                diag!("encode_pause", "state=paused");
+            }
+            (Some(since), false) => {
+                self.paused = None;
+                self.pacer.forget_encodes();
+                self.request_keyframe();
+                diag!(
+                    "encode_pause",
+                    "state=resumed after_ms={:.2} image={}",
+                    now.saturating_duration_since(since).as_secs_f64() * 1000.0,
+                    self.has_image
+                );
+            }
+            _ => {}
         }
     }
 
@@ -740,7 +788,7 @@ impl Scheduler {
 
     /// Whether [`Self::poll`] would return a job now.
     pub(crate) fn due(&self, now: Instant) -> bool {
-        if !self.has_image {
+        if !self.has_image || self.paused.is_some() {
             return false;
         }
         let paced = match self.pending {
@@ -806,6 +854,11 @@ impl Scheduler {
 
     /// How long to wait for the next desktop update.
     pub(crate) fn wait(&self, now: Instant) -> Duration {
+        if self.paused.is_some() {
+            // Never zero, however overdue the held image is: the capture thread would spin. Short
+            // enough that the resume, which the thread sees only between waits, is not held up.
+            return self.pacer.interval.min(IDLE_REPEAT);
+        }
         if self.has_image && (self.keyframe_requested || self.repair_requested) {
             return Duration::ZERO;
         }
@@ -821,10 +874,15 @@ impl Scheduler {
     /// A wait that ends when a held frame goes (at its ready time, or when the wait for a fresher
     /// frame gives up) is cut [`WAKE_MARGIN`] short and its last part slept, so the frame goes on
     /// time rather than up to a timer tick late. Any other wait (for the next image, for an idle
-    /// repeat, or with the switch set to `old`) is rounded up to whole milliseconds as before.
+    /// repeat, while paused, or with the switch set to `old`) is rounded up to whole milliseconds
+    /// as before.
     pub(crate) fn wake(&self, now: Instant) -> Wake {
         let wait = self.wait(now);
-        if self.pending.is_none() || wait.is_zero() || !self.pacer.exact_wake() {
+        if self.pending.is_none()
+            || self.paused.is_some()
+            || wait.is_zero()
+            || !self.pacer.exact_wake()
+        {
             return Wake::Frame(wait.as_micros().div_ceil(1000) as u32);
         }
         match wait.saturating_sub(WAKE_MARGIN).as_millis() as u32 {
@@ -1667,6 +1725,109 @@ mod tests {
             encode(&mut s, 80, false);
             assert_eq!(gaps(&s), [20, 40, 20], "{what}: one merge per lost frame");
         }
+    }
+
+    /// GOAL-50 E11: a pause encodes nothing, whatever the desktop does or anyone asks for, and
+    /// never makes the capture thread spin on the image it holds.
+    #[test]
+    fn a_pause_encodes_nothing_and_does_not_spin() {
+        let (mut s, t0) = still_desktop(true);
+        s.set_paused(t0, true);
+        let mut now = t0;
+        let end = t0 + Duration::from_secs(15);
+        let mut n = 0;
+        while now < end {
+            now += Duration::from_secs_f64(1.0 / 144.0);
+            n += 1;
+            s.new_image(now);
+            match n % 500 {
+                1 => s.request_keyframe(),
+                2 => s.request_repair(),
+                3 => s.loss_reported(),
+                4 => s.dropped(),
+                5 => s.bitrate_cut(),
+                _ => {}
+            }
+            assert!(!s.due(now));
+            assert_eq!(s.poll(now), None);
+            assert_eq!(s.wait(now), s.pacer.interval());
+            assert_eq!(s.wake(now), Wake::Frame(17));
+        }
+        // Nor on a still desktop, where an idle repeat would be long due.
+        let later = end + Duration::from_secs(60);
+        assert_eq!(s.poll(later), None);
+        assert!(s.wait(later) > Duration::ZERO);
+    }
+
+    #[test]
+    fn a_resume_encodes_the_newest_image_at_once_as_one_keyframe() {
+        // Whether the keyframe a reconnecting browser needs was asked for before the resume.
+        for asked in [false, true] {
+            // Still since before the pause, or with an image that came during it.
+            for moved in [false, true] {
+                let (mut s, t0) = still_desktop(true);
+                s.set_paused(t0, true);
+                let captured = t0 + Duration::from_secs(3);
+                if moved {
+                    s.new_image(captured);
+                }
+                let t1 = t0 + Duration::from_secs(5);
+                if asked {
+                    s.request_keyframe();
+                }
+                assert_eq!(s.poll(t1), None);
+                s.set_paused(t1, false);
+                assert_eq!(s.wait(t1), Duration::ZERO);
+                let job = s.poll(t1).expect("due at once");
+                assert!(job.idr);
+                assert_eq!(job.captured, if moved { captured } else { t1 });
+                s.encoded(t1, job, true);
+                assert_eq!(s.poll(t1), None, "one keyframe is enough");
+                let t2 = t1 + Duration::from_millis(17);
+                s.new_image(t2);
+                assert!(!s.poll(t2).expect("paced as usual").idr);
+            }
+        }
+    }
+
+    /// The browser never saw the pause, so the idle repeats after it are those of a new pipeline:
+    /// with the pause left in the freeze cap's mean they would back off faster than the browser's
+    /// freeze rule allows.
+    #[test]
+    fn idle_repeats_after_a_pause_are_those_of_a_new_pipeline() {
+        let (mut fresh, t0) = still_desktop(true);
+        let expected = encodes(&mut fresh, t0, Duration::from_secs(10));
+        let (mut s, t0) = still_desktop(true);
+        encodes(&mut s, t0, Duration::from_secs(3));
+        s.set_paused(t0 + Duration::from_secs(3), true);
+        let t1 = t0 + Duration::from_secs(18);
+        s.set_paused(t1, false);
+        let job = s.poll(t1).expect("due at once");
+        s.encoded(t1, job, true);
+        assert_eq!(encodes(&mut s, t1, Duration::from_secs(10)), expected);
+    }
+
+    #[test]
+    fn a_resume_without_an_image_waits_for_one() {
+        let t0 = Instant::now();
+        let mut s = Scheduler::with_modes(60, Modes::DEFAULT);
+        s.set_paused(t0, true);
+        // The duplication was lost and reopened meanwhile.
+        s.reset();
+        assert_eq!(s.poll(t0), None, "a reset does not end the pause");
+        s.set_paused(t0, false);
+        assert_eq!(s.poll(t0), None);
+        assert!(s.wait(t0) > Duration::ZERO);
+        s.new_image(t0);
+        assert!(s.poll(t0).expect("the first image").idr);
+    }
+
+    #[test]
+    fn resuming_what_is_not_paused_changes_nothing() {
+        let (mut s, t0) = still_desktop(true);
+        s.set_paused(t0, false);
+        assert_eq!(s.poll(t0), None, "no keyframe");
+        assert_eq!(s.pacer.last_encode, Some(t0));
     }
 }
 

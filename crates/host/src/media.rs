@@ -47,9 +47,21 @@
 //! run both arms of a paired comparison (GOAL-50 G-D14). The `prewarm` and `media_start` diag lines
 //! show which path each connection took; the transport's `first_send` line ends the time to first
 //! frame.
+//!
+//! # Parked video (GOAL-50 lever E11)
+//!
+//! When a connection drops, its capture and encoder stay open for [`PARK_FOR`], so a browser that
+//! comes back has a picture at once. Nobody sees what would be encoded meanwhile, about 30 frames
+//! a second on a busy desktop, so encoding is paused ([`VideoPipeline::set_paused`]) and resumes
+//! with a keyframe of the newest image on reconnect. Capture goes on, which is what makes that
+//! image current. A pipeline opened ahead of a connection is not paused: it is waiting for a
+//! browser that is about to connect, and its first frame is to be ready by then.
+//!
+//! **Measurement switch:** `WS_G50_PARK=old` (read once) keeps parked video encoding, as before.
+//! The capture's `encode_pause` diag lines show each pause and resume.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot, watch};
@@ -341,6 +353,22 @@ struct Prewarmed {
 /// How long capture and game audio keep running after a connection drops.
 const PARK_FOR: Duration = Duration::from_secs(15);
 
+/// Whether parked video stops encoding: yes unless the measurement switch `WS_G50_PARK=old` is
+/// set (see the module docs). Read once per process.
+fn pause_parked() -> bool {
+    static PAUSE: OnceLock<bool> = OnceLock::new();
+    *PAUSE.get_or_init(|| {
+        let pause = pause_from_switch(std::env::var("WS_G50_PARK").ok().as_deref());
+        ws_diag::diag!("g50_switch", "name=WS_G50_PARK old={}", !pause);
+        pause
+    })
+}
+
+/// What [`pause_parked`] says for a value of the switch; anything but `old` is the default.
+fn pause_from_switch(value: Option<&str>) -> bool {
+    value.is_none_or(|v| !v.trim().eq_ignore_ascii_case("old"))
+}
+
 /// How long a connection waits for a pipeline still opening ahead of it before it gives up on that
 /// one and opens its own. An open takes a few hundred milliseconds; this leaves room for a slow
 /// first open after boot while bounding what a hung one costs.
@@ -464,7 +492,7 @@ struct Media {
     last_nudge: Option<Nudge>,
     absent: Absent,
     /// Capture and game audio of the last connection, kept running for [`PARK_FOR`] after it
-    /// dropped.
+    /// dropped, with the video's encoding paused (see the module docs).
     parked: Option<Parked>,
     /// Frames handed to the transport since the last stats report.
     sent: Arc<Mutex<SentFrames>>,
@@ -753,6 +781,11 @@ impl Media {
                 live.bitrate_kbps = bitrate_kbps;
                 live.video = Some(video);
                 self.apply_bitrate(true);
+                // Last, so the keyframe asked for above is the one the pause ends with, at the
+                // bitrate just set. Without a pause (`WS_G50_PARK=old`) this does nothing.
+                if let Some(video) = self.lane_video(0) {
+                    video.pipeline.set_paused(false);
+                }
                 if self.video_outdated() {
                     self.request_rebuild();
                 }
@@ -1218,6 +1251,9 @@ impl Media {
         if let Some(mut live) = self.live.take() {
             match (live.video.take(), self.display) {
                 (Some(video), Some(display)) => {
+                    if pause_parked() {
+                        video.pipeline.set_paused(true);
+                    }
                     self.parked = Some(Parked {
                         video,
                         display,
@@ -3004,6 +3040,16 @@ mod tests {
         let mut held = true;
         shared.clone().open();
         assert!(shared.passes(&mut held, true));
+    }
+
+    #[test]
+    fn parked_video_pauses_unless_the_switch_says_old() {
+        for value in [None, Some(""), Some("new"), Some("0")] {
+            assert!(pause_from_switch(value), "{value:?}");
+        }
+        for value in ["old", " OLD "] {
+            assert!(!pause_from_switch(Some(value)), "{value:?}");
+        }
     }
 
     #[test]

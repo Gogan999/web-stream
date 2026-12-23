@@ -22,8 +22,13 @@
 //! DTX is armed frame by frame, only when every sample is digitally silent (`is_silent`, G-D22).
 //! Left on, libopus also takes quiet sound for inactivity: after something loud, noise at -50 dBFS
 //! lost over 90% of its frames and came out some 30 dB too quiet, which mutes a quiet scene after a
-//! loud one. Switching DTX off also restarts libopus' count of inactive time, so a run always starts
-//! 200 ms into silence proper.
+//! loud one. Switching DTX off also restarts libopus' count of inactive time.
+//!
+//! It is armed only once the silence has lasted [`DTX_AFTER`] (G-D25). Going into DTX and out again
+//! makes NetEq re-time the sound that follows, so sound with short silences in it (a beep a second)
+//! had about 17 ms more playout delay on a lossy link, for silences too short to save much. Long
+//! ones, where the packets are, keep nearly all of the saving: DTX starts 2.2 s into them, libopus
+//! coding its first 200 ms as always.
 //!
 //! Nothing changes when sound starts again: its first frame is not silent, so it is coded with DTX
 //! off as a normal frame, and what follows are full packets. Timestamps keep following the sample
@@ -74,6 +79,8 @@ const DTX_PACKET_MAX: usize = 2;
 /// refresh frame (see the module docs for why three). The transport sends the third outside RED, so
 /// fewer would leave a copy of one in the first packet of the sound after the gap.
 pub const DTX_LEAD: u32 = 3;
+/// How long the sound has been digitally silent before DTX is armed (see the module docs).
+pub const DTX_AFTER: Duration = Duration::from_secs(2);
 /// The largest sample that still counts as digital silence: half a step of 24-bit audio, which is
 /// also where libopus draws the line for float input.
 const SILENCE_PEAK: f32 = 1.0 / (1 << 24) as f32;
@@ -125,7 +132,9 @@ pub struct OpusFrameEncoder {
     packet: [u8; MAX_PACKET_BYTES],
     /// Digital silence goes into Opus DTX (see the module docs).
     dtx: bool,
-    /// What libopus' own DTX setting is now: on exactly while frames are silent.
+    /// Samples per channel of digital silence up to the end of the last frame.
+    silent_samples: u64,
+    /// What libopus' own DTX setting is now: on from [`DTX_AFTER`] into a silence to its end.
     dtx_armed: bool,
     /// DTX frames in a row up to the last one; only the first [`DTX_LEAD`] are sent.
     dtx_run: u32,
@@ -166,7 +175,8 @@ impl OpusFrameEncoder {
             redundant: Arc::default(),
             packet: [0; MAX_PACKET_BYTES],
             dtx,
-            // libopus starts with it off; the first silent frame arms it.
+            silent_samples: 0,
+            // libopus starts with it off.
             dtx_armed: false,
             dtx_run: 0,
             dtx_skipped: 0,
@@ -267,10 +277,21 @@ impl OpusFrameEncoder {
         Ok(())
     }
 
-    /// Sets libopus' DTX for the frame about to be encoded: on if it is digitally silent, else off
-    /// (see the module docs). Never touched with DTX off for this encoder.
+    /// Sets libopus' DTX for the frame about to be encoded: on if it is digitally silent and so was
+    /// all of the [`DTX_AFTER`] before it, else off (see the module docs). Never touched with DTX
+    /// off for this encoder.
     fn arm_dtx(&mut self) -> Result<(), AudioError> {
-        let arm = self.dtx && is_silent(&self.pending);
+        if !self.dtx {
+            return Ok(());
+        }
+        let silent = is_silent(&self.pending);
+        let arm = silent
+            && self.silent_samples >= DTX_AFTER.as_millis() as u64 * u64::from(SAMPLE_RATE) / 1000;
+        self.silent_samples = if silent {
+            self.silent_samples + self.frame_samples as u64
+        } else {
+            0
+        };
         if arm != self.dtx_armed {
             self.encoder.set_dtx(arm)?;
             self.dtx_armed = arm;
@@ -438,13 +459,13 @@ mod tests {
         let mut enc = OpusFrameEncoder::with_dtx(DEFAULT_BITRATE, true).unwrap();
         let start = Instant::now();
         let _ = micros_mono(start);
-        // 3 s of silence: 300 frames of 10 ms.
-        let packets = encode_all(&mut enc, &vec![0.0; 3000 * 48 * CHANNELS], start);
-        assert_eq!(packets.len() as u64 + enc.dtx_skipped(), 300);
-        // libopus codes the first 200 ms normally before it goes into DTX.
+        // 5 s of silence: 500 frames of 10 ms.
+        let packets = encode_all(&mut enc, &vec![0.0; 5000 * 48 * CHANNELS], start);
+        assert_eq!(packets.len() as u64 + enc.dtx_skipped(), 500);
+        // DTX is armed after 2 s, and libopus codes the next 200 ms normally before it starts.
         let settled: Vec<_> = packets
             .iter()
-            .filter(|p| p.capture_time - packets[0].capture_time >= 300_000)
+            .filter(|p| p.capture_time - packets[0].capture_time >= 2_300_000)
             .collect();
         // 2.7 s of settled silence: a refresh every 410 ms plus the three DTX packets after each,
         // about 10/s against 100/s without DTX.
@@ -453,7 +474,7 @@ mod tests {
             "{} packets in 2.7 s of silence",
             settled.len()
         );
-        assert!(packets.len() <= 50, "{} packets in 3 s", packets.len());
+        assert!(packets.len() <= 250, "{} packets in 5 s", packets.len());
         // Sequence numbers have no gaps; timestamps stay on the 10 ms sample grid.
         for (i, p) in packets.iter().enumerate() {
             assert_eq!(p.sequence, i as u64);
@@ -514,21 +535,36 @@ mod tests {
         let start = Instant::now();
         let _ = micros_mono(start);
         let mut samples = noise(1000, 0.43);
-        samples.extend(vec![0.0; 1000 * 48 * CHANNELS]);
+        samples.extend(vec![0.0; 3000 * 48 * CHANNELS]);
         samples.extend(noise(1000, 5.5e-3));
         let packets = encode_all(&mut enc, &samples, start);
-        // Of the silent second, libopus codes 200 ms before its first DTX frame.
+        // The first 2 s of the silence are sent, and libopus codes 200 ms more before its first DTX
+        // frame.
         assert!(enc.dtx_skipped() > 60, "{} skipped", enc.dtx_skipped());
         let silent_from = micros_mono(start) + 1_000_000;
-        assert_eq!(dtx_runs(&packets)[0][0], silent_from + 200_000);
+        assert_eq!(dtx_runs(&packets)[0][0], silent_from + 2_200_000);
         // All of the quiet noise is sent, coded.
-        let noise_from = silent_from + 1_000_000;
+        let noise_from = silent_from + 3_000_000;
         let quiet: Vec<_> = packets
             .iter()
             .filter(|p| p.capture_time >= noise_from)
             .collect();
         assert_eq!(quiet.len(), 100);
         assert!(quiet.iter().all(|p| p.data.len() > DTX_PACKET_MAX));
+    }
+
+    #[test]
+    fn short_silences_between_sounds_are_sent_in_full() {
+        let mut enc = OpusFrameEncoder::with_dtx(DEFAULT_BITRATE, true).unwrap();
+        // 100 ms of sound every 2 s: no silence reaches DTX_AFTER, and they must not add up.
+        let mut samples = vec![];
+        for i in 0..4 {
+            samples.extend(tone(i * 2000 * 48, 100));
+            samples.extend(vec![0.0; 1900 * 48 * CHANNELS]);
+        }
+        let packets = encode_all(&mut enc, &samples, Instant::now());
+        assert_eq!(packets.len(), 800);
+        assert_eq!(enc.dtx_skipped(), 0);
     }
 
     #[test]
@@ -564,11 +600,11 @@ mod tests {
         let mut enc = OpusFrameEncoder::with_dtx(DEFAULT_BITRATE, true).unwrap();
         let start = Instant::now();
         let _ = micros_mono(start);
-        let mut samples = vec![0.0; 1000 * 48 * CHANNELS];
+        let mut samples = vec![0.0; 3000 * 48 * CHANNELS];
         samples.extend(tone(0, 200));
         let packets = encode_all(&mut enc, &samples, start);
         assert!(enc.dtx_skipped() > 0, "the silence went into DTX");
-        let onset = micros_mono(start) + 1_000_000;
+        let onset = micros_mono(start) + 3_000_000;
         let sound: Vec<_> = packets.iter().filter(|p| p.capture_time >= onset).collect();
         // Every frame of the tone is sent, the first at the tone's own capture time, and each one is
         // a full frame that decodes to sound.

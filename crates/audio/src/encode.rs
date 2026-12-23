@@ -1,20 +1,25 @@
 //! Slices 48 kHz stereo into 10 ms (or 20 ms) frames and encodes each one with Opus.
 //!
-//! The encoder runs with Opus DTX (discontinuous transmission) on. Game audio is often digital
-//! silence (a desktop with nothing playing, a paused game), and without DTX every 10 ms of it still
-//! becomes a full packet: 100 packets/s for as long as a browser is connected, each one an SRTP
-//! encrypt, a socket send, a NetEq decode and radio time on a phone. With DTX libopus codes the first
-//! 200 ms of silence normally, then answers each frame with a 1-byte packet (just the TOC) and a
-//! normal comfort-noise frame every 400 ms. Those 1-byte packets are what we drop, the way
-//! WebRTC's own Opus wrapper does (`WebRtcOpus_Encode`): the first one after sound is sent, so the
+//! The encoder uses Opus DTX (discontinuous transmission) for digital silence. Game audio is often
+//! just that (a desktop with nothing playing, a paused game), and without DTX every 10 ms of it
+//! still becomes a full packet: 100 packets/s for as long as a browser is connected, each one an
+//! SRTP encrypt, a socket send, a NetEq decode and radio time on a phone. With DTX libopus codes the
+//! first 200 ms of silence normally, then answers each frame with a 1-byte packet (just the TOC) and
+//! a normal refresh frame every 400 ms. Those 1-byte packets are what we drop, much as WebRTC's own
+//! Opus wrapper does (`WebRtcOpus_Encode`): the first one of each run is sent, so the
 //! browser's NetEq knows the sender went into DTX and plays comfort noise instead of counting the
-//! gap as loss and concealing it; the rest are not. Silence then costs about 5 packets/s (each 400 ms
+//! gap as loss and concealing it; the rest are not. Silence then costs about 5 packets/s (each
 //! refresh frame and the 1-byte packet after it) instead of 100.
 //!
-//! Nothing changes when sound starts again: libopus leaves DTX on the first frame with activity and
-//! codes it as a normal frame (its activity decision is made before the DTX decision, per frame), so
-//! the first frames after silence are full packets. Timestamps keep following the sample count
-//! through a gap, so the packet after one carries the RTP time of its own first sample and the
+//! DTX is armed frame by frame, only when every sample is digitally silent (`is_silent`, G-D22).
+//! Left on, libopus also takes quiet sound for inactivity: after something loud, noise at -50 dBFS
+//! lost over 90% of its frames and came out some 30 dB too quiet, which mutes a quiet scene after a
+//! loud one. Switching DTX off also restarts libopus' count of inactive time, so a run always starts
+//! 200 ms into silence proper.
+//!
+//! Nothing changes when sound starts again: its first frame is not silent, so it is coded with DTX
+//! off as a normal frame, and what follows are full packets. Timestamps keep following the sample
+//! count through a gap, so the packet after one carries the RTP time of its own first sample and the
 //! browser sees an RTP timestamp jump with consecutive sequence numbers, which is what RFC 7587
 //! describes for Opus DTX. [`AudioPacket::sequence`] counts packets sent, so a gap is never mistaken
 //! for loss.
@@ -57,6 +62,9 @@ const RESYNC_MICROS: u64 = 80_000;
 /// libopus answers a frame it leaves out under DTX with a packet this long or shorter (the TOC
 /// byte); per the Opus API docs such a packet need not be sent.
 const DTX_PACKET_MAX: usize = 2;
+/// The largest sample that still counts as digital silence: half a step of 24-bit audio, which is
+/// also where libopus draws the line for float input.
+const SILENCE_PEAK: f32 = 1.0 / (1 << 24) as f32;
 
 /// Whether Opus DTX is on in this process: yes unless the measurement switch `WS_G50_DTX=old` is
 /// set (see the module docs). Read once.
@@ -74,6 +82,12 @@ fn dtx_on() -> bool {
 /// DTX is on unless the switch says `old`.
 fn dtx_from_switch(value: Option<&str>) -> bool {
     value.is_none_or(|v| !v.trim().eq_ignore_ascii_case("old"))
+}
+
+/// Whether every sample is digitally silent, so that leaving the frame out loses nothing. A NaN is
+/// not silence: such a frame is coded like any other.
+fn is_silent(samples: &[f32]) -> bool {
+    samples.iter().all(|s| s.abs() <= SILENCE_PEAK)
 }
 
 /// Converts an [`Instant`] to [`MicrosMono`], on the same clock as video frames
@@ -97,9 +111,11 @@ pub struct OpusFrameEncoder {
     /// libopus fits every frame into the buffer it is given, so this caps the bitrate (at about
     /// 448 kb/s for 20 ms frames).
     packet: [u8; MAX_PACKET_BYTES],
-    /// Opus DTX is on (see the module docs).
+    /// Digital silence goes into Opus DTX (see the module docs).
     dtx: bool,
-    /// The last frame was a DTX frame: further ones are not sent until sound returns.
+    /// What libopus' own DTX setting is now: on exactly while frames are silent.
+    dtx_armed: bool,
+    /// The last frame was a DTX frame: further ones are not sent until a coded one.
     in_dtx: bool,
     /// Frames left out under DTX, since the encoder was made.
     dtx_skipped: u64,
@@ -127,9 +143,6 @@ impl OpusFrameEncoder {
         encoder.set_bitrate(Bitrate::Bits(bitrate as i32))?;
         encoder.set_vbr(true)?;
         encoder.set_complexity(10)?;
-        if dtx {
-            encoder.set_dtx(true)?;
-        }
         Ok(Self {
             encoder,
             frame_samples: FRAME_SAMPLES,
@@ -141,6 +154,8 @@ impl OpusFrameEncoder {
             redundant: Arc::default(),
             packet: [0; MAX_PACKET_BYTES],
             dtx,
+            // libopus starts with it off; the first silent frame arms it.
+            dtx_armed: false,
             in_dtx: false,
             dtx_skipped: 0,
         })
@@ -212,6 +227,7 @@ impl OpusFrameEncoder {
                 } else {
                     MAX_PACKET_BYTES
                 };
+                self.arm_dtx()?;
                 let len = self
                     .encoder
                     .encode_float(&self.pending, &mut self.packet[..room])?;
@@ -239,10 +255,21 @@ impl OpusFrameEncoder {
         Ok(())
     }
 
-    /// Whether a just-encoded packet of `len` bytes goes out. Under DTX only the first 1-byte DTX
-    /// packet after sound does, so the decoder learns the sender went quiet (see the module docs).
+    /// Sets libopus' DTX for the frame about to be encoded: on if it is digitally silent, else off
+    /// (see the module docs). Never touched with DTX off for this encoder.
+    fn arm_dtx(&mut self) -> Result<(), AudioError> {
+        let arm = self.dtx && is_silent(&self.pending);
+        if arm != self.dtx_armed {
+            self.encoder.set_dtx(arm)?;
+            self.dtx_armed = arm;
+        }
+        Ok(())
+    }
+
+    /// Whether a just-encoded packet of `len` bytes goes out. Of a run of DTX packets only the
+    /// first does, so the decoder learns the sender went quiet (see the module docs).
     fn send(&mut self, len: usize) -> bool {
-        if !self.dtx || len > DTX_PACKET_MAX {
+        if !self.dtx_armed || len > DTX_PACKET_MAX {
             self.in_dtx = false;
             return true;
         }
@@ -406,7 +433,7 @@ mod tests {
             .iter()
             .filter(|p| p.capture_time - packets[0].capture_time >= 300_000)
             .collect();
-        // 2.7 s of settled silence: a refresh every 400 ms plus the DTX packet after each, about
+        // 2.7 s of settled silence: a refresh every 410 ms plus the DTX packet after each, about
         // 5/s against 100/s without DTX.
         assert!(
             settled.len() <= 20,
@@ -419,14 +446,82 @@ mod tests {
             assert_eq!(p.sequence, i as u64);
             assert_eq!((p.capture_time - packets[0].capture_time) % 10_000, 0);
         }
-        // The first DTX packet goes out so the browser knows the encoder went quiet; the ones
-        // after it don't.
-        let tiny: Vec<_> = packets
-            .windows(2)
-            .filter(|w| w[0].data.len() <= DTX_PACKET_MAX && w[1].data.len() <= DTX_PACKET_MAX)
+        // The first DTX packet of each run, on going quiet and after every refresh, goes out so the
+        // browser knows the encoder went quiet; the ones after it don't.
+        let runs = dtx_runs(&packets);
+        assert!(runs.len() > 5, "one at the start and after each refresh");
+        assert!(runs.iter().all(|run| run.len() == 1), "{runs:?}");
+    }
+
+    /// The capture times of the DTX packets among `packets`, split into runs with no other packet
+    /// between them.
+    fn dtx_runs(packets: &[AudioPacket]) -> Vec<Vec<MicrosMono>> {
+        packets
+            .chunk_by(|a, b| (a.data.len() <= DTX_PACKET_MAX) == (b.data.len() <= DTX_PACKET_MAX))
+            .filter(|run| run[0].data.len() <= DTX_PACKET_MAX)
+            .map(|run| run.iter().map(|p| p.capture_time).collect())
+            .collect()
+    }
+
+    /// `ms` of white noise with samples up to `peak`, independent in each channel. Its RMS level is
+    /// 4.8 dB under the peak.
+    fn noise(ms: usize, peak: f32) -> Vec<f32> {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        (0..ms * 48 * CHANNELS)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                peak * ((state >> 40) as f32 / (1u64 << 23) as f32 - 1.0)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn quiet_noise_after_a_loud_second_is_never_skipped() {
+        // About -50, -70 and -90 dBFS: with DTX left on, libopus skipped over 90% of each.
+        for peak in [5.5e-3, 5.5e-4, 5.5e-5] {
+            let mut enc = OpusFrameEncoder::with_dtx(DEFAULT_BITRATE, true).unwrap();
+            let mut samples = noise(1000, 0.43);
+            samples.extend(noise(3000, peak));
+            let packets = encode_all(&mut enc, &samples, Instant::now());
+            assert_eq!(packets.len(), 400, "peak {peak}");
+            assert_eq!(enc.dtx_skipped(), 0, "peak {peak}");
+            assert!(packets.iter().all(|p| p.data.len() > DTX_PACKET_MAX));
+        }
+    }
+
+    #[test]
+    fn silence_after_a_loud_second_is_skipped_and_quiet_noise_ends_it() {
+        let mut enc = OpusFrameEncoder::with_dtx(DEFAULT_BITRATE, true).unwrap();
+        let start = Instant::now();
+        let _ = micros_mono(start);
+        let mut samples = noise(1000, 0.43);
+        samples.extend(vec![0.0; 1000 * 48 * CHANNELS]);
+        samples.extend(noise(1000, 5.5e-3));
+        let packets = encode_all(&mut enc, &samples, start);
+        // Of the silent second, libopus codes 200 ms before its first DTX frame.
+        assert!(enc.dtx_skipped() > 60, "{} skipped", enc.dtx_skipped());
+        let silent_from = micros_mono(start) + 1_000_000;
+        assert_eq!(dtx_runs(&packets)[0][0], silent_from + 200_000);
+        // All of the quiet noise is sent, coded.
+        let noise_from = silent_from + 1_000_000;
+        let quiet: Vec<_> = packets
+            .iter()
+            .filter(|p| p.capture_time >= noise_from)
             .collect();
-        assert!(tiny.is_empty(), "two DTX packets in a row were sent");
-        assert!(packets.iter().any(|p| p.data.len() <= DTX_PACKET_MAX));
+        assert_eq!(quiet.len(), 100);
+        assert!(quiet.iter().all(|p| p.data.len() > DTX_PACKET_MAX));
+    }
+
+    #[test]
+    fn only_digital_silence_counts_as_silent() {
+        assert!(is_silent(&[0.0; 960]));
+        assert!(is_silent(&[-0.0, SILENCE_PEAK, -SILENCE_PEAK]));
+        // One sample over the line anywhere in the frame is sound.
+        assert!(!is_silent(&[0.0, 0.0, 2.0 * SILENCE_PEAK]));
+        assert!(!is_silent(&[-2.0 * SILENCE_PEAK, 0.0, 0.0]));
+        assert!(!is_silent(&[0.0, f32::NAN]));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { Session, CHANNELS } from './session.js';
+import { Session, CHANNELS, endOnPageClose } from './session.js';
 import { defaultSignalUrl } from './signaling.js';
 import { InputCapture } from './input.js';
 import { hidUsage } from './keymap.js';
@@ -1561,6 +1561,7 @@ function resumed() {
 }
 document.addEventListener('visibilitychange', resumed);
 window.addEventListener('pageshow', (e) => { if (e.persisted) resumed(); });
+endOnPageClose(window, () => session);
 
 // iOS keyboards cover the page instead of resizing it: fit the page to what is visible.
 const vv = window.visualViewport;

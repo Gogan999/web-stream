@@ -126,6 +126,8 @@ struct Current {
     id: u64,
     token: String,
     kick: oneshot::Sender<ByeReason>,
+    /// The device name, once `SessionStarted` has gone out for this session.
+    announced: Option<String>,
 }
 
 struct Shared {
@@ -146,9 +148,24 @@ impl Shared {
     }
 
     async fn kick_current(&self, reason: ByeReason) {
-        if let Some(cur) = self.current.lock().await.take() {
-            let _ = cur.kick.send(reason);
+        self.end_current(&mut *self.current.lock().await, reason);
+    }
+
+    fn end_current(&self, current: &mut Option<Current>, reason: ByeReason) {
+        if let Some(old) = self.take_current(current) {
+            let _ = old.kick.send(reason);
         }
+    }
+
+    /// Empties `current` and announces the end of what was there. Session notices are only sent
+    /// with that lock held, so they arrive in the order `current` changed, and a session that was
+    /// replaced cannot announce its end after its successor's start.
+    fn take_current(&self, current: &mut Option<Current>) -> Option<Current> {
+        let mut old = current.take()?;
+        if let Some(device_name) = old.announced.take() {
+            self.notify(Notice::SessionEnded { device_name });
+        }
+        Some(old)
     }
 }
 
@@ -225,11 +242,7 @@ impl SignalingHandle {
             .as_ref()
             .is_some_and(|c| crate::store::hash(&c.token) == id)
         {
-            let _ = current
-                .take()
-                .expect("checked")
-                .kick
-                .send(ByeReason::Revoked);
+            self.shared.end_current(&mut current, ByeReason::Revoked);
         }
         Ok(removed)
     }
@@ -763,11 +776,7 @@ async fn unpair(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Respon
         }
         let mut current = shared.current.lock().await;
         if current.as_ref().is_some_and(|c| c.token == token) {
-            let _ = current
-                .take()
-                .expect("checked")
-                .kick
-                .send(ByeReason::Revoked);
+            shared.end_current(&mut current, ByeReason::Revoked);
         }
     }
     if bearer.is_some() {
@@ -861,13 +870,13 @@ async fn run_socket(
             .await;
             return;
         }
-        if let Some(old) = current.replace(Current {
+        shared.end_current(&mut current, ByeReason::Replaced);
+        *current = Some(Current {
             id,
             token,
             kick: kick_tx,
-        }) {
-            let _ = old.kick.send(ByeReason::Replaced);
-        }
+            announced: None,
+        });
     }
 
     let (in_tx, in_rx) = mpsc::channel(32);
@@ -886,15 +895,28 @@ async fn run_socket(
         incoming: in_rx,
         outgoing: out_tx,
     };
-    if shared.sessions.try_send(session).is_err() {
-        tracing::warn!("host is not accepting sessions");
-        clear_current(&shared, id).await;
-        return;
+    {
+        // Handing over and announcing are one step under the lock: a session that was replaced
+        // or kicked must not reach the host after its successor.
+        let mut current = shared.current.lock().await;
+        let Some(cur) = current.as_mut().filter(|c| c.id == id) else {
+            drop(current);
+            if let Ok(reason) = kick_rx.await {
+                say_bye(&mut socket, reason).await;
+            }
+            return;
+        };
+        if shared.sessions.try_send(session).is_err() {
+            tracing::warn!("host is not accepting sessions");
+            shared.take_current(&mut current);
+            return;
+        }
+        cur.announced = Some(device_name.clone());
+        shared.notify(Notice::SessionStarted {
+            device_name: device_name.clone(),
+        });
     }
     tracing::info!(device = %device_name, "session started");
-    shared.notify(Notice::SessionStarted {
-        device_name: device_name.clone(),
-    });
 
     let mut ping = tokio::time::interval(WS_PING_EVERY);
     ping.tick().await;
@@ -913,9 +935,8 @@ async fn run_socket(
             }
             reason = &mut kick_rx => {
                 if let Ok(reason) = reason {
-                    let _ = send_json(&mut socket, &HostSignal::Bye { reason }).await;
+                    say_bye(&mut socket, reason).await;
                 }
-                let _ = send(&mut socket, Message::Close(Some(CloseFrame { code: 1000, reason: "bye".into() }))).await;
                 break;
             }
             out = out_rx.recv() => {
@@ -969,7 +990,6 @@ async fn run_socket(
 
     clear_current(&shared, id).await;
     tracing::info!(device = %device_name, "session ended");
-    shared.notify(Notice::SessionEnded { device_name });
 }
 
 /// A handed-off session stays the live one.
@@ -994,10 +1014,20 @@ async fn run_handed_off(
     }
 }
 
+/// Tells a kicked browser why, and closes its socket.
+async fn say_bye(socket: &mut WebSocket, reason: ByeReason) {
+    let _ = send_json(socket, &HostSignal::Bye { reason }).await;
+    let bye = CloseFrame {
+        code: 1000,
+        reason: "bye".into(),
+    };
+    let _ = send(socket, Message::Close(Some(bye))).await;
+}
+
 async fn clear_current(shared: &Shared, id: u64) {
     let mut current = shared.current.lock().await;
     if current.as_ref().is_some_and(|c| c.id == id) {
-        *current = None;
+        shared.take_current(&mut current);
     }
 }
 

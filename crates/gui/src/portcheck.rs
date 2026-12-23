@@ -101,7 +101,7 @@ pub fn run(input: &Input) -> Report {
         ),
         Some(None) => r.say(
             Verdict::Bad,
-            "The Cloudflare Tunnel isn't up: check the token in Settings, and the log below.",
+            "The Cloudflare Tunnel isn't up: check the token on the Network tab, and the activity log on Home.",
         ),
         None => {}
     }
@@ -128,7 +128,7 @@ pub fn run(input: &Input) -> Report {
     let Some(public) = public else {
         r.say(
             Verdict::Warn,
-            "This PC's public address isn't known (no UPnP, none in Settings), so the ports \
+            "This PC's public address isn't known (no UPnP, none under Public addresses), so the ports \
              can't be tested from here. Test from your phone instead, with Wi-Fi off.",
         );
         return r;
@@ -149,7 +149,7 @@ pub fn run(input: &Input) -> Report {
             Verdict::Bad,
             format!(
                 "TCP {}: something else answers at {https} (often the router's own remote \
-                 admin page). Turn that off on the router, or change the port in Settings.",
+                 admin page). Turn that off on the router, or change the port on the Network tab.",
                 input.port
             ),
         ),
@@ -159,7 +159,7 @@ pub fn run(input: &Input) -> Report {
                 "TCP {}: no answer at {https} from inside your network. Either the port isn't \
                  forwarded, or the router can't loop back to itself (many can't). On your \
                  phone, Wi-Fi off, open https://{https}/: if the page opens, it works. To pair \
-                 the phone at that address, add {public} under Settings > Public addresses and \
+                 the phone at that address, add {public} under Network > Public addresses and \
                  the QR code can use it.",
                 input.port
             ),

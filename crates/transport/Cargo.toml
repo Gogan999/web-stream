@@ -25,6 +25,7 @@ workspace = true
 
 [dev-dependencies]
 rav1e = { version = "0.8.1", default-features = false }
+ws-audio.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 ws-signaling = { path = "../signaling" }

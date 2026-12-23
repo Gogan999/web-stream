@@ -9,7 +9,7 @@ use ws_host::options::ServeOptions;
 pub const FILE_NAME: &str = "gui-settings.json";
 
 pub const CODECS: &[&str] = &["h264", "h265", "av1"];
-pub const QUALITIES: &[&str] = &["speed", "balanced", "clarity"];
+pub const QUALITIES: &[&str] = &["speed", "balanced", "clarity", "source"];
 pub const GAMEPADS: &[(&str, &str)] = &[("xbox360", "Xbox 360"), ("ds4", "DualShock 4")];
 /// The Cloudflare Tunnel choices: (setting, label).
 pub const TUNNELS: &[(&str, &str)] = &[
@@ -109,7 +109,7 @@ impl Default for Settings {
             quality: "balanced".into(),
             game_audio: true,
             audio_device: String::new(),
-            audio_kbps: 128,
+            audio_kbps: 192,
             audio_frame_ms: 10,
             mic: true,
             mic_device: "auto".into(),
@@ -318,6 +318,16 @@ fn split_args(s: &str) -> anyhow::Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_audio_bitrate_wins_over_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE_NAME);
+        for (json, kbps) in [(r#"{"audio_kbps": 128}"#, 128), (r#"{"port": 9000}"#, 192)] {
+            std::fs::write(&file, json).unwrap();
+            assert_eq!(Settings::load(dir.path()).unwrap().audio_kbps, kbps);
+        }
+    }
 
     #[test]
     fn defaults_match_the_option_defaults() {

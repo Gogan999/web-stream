@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SOURCE_PRESET, PRIORITIES, PRIORITY_QUALITY, QUALITY_PRIORITY, autoKbps, fitToDisplay, streamSize, videoConfig, sameConfig, audioConfig, load, save, sanitize, decodableCodecs, DEFAULTS } from '../../js/settings.js';
+import { SOURCE_PRESET, PRIORITIES, PRIORITY_QUALITY, QUALITY_PRIORITY, autoKbps, fitToDisplay, streamSize, videoConfig, sameConfig, audioConfig, load, save, pageStorage, sanitize, decodableCodecs, DEFAULTS } from '../../js/settings.js';
 
 test('auto bitrate is 20 Mb/s at 1080p60 and grows with pixel rate', () => {
   assert.equal(autoKbps(1920, 1080, 60), 20000);
@@ -159,4 +159,18 @@ test('connect automatically is on unless it was turned off', () => {
   assert.equal(sanitize({}).autoconnect, true);
   assert.equal(sanitize({ autoconnect: 'no' }).autoconnect, true);
   assert.equal(sanitize({ autoconnect: false }).autoconnect, false);
+});
+
+test('with the storage property itself throwing, settings last for the page', (t) => {
+  const before = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  t.after(() => {
+    if (before) Object.defineProperty(globalThis, 'localStorage', before);
+    else delete globalThis.localStorage;
+  });
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw new Error('SecurityError'); } });
+  assert.deepEqual(load(), DEFAULTS);
+  save({ ...DEFAULTS, fps: 30 });
+  assert.equal(load().fps, 30);
+  pageStorage().removeItem('ws-stream-settings');
+  assert.deepEqual(load(), DEFAULTS);
 });

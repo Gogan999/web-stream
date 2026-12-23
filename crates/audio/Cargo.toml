@@ -37,5 +37,10 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell_PropertiesSystem",
 ] }
 
+# Its metrics have unit tests, which `cargo test` only runs when asked to.
+[[example]]
+name = "audio-quality"
+test = true
+
 [lints]
 workspace = true

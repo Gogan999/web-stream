@@ -10,8 +10,10 @@ mod qr;
 #[cfg(windows)]
 mod service_watch;
 mod settings;
+mod settings_ui;
 mod setup;
 mod update_check;
+mod update_ui;
 mod upnp;
 #[cfg(windows)]
 mod win;
@@ -195,7 +197,6 @@ pub fn icon_rgba() -> (Vec<u8>, u32) {
     for y in 0..N {
         for x in 0..N {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            // Rounded square, corner radius 6.
             let r = 6.0;
             let cx = fx.clamp(r, N as f32 - r);
             let cy = fy.clamp(r, N as f32 - r);

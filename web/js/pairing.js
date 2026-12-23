@@ -1,6 +1,6 @@
 // Pairing API client.
 
-async function call(method, path, body, { origin = '', token = null } = {}) {
+async function call(method, path, body, { origin = '', token = null } = {}, signal = undefined) {
   const remote = !!origin;
   const headers = {};
   if (body) headers['Content-Type'] = 'application/json';
@@ -12,15 +12,31 @@ async function call(method, path, body, { origin = '', token = null } = {}) {
     cache: 'no-store',
     headers,
     body: body ? JSON.stringify(remote ? { ...body, want_token: true } : body) : undefined,
+    signal,
   });
   let data = {};
   try { data = await res.json(); } catch { /* empty body */ }
   return { status: res.status, data };
 }
 
+const SESSION_TIMEOUT_MS = 8000;
+
+// Older Safari has no AbortSignal.timeout.
+function timeout(ms) {
+  if (AbortSignal.timeout) return AbortSignal.timeout(ms);
+  const abort = new AbortController();
+  setTimeout(() => abort.abort(), ms);
+  return abort.signal;
+}
+
+// Only the host's own answer says whether this device is paired: a tunnel or proxy in front of a
+// PC that is off answers with errors of its own, and a token forgotten on one of those is lost.
+// Throws on anything else.
 export async function getSession(target) {
-  const { status, data } = await call('GET', '/api/session', null, target);
-  return status === 200 && data.paired ? { paired: true, device: data.device } : { paired: false };
+  const { status, data } = await call('GET', '/api/session', null, target, timeout(SESSION_TIMEOUT_MS));
+  if (status === 200 && data?.paired === true) return { paired: true, device: data.device };
+  if (status === 401 && data?.paired === false) return { paired: false };
+  throw new Error(`the host did not answer (${status})`);
 }
 
 export async function startPairing(deviceName, target) {
@@ -33,7 +49,7 @@ export async function startPairing(deviceName, target) {
 export async function confirmPairing(pairingId, code, target) {
   const { status, data } = await call('POST', '/api/pair/confirm', { pairing_id: pairingId, code }, target);
   if (status === 200) return data.token ?? true;
-  if (status === 403 && data.error === 'bad_code') throw new Error(`Wrong code, ${data.attempts_left ?? 0} attempts left`);
+  if (status === 403 && data.error === 'bad_code') throw new Error(`Wrong code, ${data.attempts_left ?? 0} attempts left. Check the code on the PC and type it again.`);
   throw new Error(pairingError(status, data));
 }
 
@@ -60,11 +76,16 @@ export function pairingError(status, data = {}) {
   if (status === 423) return 'Too many wrong codes. Press "Pair a device" on the host again, then request a new code.';
   if (status === 410) return 'That code expired. Press Request code for a new one.';
   if (status === 429) return 'Too many attempts, wait a minute and try again';
-  return `Pairing failed (${status})`;
+  if (status >= 500) return `Can't reach the PC (${status}). Check that it is on and that this device is on the same network or tunnel, then try again.`;
+  return `Pairing failed (${status}). Press "Pair a device" on the host, then request a new code.`;
 }
 
+// Returns once the host itself says this device is not paired. Throws on anything else: the token
+// then still works.
 export async function unpair(target) {
-  await call('POST', '/api/unpair', {}, target);
+  const { status, data } = await call('POST', '/api/unpair', {}, target, timeout(SESSION_TIMEOUT_MS));
+  if ((status === 200 || status === 401) && data?.paired === false) return;
+  throw new Error(`the host did not answer (${status})`);
 }
 
 export function defaultDeviceName(ua = navigator.userAgent) {

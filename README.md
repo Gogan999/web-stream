@@ -84,6 +84,7 @@ for the settings page. See [Linux host](docs/guide/linux.md).
 - [Browser client development](web/README.md)
 - [Diagnostic logging](docs/dev/diagnostics.md)
 - [Releasing](docs/dev/releasing.md)
+- [UX improvements](docs/dev/ux-improvements.md): what changed and what is left
 
 ## Building
 

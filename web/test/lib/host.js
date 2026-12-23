@@ -15,12 +15,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // '127.0.0.1' by default so a test never depends on the machine's network; null binds every LAN
 // address, as a real host does (a browser that offers its LAN addresses, which Chrome does once
 // it has media permission, can't connect to a loopback-only host). opts.iceTcp: also listen for ICE-TCP.
-export async function startHost(t, args = [], { bin: exe = bin, ip = '127.0.0.1', iceTcp = false } = {}) {
+// opts.env: variables added to the host's environment (this process's otherwise), e.g. WS_DIAG, so
+// a harness can give each host its own without changing its own environment.
+export async function startHost(t, args = [], { bin: exe = bin, ip = '127.0.0.1', iceTcp = false, env } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'ws-media-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const port = 20000 + Math.floor(Math.random() * 20000);
   const proc = spawn(exe, ['--port', String(port), ...(iceTcp ? [] : ['--no-ice-tcp']), '--data-dir', join(dir, 'data'), ...(ip ? ['--ip', ip] : []),
-    '--web-root', fileURLToPath(new URL('../..', import.meta.url)), ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
+    '--web-root', fileURLToPath(new URL('../..', import.meta.url)), ...args], { stdio: ['pipe', 'pipe', 'pipe'], ...(env ? { env: { ...process.env, ...env } } : {}) });
   t.after(() => proc.kill());
   const host = { port, proc, out: '' };
   proc.stdout.on('data', (d) => { host.out += d; });

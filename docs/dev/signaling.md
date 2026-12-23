@@ -158,13 +158,15 @@ its connectivity checks) but harmless to send.
 
 The host is always the offerer.
 
-- **Video** (`sendonly` from the host): H.264 (packetization-mode 1), with
-  NACK, PLI and transport-cc feedback, plus the `playout-delay` header
-  extension set to 0/0 so Chromium renders each frame as soon as it decodes.
+- **Video** (`sendonly` from the host): H.264 (packetization-mode 1), H.265
+  and AV1, with NACK, PLI and transport-cc feedback, plus the `playout-delay`
+  header extension set to 0/0 so Chromium renders each frame as soon as it decodes.
   The browser should also set `receiver.jitterBufferTarget = 0`.
 - **Audio** (`sendrecv`): Opus 48 kHz, game audio from the host and the
-  browser microphone back. The web client sets this transceiver's direction
-  to `sendrecv` before `createAnswer` and adds or removes the mic later with
+  browser microphone back. The offer also lists `audio/red`; a browser that
+  accepts it gets game audio twice while the link loses packets. The web
+  client sets this transceiver's direction to `sendrecv` before
+  `createAnswer` and adds or removes the mic later with
   `transceiver.sender.replaceTrack(micTrack | null)`, so no new offer is
   needed.
 - **Data channels**, opened by the host (handle them in `ondatachannel` by

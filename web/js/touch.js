@@ -15,6 +15,29 @@ export const PINCH_PX = 30;
 // Wheel units per CSS px of two-finger drag.
 export const WHEEL_PER_PX = 2;
 
+// What each mode's gestures do, as [gesture, result], for the page's help.
+const BOTH_MODES = [
+  ['Two-finger tap', 'Right-click'],
+  ['Three-finger tap', 'Middle-click'],
+  ['Two-finger drag', 'Scroll'],
+  ['Pinch', 'Zoom'],
+];
+export const GESTURES = {
+  trackpad: [
+    ['Drag', 'Move the pointer'],
+    ['Tap', 'Click'],
+    ['Touch and hold, then drag', 'Drag'],
+    ['Tap, then drag at once', 'Drag'],
+    ...BOTH_MODES,
+  ],
+  direct: [
+    ['Tap', 'Click'],
+    ['Drag', 'Drag'],
+    ['Touch and hold', 'Right-click'],
+    ...BOTH_MODES,
+  ],
+};
+
 const LEFT = 0;
 const RIGHT = 2;
 const MIDDLE = 1;

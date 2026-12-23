@@ -1,4 +1,5 @@
 // Saved PCs: address, name and device token for each host this app can connect to.
+import { pageStorage } from './settings.js';
 
 export const LOCAL = 'local';
 const KEY = 'ws-hosts';
@@ -21,30 +22,30 @@ function write(storage, key, value) {
 
 const valid = (h) => h && typeof h.id === 'string' && typeof h.origin === 'string' && h.id !== LOCAL;
 
-export function loadHosts(storage = globalThis.localStorage) {
+export function loadHosts(storage = pageStorage()) {
   const list = read(storage, KEY, []);
   return Array.isArray(list) ? list.filter(valid) : [];
 }
 
-export function saveHosts(list, storage = globalThis.localStorage) {
+export function saveHosts(list, storage = pageStorage()) {
   write(storage, KEY, list.filter(valid));
 }
 
-export function lastHost(storage = globalThis.localStorage) {
+export function lastHost(storage = pageStorage()) {
   const id = read(storage, LAST_KEY, null);
   return typeof id === 'string' ? id : null;
 }
 
-export function setLastHost(id, storage = globalThis.localStorage) {
+export function setLastHost(id, storage = pageStorage()) {
   write(storage, LAST_KEY, id);
 }
 
-export function localName(storage = globalThis.localStorage) {
+export function localName(storage = pageStorage()) {
   const n = read(storage, LOCAL_NAME_KEY, null);
   return typeof n === 'string' ? n : null;
 }
 
-export function setLocalName(name, storage = globalThis.localStorage) {
+export function setLocalName(name, storage = pageStorage()) {
   write(storage, LOCAL_NAME_KEY, name);
 }
 

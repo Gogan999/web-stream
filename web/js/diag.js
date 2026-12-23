@@ -1,4 +1,4 @@
-// Temporary diagnostic log for chasing freezes and unexpected keyframes.
+// An opt-in log (`?diag`) for chasing freezes and unexpected keyframes.
 
 const SAMPLE_MS = 250;
 const FREEZE_MS = 50;

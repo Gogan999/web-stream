@@ -4,10 +4,12 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::TcpStream;
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::Role;
 use ws_proto::{ByeReason, ClientSignal, HostSignal};
 use ws_signaling::{Notice, SessionEvent, SignalingConfig, SignalingServer};
 
@@ -573,4 +575,277 @@ async fn bearer(addr: SocketAddr, method: &str, path: &str, token: &str, body: &
         headers: head.to_string(),
         body: body.to_string(),
     }
+}
+
+/// What the host's UIs show after hearing everything queued, matching ends by name as they do.
+fn hear(
+    notices: &mut tokio::sync::mpsc::UnboundedReceiver<Notice>,
+    connected: &mut Option<String>,
+) {
+    while let Ok(n) = notices.try_recv() {
+        match n {
+            Notice::SessionStarted { device_name } => *connected = Some(device_name),
+            Notice::SessionEnded { device_name } if connected.as_ref() == Some(&device_name) => {
+                *connected = None
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn reconnecting_the_same_device_stays_connected() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = SignalingConfig::new("127.0.0.1:0".parse().unwrap(), dir.path().to_path_buf());
+    let (server, mut events) = SignalingServer::new(config).unwrap();
+    let router = server.router();
+    let handle = server.handle();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let tcp_router = router.clone();
+    tokio::spawn(async move { axum::serve(listener, tcp_router).await.unwrap() });
+    let (connect, accept) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move { axum::serve(Pipes(accept), router).await.unwrap() });
+    let origin = format!("https://{addr}");
+    let cookie = pair(addr, Some(&origin), &handle, &mut events).await;
+
+    let (ours, theirs) = tokio::io::duplex(16);
+    connect.send(theirs).await.unwrap();
+    let mut req = "ws://a.example/ws".into_client_request().unwrap();
+    req.headers_mut()
+        .insert("Origin", "https://a.example".parse().unwrap());
+    req.headers_mut().insert("Cookie", cookie.parse().unwrap());
+    let (mut unread, _) = tokio_tungstenite::client_async(req, ours).await.unwrap();
+    next_host_msg(&mut unread).await;
+    let mut old = events.sessions.recv().await.unwrap();
+    // The browser stops reading, so the old session's task stalls in a socket send and cannot
+    // finish until that send times out, long after the new session has been announced.
+    assert!(
+        old.send(HostSignal::Offer {
+            sdp: "x".repeat(1024),
+        })
+        .await
+    );
+
+    let mut ws = ws_connect(addr, &cookie).await.unwrap();
+    next_host_msg(&mut ws).await;
+    let _new = events.sessions.recv().await.unwrap();
+    // `None` once the old task has returned, so all its notices are queued.
+    let ended = tokio::time::timeout(Duration::from_secs(15), old.recv()).await;
+    assert_eq!(ended, Ok(None));
+    let mut connected = None;
+    hear(&mut events.notices, &mut connected);
+    assert_eq!(connected.as_deref(), Some("Test browser"));
+}
+
+#[tokio::test]
+async fn every_way_a_session_ends_is_announced() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = SignalingConfig::new("127.0.0.1:0".parse().unwrap(), dir.path().to_path_buf());
+    let (server, mut events) = SignalingServer::new(config).unwrap();
+    let router = server.router();
+    let handle = server.handle();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let origin = format!("https://{addr}");
+    let cookie = pair(addr, Some(&origin), &handle, &mut events).await;
+    while events.notices.try_recv().is_ok() {}
+    let started = Some(Notice::SessionStarted {
+        device_name: "Test browser".into(),
+    });
+    let ended = Some(Notice::SessionEnded {
+        device_name: "Test browser".into(),
+    });
+    async fn next(events: &mut ws_signaling::SignalingEvents) -> Option<Notice> {
+        tokio::time::timeout(Duration::from_secs(5), events.notices.recv())
+            .await
+            .expect("no notice")
+    }
+
+    let mut ws = ws_connect(addr, &cookie).await.unwrap();
+    assert_eq!(next(&mut events).await, started);
+    ws.close(None).await.unwrap();
+    assert_eq!(next(&mut events).await, ended);
+
+    let _ws = ws_connect(addr, &cookie).await.unwrap();
+    assert_eq!(next(&mut events).await, started);
+    handle.drop_session().await;
+    assert_eq!(next(&mut events).await, ended);
+    while events.sessions.try_recv().is_ok() {}
+
+    // A hand-off closes the socket but not the session, which ends when the host lets go of it.
+    let mut ws = ws_connect(addr, &cookie).await.unwrap();
+    assert_eq!(next(&mut events).await, started);
+    let mut session = events.sessions.recv().await.unwrap();
+    ws.send(Message::text(r#"{"type":"handoff"}"#))
+        .await
+        .unwrap();
+    assert_eq!(session.recv().await, Some(SessionEvent::HandedOff));
+    assert!(events.notices.try_recv().is_err());
+    drop(session);
+    assert_eq!(next(&mut events).await, ended);
+
+    // The host takes no sessions, so its queue fills and the next one is refused after it has
+    // replaced a live session: the old one's end is still announced and no new start.
+    while events.sessions.try_recv().is_ok() {}
+    let mut open = Vec::new();
+    for i in 0..events.sessions.max_capacity() {
+        open.push(ws_connect(addr, &cookie).await.unwrap());
+        if i > 0 {
+            assert_eq!(next(&mut events).await, ended);
+        }
+        assert_eq!(next(&mut events).await, started);
+    }
+    let mut refused = ws_connect(addr, &cookie).await.unwrap();
+    assert_eq!(next(&mut events).await, ended);
+    // The socket closes once the refused session's task has returned.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(_)) = refused.next().await {}
+    })
+    .await
+    .unwrap();
+    assert!(events.notices.try_recv().is_err());
+
+    events.sessions.recv().await.unwrap();
+    let _ws = ws_connect(addr, &cookie).await.unwrap();
+    assert_eq!(next(&mut events).await, started);
+    handle.revoke_all().await.unwrap();
+    assert_eq!(next(&mut events).await, ended);
+    while events.sessions.try_recv().is_ok() {}
+
+    // Revoking or unpairing forgets the device, so each case pairs afresh. A handed-off session
+    // has no socket left to close, and its end is announced all the same.
+    for hand_off in [false, true] {
+        for unpair in [false, true] {
+            let cookie = pair(addr, Some(&origin), &handle, &mut events).await;
+            while events.notices.try_recv().is_ok() {}
+            let mut ws = ws_connect(addr, &cookie).await.unwrap();
+            assert_eq!(next(&mut events).await, started);
+            let mut session = events.sessions.recv().await.unwrap();
+            if hand_off {
+                ws.send(Message::text(r#"{"type":"handoff"}"#))
+                    .await
+                    .unwrap();
+                assert_eq!(session.recv().await, Some(SessionEvent::HandedOff));
+                assert!(events.notices.try_recv().is_err());
+            }
+            if unpair {
+                let r = request(
+                    addr,
+                    "POST",
+                    "/api/unpair",
+                    Some(&origin),
+                    Some(&cookie),
+                    "{}",
+                )
+                .await;
+                assert_eq!(r.status, 200);
+            } else {
+                assert!(handle.revoke_device(&session.device_id).await.unwrap());
+            }
+            assert_eq!(next(&mut events).await, ended, "{hand_off} {unpair}");
+        }
+    }
+}
+
+/// Serves in-memory pipes with almost no buffer, so a client that stops reading stalls the
+/// server's next send, whatever the OS would have buffered on a real socket.
+struct Pipes(tokio::sync::mpsc::Receiver<DuplexStream>);
+
+impl axum::serve::Listener for Pipes {
+    type Io = DuplexStream;
+    type Addr = ();
+
+    async fn accept(&mut self) -> (DuplexStream, ()) {
+        match self.0.recv().await {
+            Some(pipe) => (pipe, ()),
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_session_replaced_before_its_hand_over_never_reaches_the_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = SignalingConfig::new("127.0.0.1:0".parse().unwrap(), dir.path().to_path_buf());
+    let (server, mut events) = SignalingServer::new(config).unwrap();
+    let router = server.router();
+    let handle = server.handle();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let tcp_router = router.clone();
+    tokio::spawn(async move { axum::serve(listener, tcp_router).await.unwrap() });
+    let (connect, accept) = tokio::sync::mpsc::channel(2);
+    tokio::spawn(async move { axum::serve(Pipes(accept), router).await.unwrap() });
+    let origin = format!("https://{addr}");
+    let cookie = pair(addr, Some(&origin), &handle, &mut events).await;
+    while events.notices.try_recv().is_ok() {}
+    let pipe = || async {
+        let (ours, theirs) = tokio::io::duplex(16);
+        connect.send(theirs).await.unwrap();
+        ours
+    };
+
+    // A upgrades by hand, to read exactly one byte of the welcome: that proves A holds `current`
+    // and is still sending.
+    let mut a = pipe().await;
+    let upgrade = format!(
+        "GET /ws HTTP/1.1\r\nHost: a.example\r\nOrigin: https://a.example\r\nCookie: {cookie}\r\n\
+         Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    a.write_all(upgrade.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    while !response.ends_with(b"\r\n\r\n") {
+        response.push(a.read_u8().await.unwrap());
+    }
+    let first = a.read_u8().await.unwrap();
+
+    let mut req = "ws://b.example/ws".into_client_request().unwrap();
+    req.headers_mut()
+        .insert("Origin", "https://b.example".parse().unwrap());
+    req.headers_mut().insert("Cookie", cookie.parse().unwrap());
+    let (mut b, _) = tokio_tungstenite::client_async(req, pipe().await)
+        .await
+        .unwrap();
+    next_host_msg(&mut b).await;
+    let started = tokio::time::timeout(Duration::from_secs(5), events.notices.recv()).await;
+    assert!(matches!(started, Ok(Some(Notice::SessionStarted { .. }))));
+
+    // Now let A's welcome through, and read until its task has dropped the socket.
+    let mut a = WebSocketStream::from_partially_read(a, vec![first], Role::Client, None).await;
+    let mut heard = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(Ok(msg)) = a.next().await {
+            if let Message::Text(t) = msg {
+                heard.push(serde_json::from_str::<HostSignal>(&t).unwrap());
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        heard,
+        [
+            HostSignal::Welcome {
+                ice_servers: vec![]
+            },
+            HostSignal::Bye {
+                reason: ByeReason::Replaced
+            }
+        ]
+    );
+
+    let handed = events.sessions.try_recv().unwrap();
+    assert_eq!(handed.host.as_deref(), Some("b.example"));
+    assert!(
+        events.sessions.try_recv().is_err(),
+        "the replaced session reached the host"
+    );
+    assert!(events.notices.try_recv().is_err());
 }

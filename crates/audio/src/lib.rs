@@ -21,6 +21,9 @@ pub use linux::{
 #[cfg(windows)]
 pub use win::{LoopbackCapture, MicPlayback, list_render_devices};
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -46,6 +49,9 @@ pub struct LoopbackConfig {
     pub bitrate: u32,
     /// Opus frame length, one of [`FRAME_MS`].
     pub frame_ms: u32,
+    /// Set while the transport sends each packet twice, so frames are kept small enough for that.
+    /// Shared with whoever decides it.
+    pub redundant: Arc<AtomicBool>,
 }
 
 impl Default for LoopbackConfig {
@@ -54,6 +60,7 @@ impl Default for LoopbackConfig {
             device: None,
             bitrate: DEFAULT_BITRATE,
             frame_ms: 10,
+            redundant: Arc::default(),
         }
     }
 }

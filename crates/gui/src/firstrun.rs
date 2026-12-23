@@ -3,10 +3,11 @@
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 
 use crate::portcheck::{self, Input, Report, Verdict};
 use crate::settings::Settings;
+use crate::settings_ui::good_color;
 use crate::upnp;
 
 #[derive(Default)]
@@ -63,9 +64,9 @@ impl FirstRun {
 pub fn report_ui(ui: &mut egui::Ui, report: &Report) {
     for line in &report.lines {
         let (mark, color) = match line.verdict {
-            Verdict::Ok => ("✔", Color32::GREEN),
-            Verdict::Warn => ("!", Color32::YELLOW),
-            Verdict::Bad => ("✘", Color32::RED),
+            Verdict::Ok => ("✔", good_color(ui)),
+            Verdict::Warn => ("!", ui.visuals().warn_fg_color),
+            Verdict::Bad => ("✘", ui.visuals().error_fg_color),
             Verdict::Info => ("•", ui.visuals().weak_text_color()),
         };
         ui.horizontal_wrapped(|ui| {
@@ -87,7 +88,7 @@ pub fn upnp_status_ui(ui: &mut egui::Ui, status: &upnp::Status) {
         } => {
             let public = external_ip.map_or("unknown".to_string(), |ip| ip.to_string());
             ui.colored_label(
-                Color32::GREEN,
+                good_color(ui),
                 format!(
                     "The router forwards the ports to {lan_ip}; it says its internet address \
                      is {public}."
@@ -96,13 +97,13 @@ pub fn upnp_status_ui(ui: &mut egui::Ui, status: &upnp::Status) {
         }
         upnp::Status::NoRouter => {
             ui.colored_label(
-                Color32::YELLOW,
+                ui.visuals().warn_fg_color,
                 "No router answered. UPnP may be off on the router: forward the ports on its \
                  settings page instead (see the guide).",
             );
         }
         upnp::Status::Failed(e) => {
-            ui.colored_label(Color32::RED, format!("UPnP: {e}"));
+            ui.colored_label(ui.visuals().error_fg_color, format!("UPnP: {e}"));
         }
     }
 }

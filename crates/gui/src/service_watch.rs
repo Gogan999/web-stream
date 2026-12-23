@@ -59,6 +59,17 @@ impl Watcher {
         watcher
     }
 
+    /// Reports `installed` without ever asking the system.
+    #[cfg(test)]
+    pub fn fake(installed: Option<bool>) -> Self {
+        Self {
+            installed: Arc::new(Mutex::new(installed)),
+            poke: mpsc::channel().0,
+            pair: Arc::default(),
+            elevated: false,
+        }
+    }
+
     /// The service: installed (`Some`), and running.
     pub fn installed(&self) -> Option<bool> {
         *self.installed.lock().expect("service lock")

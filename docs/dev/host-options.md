@@ -1,7 +1,7 @@
 # Host options reference
 
-The host app's settings window covers the common options. Anything else
-goes in **Settings > More options** as command-line flags (quote paths that
+The host app's window covers the common options. Anything else goes in
+**System > Extra options** as command-line flags (quote paths that
 contain spaces). This page lists every flag.
 
 By default the host serves the web client built into it on TCP 8443, with
@@ -74,7 +74,7 @@ bitrate. `clarity` gives the most detail per bit.
 |---|---|
 | `--no-audio` | Don't capture game audio |
 | `--audio-device NAME` | Capture this output device instead of the default one |
-| `--audio-kbps K` | Opus bitrate, 32 to 510. Default 128 |
+| `--audio-kbps K` | Opus bitrate, 32 to 510. Default 192. A frame must fit one RTP packet, which holds 20 ms frames to about 448 |
 | `--audio-frame-ms 10\|20` | Opus frame length. Default 10 |
 | `--mic-device NAME` | Playback device the browser mic plays into (part of its name). Default `auto` |
 | `--no-mic` | Refuse the browser mic |

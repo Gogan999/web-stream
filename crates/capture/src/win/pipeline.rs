@@ -115,7 +115,8 @@ impl Encode {
         steps.step("device", "");
         let converter = Converter::new(&gpu, config.width, config.height, config.fps)?;
         steps.step("converter", "");
-        let encoders = crate::encoders_on(super::luid_key(output.adapter_luid));
+        let adapter = super::luid_key(output.adapter_luid);
+        let encoders = crate::encoders_on(adapter);
         steps.step("probe", "");
         let backends = crate::caps::backends_on(
             encoders,
@@ -135,6 +136,7 @@ impl Encode {
             let on_output = deliver(frames.clone(), reports.clone());
             match Encoder::open(backend, &gpu, config, max, on_output) {
                 Ok(encoder) => {
+                    crate::encoder_opened(adapter);
                     steps.step(
                         "encoder",
                         &format!("backend={}", backend.name().replace(' ', "_")),
@@ -155,9 +157,10 @@ impl Encode {
         }
         if !errors.is_empty() {
             // An encoder was tried and none started: the probe may be out of date (a driver
-            // update, or a GPU that was not ready when it ran), so the next open probes again. An
-            // empty list means the probe found nothing for this codec, which is no sign of that.
-            crate::forget_encoders(crate::Stale::OpenFailed);
+            // update, or a GPU that was not ready when it ran), so the next open probes again
+            // (once per GPU until an encoder opens on it). An empty list means the probe found
+            // nothing for this codec, which is no sign of that.
+            crate::encoder_open_failed(adapter);
         }
         let message = if errors.is_empty() {
             format!(

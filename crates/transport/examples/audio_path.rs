@@ -84,7 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     })
     .await?;
     let video = Arc::new(Video::default());
-    let start_bps = TransportConfig::default().initial_bitrate_bps;
+    let start_bps = ws_transport::start_bps(TransportConfig::default().initial_bitrate_bps);
     video.follow(start_bps, video_cap);
 
     tokio::spawn(async move {

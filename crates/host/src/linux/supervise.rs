@@ -304,6 +304,12 @@ fn spawn_network(
     if let Ok(filter) = std::env::var("RUST_LOG") {
         cmd.env("RUST_LOG", filter);
     }
+    // The measurement switches: the transport reads some of them, and both processes have to run
+    // the same arm of a comparison (GOAL-50 G-D14).
+    cmd.envs(std::env::vars_os().filter(|(name, _)| {
+        name.to_str()
+            .is_some_and(|name| name.starts_with("WS_G50_"))
+    }));
     // SAFETY: the closure runs in the child between fork and exec, after the uid change, and only
     // makes async-signal-safe calls.
     unsafe {

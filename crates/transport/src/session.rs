@@ -27,6 +27,12 @@ const KEYFRAME_DRAIN_MAX: Duration = Duration::from_millis(250);
 const TIMER_SLACK: Duration = Duration::from_millis(1);
 /// The longest Opus frame str0m keeps whole under RED.
 const MAX_RED_PRIMARY: usize = 1119;
+/// An Opus packet this long or shorter is a DTX packet: the encoder left the frame out (see
+/// `ws_audio::encode`).
+const DTX_PACKET_MAX: usize = 2;
+/// DTX packets in a row that may go out under RED; the ones after them go out as plain Opus. The
+/// encoder starts each DTX run with one more than this, so every run ends with a plain one.
+const DTX_UNDER_RED: u32 = 2;
 /// Most timeouts [`Session::poll`] runs early before it returns.
 const MAX_EARLY_TIMEOUTS: usize = 256;
 /// When the file channel drains below this, [`TransportEvent::ChannelLow`].
@@ -71,6 +77,7 @@ pub struct Session {
     red_negotiated: bool,
     /// Overrides [`Redundancy`], for tests and measurements.
     pub force_redundancy: Option<bool>,
+    dtx_run: DtxRun,
     channels: HashMap<ChannelId, &'static str>,
     /// Media can flow: DTLS is up and ICE is not disconnected.
     connected: bool,
@@ -151,6 +158,7 @@ impl Session {
             redundancy: Redundancy::default(),
             red_negotiated: false,
             force_redundancy: None,
+            dtx_run: DtxRun::default(),
             channels: chans,
             connected: false,
             dtls_up: false,
@@ -393,7 +401,10 @@ impl Session {
         // second copy itself when the two do not fit together.
         // The switch applies when str0m payloads the frame, so this relies on the driver draining
         // after every write: two frames queued together would both get the later setting.
-        let wrap = self.redundant_audio() && packet.data.len() <= MAX_RED_PRIMARY;
+        // The later packets of a DTX run go out once too, which makes str0m forget the packet before
+        // them; see [`DtxRun`].
+        let repeatable = self.dtx_run.allows_red(packet.data.len());
+        let wrap = self.redundant_audio() && repeatable && packet.data.len() <= MAX_RED_PRIMARY;
         self.rtc.direct_api().set_red_send(self.audio, wrap);
         let Some(writer) = self.rtc.writer(self.audio) else {
             return false;
@@ -408,10 +419,9 @@ impl Session {
         // From the packet's own capture time, so across an Opus DTX gap (no packets for up to
         // 400 ms of silence) the RTP timestamp jumps by the samples left out while the sequence
         // numbers str0m assigns stay consecutive: RFC 7587's DTX, which the browser plays as
-        // comfort noise rather than loss. Under RED str0m copies the packet written before this
-        // one, so after a gap the copy is the gap's last packet (often the 1-byte DTX one), and
-        // it leaves the copy out when the gap is too long for RED's 14-bit offset (over about
-        // 341 ms); `tests/audio_dtx.rs` holds both.
+        // comfort noise rather than loss. Under RED str0m adds a copy of the packet written before
+        // this one, but not to the first packet after a DTX gap ([`DtxRun`]), nor when the offset
+        // does not fit RED's 14 bits (over about 341 ms); `tests/audio_dtx.rs` holds both.
         let rtp_time =
             MediaTime::from_micros(packet.capture_time).rebase(Frequency::FORTY_EIGHT_KHZ);
         let age = Duration::from_micros(ws_proto::mono_now().saturating_sub(packet.capture_time));
@@ -632,6 +642,33 @@ impl Session {
     }
 }
 
+/// The Opus DTX packets handed over in a row, which decides whether the next one may go out under
+/// RED (GOAL-50 G-D22).
+///
+/// str0m puts the packet written just before into each RED packet. After a DTX gap that would be the
+/// gap's last DTX packet, up to 400 ms old, and the browser's NetEq takes the copy as the sender
+/// going quiet again just as sound returns: it restarts its comfort noise and holds the sound some
+/// 30 ms longer. str0m 0.24.1 drops its RED history when a packet goes out with RED switched off
+/// (`Media::do_payload` in its `media/mod.rs`), so sending the end of each run as plain Opus leaves
+/// the first packet after the gap with nothing to repeat. The first two still go out under RED: they
+/// carry a second copy of the last coded frame and of the first DTX packet, which a lossy link may
+/// need. When sound cuts a run short before its third packet there was no gap, so the copy it gets
+/// is the frame right before it and not stale.
+#[derive(Debug, Default)]
+struct DtxRun(u32);
+
+impl DtxRun {
+    /// Takes the next packet's length; returns whether it may go out under RED.
+    fn allows_red(&mut self, len: usize) -> bool {
+        self.0 = if len <= DTX_PACKET_MAX {
+            self.0.saturating_add(1)
+        } else {
+            0
+        };
+        self.0 <= DTX_UNDER_RED
+    }
+}
+
 /// Whether `frame` can be decoded after the frames sent so far.
 fn follows(next_index: Option<u64>, frame: &EncodedFrame) -> bool {
     frame.keyframe
@@ -728,6 +765,23 @@ mod tests {
             height: 1080,
             data: Default::default(),
         }
+    }
+
+    #[test]
+    fn the_third_dtx_packet_in_a_row_and_later_ones_stay_out_of_red() {
+        let mut run = DtxRun::default();
+        // Sound, a DTX run, its refresh frame (3 bytes in silence) and the run after it, sound.
+        let lens = [240, 240, 1, 1, 1, 1, 3, 1, 1, 1, 240, 2, 1, 240];
+        let red = lens.map(|len| run.allows_red(len));
+        assert_eq!(
+            red,
+            [
+                true, true, true, true, false, false, true, true, true, false, true, true, true,
+                true
+            ]
+        );
+        // The encoder sends just enough of them for the last to be plain.
+        assert_eq!(DTX_UNDER_RED + 1, ws_audio::encode::DTX_LEAD);
     }
 
     #[test]

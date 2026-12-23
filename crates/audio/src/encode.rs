@@ -6,10 +6,18 @@
 //! SRTP encrypt, a socket send, a NetEq decode and radio time on a phone. With DTX libopus codes the
 //! first 200 ms of silence normally, then answers each frame with a 1-byte packet (just the TOC) and
 //! a normal refresh frame every 400 ms. Those 1-byte packets are what we drop, much as WebRTC's own
-//! Opus wrapper does (`WebRtcOpus_Encode`): the first one of each run is sent, so the
+//! Opus wrapper does (`WebRtcOpus_Encode`): the first three of each run are sent, so the
 //! browser's NetEq knows the sender went into DTX and plays comfort noise instead of counting the
-//! gap as loss and concealing it; the rest are not. Silence then costs about 5 packets/s (each
-//! refresh frame and the 1-byte packet after it) instead of 100.
+//! gap as loss and concealing it; the rest are not. Silence then costs about 10 packets/s (each
+//! refresh frame and the 1-byte packets after it) instead of 100.
+//!
+//! WebRTC sends one such packet per run. One is not enough here (G-D22): NetEq learns of the gap
+//! from that packet alone, so losing it probably has the whole gap concealed (concealment rose with
+//! DTX on lossy links; the cause is inferred from a model of NetEq). And while audio goes out
+//! twice (RFC 2198 RED), the first packet of the sound after the gap carries a second copy of it,
+//! which sends NetEq back into comfort noise and adds some 30 ms of delay. Three in consecutive
+//! frames leave a spare, and let the transport send the third outside RED, which clears its history
+//! before the sound returns (`write_audio` in the transport's `session.rs`).
 //!
 //! DTX is armed frame by frame, only when every sample is digitally silent (`is_silent`, G-D22).
 //! Left on, libopus also takes quiet sound for inactivity: after something loud, noise at -50 dBFS
@@ -62,6 +70,10 @@ const RESYNC_MICROS: u64 = 80_000;
 /// libopus answers a frame it leaves out under DTX with a packet this long or shorter (the TOC
 /// byte); per the Opus API docs such a packet need not be sent.
 const DTX_PACKET_MAX: usize = 2;
+/// DTX packets sent at the start of each DTX run, one per frame: on going quiet and after each
+/// refresh frame (see the module docs for why three). The transport sends the third outside RED, so
+/// fewer would leave a copy of one in the first packet of the sound after the gap.
+pub const DTX_LEAD: u32 = 3;
 /// The largest sample that still counts as digital silence: half a step of 24-bit audio, which is
 /// also where libopus draws the line for float input.
 const SILENCE_PEAK: f32 = 1.0 / (1 << 24) as f32;
@@ -115,8 +127,8 @@ pub struct OpusFrameEncoder {
     dtx: bool,
     /// What libopus' own DTX setting is now: on exactly while frames are silent.
     dtx_armed: bool,
-    /// The last frame was a DTX frame: further ones are not sent until a coded one.
-    in_dtx: bool,
+    /// DTX frames in a row up to the last one; only the first [`DTX_LEAD`] are sent.
+    dtx_run: u32,
     /// Frames left out under DTX, since the encoder was made.
     dtx_skipped: u64,
 }
@@ -156,7 +168,7 @@ impl OpusFrameEncoder {
             dtx,
             // libopus starts with it off; the first silent frame arms it.
             dtx_armed: false,
-            in_dtx: false,
+            dtx_run: 0,
             dtx_skipped: 0,
         })
     }
@@ -267,13 +279,14 @@ impl OpusFrameEncoder {
     }
 
     /// Whether a just-encoded packet of `len` bytes goes out. Of a run of DTX packets only the
-    /// first does, so the decoder learns the sender went quiet (see the module docs).
+    /// first [`DTX_LEAD`] do, so the decoder learns the sender went quiet (see the module docs).
     fn send(&mut self, len: usize) -> bool {
         if !self.dtx_armed || len > DTX_PACKET_MAX {
-            self.in_dtx = false;
+            self.dtx_run = 0;
             return true;
         }
-        !std::mem::replace(&mut self.in_dtx, true)
+        self.dtx_run = self.dtx_run.saturating_add(1);
+        self.dtx_run <= DTX_LEAD
     }
 
     /// Frames encoded but not sent because Opus DTX left them out.
@@ -433,10 +446,10 @@ mod tests {
             .iter()
             .filter(|p| p.capture_time - packets[0].capture_time >= 300_000)
             .collect();
-        // 2.7 s of settled silence: a refresh every 410 ms plus the DTX packet after each, about
-        // 5/s against 100/s without DTX.
+        // 2.7 s of settled silence: a refresh every 410 ms plus the three DTX packets after each,
+        // about 10/s against 100/s without DTX.
         assert!(
-            settled.len() <= 20,
+            settled.len() <= 28,
             "{} packets in 2.7 s of silence",
             settled.len()
         );
@@ -446,11 +459,15 @@ mod tests {
             assert_eq!(p.sequence, i as u64);
             assert_eq!((p.capture_time - packets[0].capture_time) % 10_000, 0);
         }
-        // The first DTX packet of each run, on going quiet and after every refresh, goes out so the
-        // browser knows the encoder went quiet; the ones after it don't.
+        // Each DTX run, on going quiet and after every refresh, starts with three DTX packets in
+        // consecutive frames, so the browser knows the encoder went quiet even if one is lost; the
+        // ones after them don't go out.
         let runs = dtx_runs(&packets);
         assert!(runs.len() > 5, "one at the start and after each refresh");
-        assert!(runs.iter().all(|run| run.len() == 1), "{runs:?}");
+        for run in &runs {
+            assert_eq!(run.len(), DTX_LEAD as usize, "{runs:?}");
+            assert!(run.windows(2).all(|w| w[1] - w[0] == 10_000), "{runs:?}");
+        }
     }
 
     /// The capture times of the DTX packets among `packets`, split into runs with no other packet

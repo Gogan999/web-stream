@@ -58,14 +58,30 @@ export function lossPattern(rate, burst = 1, seed = 1) {
   };
 }
 
+// Whether an RTP packet is audio after the lead, told by its RTP timestamp. Counting packets
+// (a packet every 10 ms) would not do: under DTX the silent lead sends a few packets a second,
+// so a count ends seconds into what follows it. The timestamps keep following the sample count
+// through a DTX gap (crates/audio/src/encode.rs), and nothing is sent before the lead's first
+// frame, which DTX always sends (it codes the first 200 ms of silence normally): so the lead ends
+// `leadMs` of 48 kHz ticks after the first audio packet's timestamp. Half a 10 ms frame short of
+// that, so rounding in the sender's clock cannot move the last lead frame across it.
+function afterLead(leadMs) {
+  let first = null;
+  return (m) => {
+    if (!(m.length > 12 && (m[0] & 0xc0) === 0x80 && AUDIO_PTS.includes(m[1] & 0x7f))) return false;
+    const ts = m.readUInt32BE(4);
+    first ??= ts;
+    return ((ts - first) >>> 0) >= leadMs * 48 - 240;
+  };
+}
+
 // Relays UDP between the browser and the host, dropping audio on its way to the browser once
-// `skip` audio packets have gone by. Everything else passes, so feedback reaches the host.
-async function lossyRelay(hostPort, skip, lose) {
+// `afterLead` says the lead is over. Everything else passes, so feedback reaches the host.
+async function lossyRelay(hostPort, afterLead, lose) {
   const stats = { packets: 0, bytes: 0, dropped: 0 };
   const front = dgram.createSocket('udp4');
   await new Promise((r) => front.bind(0, '127.0.0.1', r));
   const back = new Map();
-  let audio = 0;
   front.on('message', (msg, from) => {
     const key = `${from.address}:${from.port}`;
     let socket = back.get(key);
@@ -73,8 +89,7 @@ async function lossyRelay(hostPort, skip, lose) {
       socket = dgram.createSocket('udp4');
       back.set(key, socket);
       socket.on('message', (m) => {
-        const isAudio = m.length > 12 && (m[0] & 0xc0) === 0x80 && AUDIO_PTS.includes(m[1] & 0x7f);
-        if (isAudio && ++audio > skip) {
+        if (afterLead(m)) {
           stats.packets++;
           stats.bytes += m.length;
           if (lose()) {
@@ -179,9 +194,9 @@ async function receive(bufferMs) {
 //
 // `mode` is how the sender treats redundancy (audio_path.rs). With `loss` ({ rate, burst, seed })
 // the media goes through a relay that drops audio packets after the lead; `relayed` counts them.
-// `relay` puts another relay there instead, made as `lossyRelay` is from the sender's port and the
-// audio packets in the lead. `videoKbps` adds the sender's synthetic video, and `onSample` is given
-// the inbound audio statistics every second.
+// `relay` puts another relay there instead, made as `lossyRelay` is from the sender's port and a
+// function telling which packets are audio after the lead (`afterLead`). `videoKbps` adds the
+// sender's synthetic video, and `onSample` is given the inbound audio statistics every second.
 export async function playThroughBrowser(bin, signal, { kbps, frameMs, leadMs, bufferMs = 500, mode = 'plain', loss = null, relay: makeRelay = null, videoKbps = 0, onSample = null }) {
   const dir = await mkdtemp(join(tmpdir(), 'ws-audio-'));
   const file = join(dir, 'signal.f32');
@@ -217,8 +232,8 @@ export async function playThroughBrowser(bin, signal, { kbps, frameMs, leadMs, b
     const [, code] = await says(/PAIRING_CODE (\d+)/);
     const status = await page.evaluate((code) => window.confirmPair(code), code);
     if (status !== 200) throw new Error(`pairing: ${status}`);
-    if (makeRelay) relay = await makeRelay(port, leadMs / 10);
-    else if (loss) relay = await lossyRelay(port, leadMs / 10, lossPattern(loss.rate, loss.burst, loss.seed));
+    if (makeRelay) relay = await makeRelay(port, afterLead(leadMs));
+    else if (loss) relay = await lossyRelay(port, afterLead(leadMs), lossPattern(loss.rate, loss.burst, loss.seed));
     await page.evaluate((relayPort) => window.connect(relayPort), relay?.port ?? null);
     await says(/CONNECTED/);
     await sleep(500);

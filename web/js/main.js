@@ -1,4 +1,4 @@
-import { Session } from './session.js';
+import { Session, CHANNELS } from './session.js';
 import { defaultSignalUrl } from './signaling.js';
 import { InputCapture } from './input.js';
 import { hidUsage } from './keymap.js';
@@ -19,6 +19,8 @@ import { ZoomView } from './zoom.js';
 import { StallWatchdog } from './watchdog.js';
 import { ClientReporter } from './telemetry.js';
 import { detectDecoders } from './decoders.js';
+import { stageView, phaseOf, UNSURE } from './connection.js';
+import { GESTURES } from './touch.js';
 
 const $ = (id) => document.getElementById(id);
 // First thing: the pairing link's secret leaves the address bar (and history) before anything else
@@ -26,7 +28,8 @@ const $ = (id) => document.getElementById(id);
 const pairingLink = pairing.takePairingLink();
 
 const ui = {
-  connect: $('connect'), connectBig: $('connect-big'), stageHost: $('stage-host'), status: $('status'), display: $('display'), displayQuick: $('display-quick'),
+  connect: $('connect'), connectBig: $('connect-big'), stageHost: $('stage-host'), announce: $('announce'),
+  stageConnect: $('stage-connect'), stageTitle: $('stage-title'), stageDetail: $('stage-detail'), stageRaw: $('stage-raw'), pcs: $('pcs'), status: $('status'), display: $('display'), displayQuick: $('display-quick'),
   mouseMode: $('mouse-mode'), mouseToggle: $('mouse-toggle'), mouseLabel: $('mouse-label'), micToggle: $('mic-toggle'), sas: $('sas'),
   priority: $('priority'), autotuneKeep: $('autotune-keep'), resetSettings: $('reset-settings'), version: $('version'),
   fullscreen: $('fullscreen'), statsToggle: $('stats-toggle'), statsLevel: $('stats-level'), stage: $('stage'), video: $('video'), stats: $('stats'),
@@ -45,12 +48,14 @@ const ui = {
   pcQuick: $('pc-quick'), pcList: $('pc-list'), pcAdd: $('pc-add'), pairOther: $('pair-other'),
   addPc: $('add-pc'), addAddress: $('add-address'), addDeviceName: $('add-device-name'), addStart: $('add-start'),
   addCode: $('add-code'), addConfirm: $('add-confirm'), addCancel: $('add-cancel'), addMsg: $('add-msg'),
+  gestureList: $('gesture-list'), gestureHead: $('gesture-head'), gestureCard: $('gesture-card'), gestureTitle: $('gesture-title'), gestureRows: $('gesture-rows'), gestureOk: $('gesture-ok'),
+  scrim: $('scrim'), touchSettings: $('touch-settings'), fsSettings: $('fs-settings'), bar: $('bar'), touchbar: $('touchbar'),
   addTrust: $('add-trust'), addTrustHost: $('add-trust-host'), addTrustCa: $('add-trust-ca'), addTrustOpen: $('add-trust-open'),
 };
 
 const params = new URLSearchParams(location.search);
 const signalUrl = defaultSignalUrl();
-const diag = diagEnabled(params, globalThis.localStorage) ? new DiagLog() : null;
+const diag = diagEnabled(params, settingsStore.pageStorage()) ? new DiagLog() : null;
 if (diag) {
   ui.diagSave.hidden = false;
   ui.diagSave.addEventListener('click', () => diag.save());
@@ -60,9 +65,12 @@ const zoom = new ZoomView({
   el: ui.view, stage: ui.stage,
   onChange: (on) => { ui.zoomReset.hidden = ui.zoomPan.hidden = !on; },
 });
-// Blocks Safari's whole-page pinch zoom.
+const pageZoomed = () => document.body.classList.contains('page-zoomed');
+// Safari pinch-zooms the page whatever touch-action says: not from the stream or its controls.
 for (const ev of ['gesturestart', 'gesturechange', 'gestureend']) {
-  document.addEventListener(ev, (e) => e.preventDefault(), { passive: false });
+  document.addEventListener(ev, (e) => {
+    if (!pageZoomed() && e.target.closest?.('#view, #touchbar, #keys, #gesture-card, #scrim')) e.preventDefault();
+  }, { passive: false });
 }
 ui.zoomReset.addEventListener('click', () => zoom.reset());
 ui.zoomPan.addEventListener('click', () => {
@@ -71,12 +79,19 @@ ui.zoomPan.addEventListener('click', () => {
 });
 
 let session = null;
+// Counts the sessions dropped or replaced: work that waited on the host checks it is still wanted.
+let attempt = 0;
+// A brief drop usually mends itself, so the stage waits this long before saying anything.
+const INTERRUPTION_GRACE_MS = 2000;
+let interruptionTimer = 0;
 let soundBlocked = false;
 let userClosed = true;
 let wakeLock = null;
 let input = null;
 let savedPcs = hosts.loadHosts();
-let localPaired = false;
+let localPaired = null; // null until the host has answered
+// The page's own PC did not answer: `localPaired` is then unknown, not false.
+let localSilent = false;
 let target = null;
 let cursor = null;
 let cursor2 = null;
@@ -97,13 +112,114 @@ let tuneWindow = null;
 let micTrack = null;
 let remoteUpdate = false;
 
-function setStatus(text, state) {
+// A message of the toolbar's own, which the stage repeats while it is up: a phone cuts it off there,
+// and fullscreen has no toolbar.
+let notice = '';
+// `echo`: the stage already says this, so a narrow screen drops it from the toolbar (style.css).
+// `aside`: not about the PC on the stage, so the stage leaves it out.
+function setStatus(text, state, echo = false, aside = false) {
   ui.status.textContent = text;
   ui.status.dataset.state = state;
+  ui.status.toggleAttribute('data-echo', echo);
+  if (echo || aside) return;
+  notice = text;
+  showStage();
 }
 
-// Connected (or connecting): the toolbar button disconnects, and the big one on the stage goes
-// away.
+// What the stage says (connection.js), by phase: idle, connecting, reconnecting, connected,
+// checking, failed, unreachable or unpaired.
+let connection = { phase: 'idle' };
+let hasPicture = false;
+let announced = '';
+function setPhase(phase, code = null, raw = '') {
+  if (phase !== connection.phase || code !== connection.code) notice = '';
+  connection = { phase, code, raw };
+  showStage();
+}
+// The gesture card comes up with the first picture on a touch screen, once per device: it counts
+// as seen as soon as it shows.
+const GESTURES_SEEN_KEY = 'ws-gestures-seen';
+let gesturesSeen = false;
+// With storage blocked the card comes up once per page load.
+try { gesturesSeen = settingsStore.pageStorage().getItem(GESTURES_SEEN_KEY) === '1'; } catch { }
+let gestureCardUp = false;
+function showGestureCard() {
+  const live = connection.phase === 'connected' && hasPicture;
+  if (live && !gesturesSeen && document.body.classList.contains('touch')) {
+    gesturesSeen = gestureCardUp = true;
+    try { settingsStore.pageStorage().setItem(GESTURES_SEEN_KEY, '1'); } catch { }
+  }
+  ui.gestureCard.hidden = !(live && gestureCardUp);
+}
+ui.gestureOk.addEventListener('click', () => {
+  gestureCardUp = false;
+  showGestureCard();
+});
+// Says there is more where the card has to scroll.
+function cueGestureCard() {
+  const card = ui.gestureCard;
+  card.classList.toggle('more', card.scrollHeight - card.scrollTop - card.clientHeight > 1);
+}
+ui.gestureCard.addEventListener('scroll', cueGestureCard);
+new ResizeObserver(cueGestureCard).observe(ui.gestureCard);
+
+const pcName = () => (connection.phase !== 'unpaired' && target?.name) || hosts.localName() || hosts.hostLabel(location.origin);
+function showStage() {
+  const view = stageView(connection, {
+    picture: hasPicture, name: pcName(), remote: isRemote(target), several: targets().length > 1,
+  });
+  ui.stageConnect.hidden = !view;
+  if (view) {
+    ui.stageTitle.textContent = view.title;
+    ui.stageDetail.textContent = view.detail;
+    ui.stageDetail.hidden = !view.detail;
+    const raw = view.raw || notice;
+    ui.stageRaw.textContent = raw;
+    ui.stageRaw.hidden = !raw;
+    ui.connectBig.textContent = view.action;
+    ui.connectBig.dataset.act = view.act;
+    // No switching PCs from under a connection in progress.
+    ui.pcs.hidden = ['connecting', 'interrupted', 'reconnecting', 'connected'].includes(connection.phase);
+    const host = ui.stageHost.textContent;
+    ui.stageHost.hidden = !host || (!ui.pcs.hidden && targets().some((t) => t.name === host));
+  }
+  // Narrow screens drop the toolbar's status while the stage says it (style.css).
+  document.body.classList.toggle('staged', !!view);
+  // Once per change of state: a PC's name arriving later is not one.
+  const key = view ? `${connection.phase}:${connection.code}:${target?.id}` : 'live';
+  // Nothing to say as the page opens.
+  const opening = !announced && connection.phase === 'idle';
+  const say = view ? view.announce : `Connected to ${pcName()}`;
+  if (!opening && key !== announced && say !== undefined) {
+    announced = key;
+    ui.announce.textContent = say;
+  }
+  showTouchKeys();
+  showGestureCard();
+}
+// Keyboard and Keys type on the host, so they are offered only while there is one.
+function showTouchKeys() {
+  const connected = connection.phase === 'connected';
+  const retrying = connection.phase === 'interrupted' || connection.phase === 'reconnecting';
+  for (const button of [ui.kbdToggle, ui.keysToggle]) {
+    button.hidden = !connected && !retrying;
+    button.disabled = retrying;
+  }
+  if (connected || retrying) return;
+  ui.kbdInput.blur();
+  if (ui.keys.hidden) return;
+  ui.keys.hidden = true;
+  ui.keysToggle.setAttribute('aria-pressed', 'false');
+  softKeys.releaseSticky();
+}
+for (const ev of ['playing', 'resize', 'emptied']) {
+  ui.video.addEventListener(ev, () => {
+    hasPicture = ui.video.videoWidth > 0 && !ui.video.paused;
+    showStage();
+  });
+}
+
+// Connected (or connecting): the toolbar button disconnects.
 function showConnected(on) {
   ui.connect.textContent = on ? 'Disconnect' : 'Connect';
   document.body.classList.toggle('connected', on);
@@ -117,11 +233,10 @@ function setSasVisible(visible) {
 // Shown on the not-connected screen and in the title.
 function setHostName(name) {
   ui.stageHost.textContent = name ?? '';
-  ui.stageHost.hidden = !name;
   document.title = name ? `${name} - web-stream` : 'web-stream';
   if (name && target) rememberName(target, name);
 }
-// The "page vX, host vY" line in Settings > Advanced.
+// The "page vX, host vY" line in Settings > Host.
 function setHostVersion(version) {
   ui.version.textContent = version ? `Host version ${version}` : '';
   ui.version.hidden = !version;
@@ -132,18 +247,24 @@ async function connect(next = target) {
     showAddPc();
     return;
   }
-  disconnect();
+  teardown();
   userClosed = false;
   target = next;
   hosts.setLastHost(target.id);
   renderPcs();
   const remote = isRemote(target);
-  session = new Session({
+  const current = session = new Session({
     signalUrl: remote ? hosts.signalUrlFor(target.origin) : signalUrl,
     token: remote ? target.token : null,
     video: ui.video, video2: ui.video2,
   });
-  session.addEventListener('status', (e) => setStatus(e.detail.text, e.detail.state));
+  current.addEventListener('status', (e) => {
+    const { text, state } = e.detail;
+    // The route check can answer after its session has ended.
+    if (current !== session || (current.closed && state !== 'failed')) return;
+    setStatus(text, state, true);
+    onSessionStatus(current, e.detail);
+  });
   session.addEventListener('muted', () => { soundBlocked = true; });
   session.addEventListener('control', (e) => onControl(e.detail));
   session.addEventListener('file-chunk', (e) => files.onChunk(e.detail));
@@ -169,11 +290,17 @@ async function connect(next = target) {
     clip.reset();
     setSasVisible(false);
     showConnected(false);
+    showDual(false);
     ui.display.disabled = true;
     syncQuickDisplay();
     tuning?.cancel();
     files.clear();
     uploads.clear();
+    // A captured mouse could not press the stage's button.
+    if (document.pointerLockElement) {
+      releasingMouse = true;
+      document.exitPointerLock();
+    }
   });
   clearTuned();
   host = {
@@ -181,14 +308,16 @@ async function connect(next = target) {
     decoderKey: null, decoderList: null, decodersSent: null,
   };
   lastSent = null;
-  session.addEventListener('status', (e) => { if (/unpaired/.test(e.detail.text)) recheck(target); });
   input = new InputCapture({
     session, video: ui.video, video2: ui.video2, stage: ui.stage, onHotkey,
     keyTarget: ui.kbdInput, onKeySent: (usage, down) => softKeys.keySent(usage, down),
     onReleaseAll: () => softKeys.forget(),
     displaySize: () => host?.displays.find((d) => d.id === host.active) ?? null,
     displaySize2: () => displayById(host?.second),
-    zoom, onBeforePaste: () => clip.beforePaste(),
+    zoom, onBeforePaste: () => clip.beforePaste(), pageZoomed,
+    // An ended session takes no keys, which would otherwise be kept from the stage's button.
+    // Focus in another window (the second monitor's) is not using the open panel.
+    blocked: () => current.closed || (!!openPanel() && document.hasFocus()),
   });
   input.setMode(ui.mouseMode.value);
   input.start();
@@ -202,15 +331,54 @@ async function connect(next = target) {
   if (!ui.stats.hidden) startStats();
   if (settings.mic) setMic(true);
   try {
-    await session.start();
+    await current.start();
   } catch (err) {
-    session.fail(err.message);
-    recheck(target);
+    // Disconnected, or connecting elsewhere, while the socket was opening.
+    if (current !== session) return;
+    current.fail(err.message, 'unreachable');
   }
 }
 
+function onSessionStatus(current, detail) {
+  const { text, state, code } = detail;
+  clearTimeout(interruptionTimer);
+  if (code === 'interrupted') {
+    interruptionTimer = setTimeout(() => showRetrying(phaseOf(detail)), INTERRUPTION_GRACE_MS);
+    return;
+  }
+  if (code === 'reconnecting') {
+    showRetrying(phaseOf(detail));
+    return;
+  }
+  if (state === 'failed' && UNSURE.has(code)) {
+    setPhase('checking');
+    recheck(target, current, code, text);
+    return;
+  }
+  setPhase(phaseOf(detail), code, state === 'failed' ? text : '');
+  if (code === 'bye:revoked') recheck(target, current, code, text);
+}
+
+// The message covers the stream and can take the release of a held button or key, so the host
+// lets go of everything first.
+function showRetrying(phase) {
+  input?.releaseAll();
+  setPhase(phase);
+}
+
 function disconnect() {
+  teardown();
+  setStatus('Not connected', 'idle', true);
+  setPhase('idle');
+}
+
+// Drops the session and what hangs on it.
+function teardown() {
   userClosed = true;
+  attempt++;
+  notice = '';
+  gestureCardUp = false;
+  clearTimeout(interruptionTimer);
   reporter.stop();
   diag?.stop();
   if (input) input.stop();
@@ -236,7 +404,6 @@ function disconnect() {
   ui.display.replaceChildren();
   syncQuickDisplay();
   showConnected(false);
-  setStatus('Not connected', 'idle');
 }
 
 function onControl(msg) {
@@ -260,6 +427,8 @@ function onControl(msg) {
     syncQuickDisplay();
     fillSecond(msg.displays, msg.second ?? null);
     if (host) {
+      // This says what the host shows now; a reply still owed may have been lost to a reconnect.
+      host.secondAsked = false;
       host.displays = msg.displays;
       host.second = msg.second ?? null;
       showDual(host.second != null);
@@ -268,6 +437,7 @@ function onControl(msg) {
       applySettings();
     }
   } else if (msg.type === 'secondDisplay' && host) {
+    host.secondAsked = false;
     host.second = msg.id ?? null;
     ui.display2.value = host.second == null ? 'off' : String(host.second);
     showDual(host.second != null);
@@ -303,9 +473,21 @@ function onControl(msg) {
     settingsStore.save(settings);
     setMic(false);
   } else if (msg.type === 'error' && typeof msg.message === 'string') {
-    setStatus(`Host: ${msg.message}`, ui.status.dataset.state);
+    const text = `Host: ${msg.message}`;
+    // The host's newest words replace a failure's.
+    connection = { ...connection, raw: '' };
+    setStatus(text, ui.status.dataset.state);
+    // With the stage up this says why there is no picture.
+    if (!ui.stageConnect.hidden && ui.announce.textContent !== text) ui.announce.textContent = text;
     if (remoteUpdate) setRemoteUpdate(true);
     if (host) {
+      // A refused second monitor gets an error and no secondDisplay reply.
+      if (host.secondAsked) {
+        host.secondAsked = false;
+        host.second = null;
+        ui.display2.value = 'off';
+        showDual(false);
+      }
       lastSent = null;
       if (host.awaitingMatch) {
         host.awaitingMatch = false;
@@ -399,7 +581,7 @@ fillSelect(ui.codec, ['auto', ...decodable], (v) => (v === 'auto' ? 'Auto' : COD
 if (settings.codec && !decodable.includes(settings.codec)) settings.codec = null;
 fillSelect(ui.priority, settingsStore.PRIORITIES, (v) => v[0].toUpperCase() + v.slice(1));
 fillSelect(ui.keyframeScale, settingsStore.KEYFRAME_SCALES, (v) => (v === 1 ? '1x (fastest)' : v === 4 ? '4x (sharpest)' : `${v}x`));
-const MIN_SCALE_LABELS = { 0: 'On', 75: '75%', 50: '50%', 100: 'Off' };
+const MIN_SCALE_LABELS = { 0: 'As needed', 75: 'Down to 75%', 50: 'Down to 50%', 100: 'Never' };
 fillSelect(ui.minScale, [0, 75, 50, 100], (v) => MIN_SCALE_LABELS[v]);
 fillSelect(ui.audioKbps, settingsStore.AUDIO_KBPS, (v) => (v === 'host' ? 'Host setting' : `${v} kb/s`));
 fillSelect(ui.statsLevel, settingsStore.STATS_LEVELS, (v) => v[0].toUpperCase() + v.slice(1));
@@ -455,6 +637,21 @@ function showMouseLabel() {
   ui.mouseToggle.title = touch
     ? 'Trackpad: drag moves the pointer. Direct: the pointer goes where you touch.'
     : 'Game: the mouse is captured and moves relatively. Desktop: the pointer follows yours. Ctrl+Alt+Shift+M';
+  showGestures(relative ? 'trackpad' : 'direct');
+}
+// The gestures of the current touch mode, in Settings and on the card.
+function showGestures(mode) {
+  const name = mode === 'trackpad' ? 'Trackpad' : 'Direct';
+  ui.gestureHead.textContent = `Touch gestures (${name})`;
+  ui.gestureTitle.textContent = `${name} gestures`;
+  for (const list of [ui.gestureList, ui.gestureRows]) {
+    list.replaceChildren(...GESTURES[mode].flatMap(([gesture, does]) => [
+      Object.assign(document.createElement('dt'), { textContent: gesture }),
+      Object.assign(document.createElement('dd'), { textContent: does }),
+    ]));
+  }
+  // A card at its height limit does not resize when its list changes.
+  cueGestureCard();
 }
 // The toolbar's display switch lists what Settings > Display lists, and shows only for 2+ displays.
 function syncQuickDisplay() {
@@ -606,7 +803,7 @@ async function autoTune() {
     const { config, summary } = await tuning.run();
     tuned = { bitrateKbps: config.bitrateKbps, quality: config.quality };
     ui.autotuneKeep.hidden = false;
-    setStatus(`${summary} (this connection only; Settings > Advanced > Keep these)`, 'connected');
+    setStatus(`${summary} (this connection only; Settings > Video > Keep these)`, 'connected');
   } catch (err) {
     if (err instanceof Cancelled) setStatus('Auto-tune stopped', session ? 'connected' : 'idle');
     else setStatus(`Auto-tune failed: ${err.message}`, session ? 'connected' : 'idle');
@@ -683,18 +880,18 @@ function showDual(on) {
   if (!on) popIn();
   document.body.classList.toggle('dual', on && !popout);
   ui.video2.hidden = !on || !!popout;
-  ui.popout.hidden = !on;
+  ui.popout.hidden = !popout && !(session && !session.closed && host?.displays.length > 1);
   cursor?.schedule();
   cursor2?.schedule();
 }
 
-// Moves the second monitor's video to a window of its own, or back.
+// Moves the second monitor's video to a window of its own, or back. False if no window opened.
 function popOut() {
-  if (popout || !session || !input) return;
+  if (popout || !session || !input) return false;
   const p = openPopout({ input, onClose: () => { if (popout === p) popIn(); } });
   if (!p) {
     setStatus('The browser blocked the pop-up window: allow pop-ups for this page', ui.status.dataset.state);
-    return;
+    return false;
   }
   popout = p;
   p.video.srcObject = ui.video2.srcObject;
@@ -705,6 +902,28 @@ function popOut() {
   ui.popout.textContent = 'Pop in';
   showDual(true);
   p.window.focus();
+  return true;
+}
+
+// Pop out with the second monitor off turns it on too. The window opens first, while the click
+// still counts for the pop-up blocker.
+function popOutSecond() {
+  if (host?.second != null) {
+    popOut();
+    return;
+  }
+  const other = host?.displays.find((d) => d.id !== host.active);
+  if (!other) return;
+  // While reconnecting the request would be dropped, leaving a blank window.
+  if (!session?.canSend(CHANNELS.CONTROL)) {
+    setStatus('Not connected yet: try Pop out again in a moment', ui.status.dataset.state);
+    return;
+  }
+  if (!popOut()) return;
+  host.second = other.id;
+  host.secondAsked = true;
+  ui.display2.value = String(other.id);
+  session.sendControl({ type: 'selectSecondDisplay', id: other.id });
 }
 
 function popIn() {
@@ -722,7 +941,7 @@ function popIn() {
   showDual(host?.second != null);
 }
 
-ui.popout.addEventListener('click', () => (popout ? popIn() : popOut()));
+ui.popout.addEventListener('click', () => (popout ? popIn() : popOutSecond()));
 
 ui.display2.addEventListener('change', () => {
   if (!session) return;
@@ -767,6 +986,11 @@ async function toggleFullscreen() {
   }
 }
 
+// The pairing forms are outside the stage, which is all that fullscreen shows.
+function leaveFullscreen() {
+  if (fullscreenElement() || document.body.classList.contains('fake-fs')) toggleFullscreen();
+}
+
 function setFakeFullscreen(on) {
   document.body.classList.toggle('fake-fs', on);
   showFullscreenState();
@@ -774,6 +998,16 @@ function setFakeFullscreen(on) {
 
 function showFullscreenState() {
   const on = !!fullscreenElement() || document.body.classList.contains('fake-fs');
+  if (document.body.classList.contains('immersive') !== on) {
+    setSettingsOpen(false);
+    setFilesOpen(false);
+    document.body.classList.toggle('immersive', on);
+    // Only the stage's descendants show in fullscreen.
+    (on ? ui.stage : ui.bar).append(ui.more);
+    (on ? ui.stage : document.body).append(ui.announce);
+    ui.touchSettings.hidden = !on;
+    ui.fsSettings.hidden = true;
+  }
   ui.fullscreen.textContent = on ? 'Exit fullscreen' : 'Fullscreen';
   ui.touchFullscreen.textContent = on ? 'Exit' : 'Fullscreen';
 }
@@ -895,6 +1129,20 @@ function onHotkey(code) {
       return true;
     }
     case 'KeyF': toggleFullscreen(); return true;
+    case 'KeyO': {
+      const open = !document.body.classList.contains('more-open');
+      // The panel needs the pointer, held by this window or the second monitor's.
+      const held = open && [document, popout?.window.document].find((d) => d?.pointerLockElement);
+      if (held) {
+        if (held === document) releasingMouse = true;
+        held.exitPointerLock();
+      }
+      // Pressed in the second monitor's window: the panel is in this one.
+      if (open && popout && (held !== document)) window.focus();
+      setSettingsOpen(open);
+      if (open) jumpRow.querySelector('button').focus();
+      return true;
+    }
     case 'KeyM': setMouseMode(ui.mouseMode.value === 'relative' ? 'absolute' : 'relative'); return true;
     case 'KeyQ': releasingMouse = !!document.pointerLockElement; document.exitPointerLock(); return true;
     case 'KeyE': input?.tapKey(hidUsage('Escape')); return true;
@@ -903,7 +1151,13 @@ function onHotkey(code) {
 }
 
 ui.connect.addEventListener('click', () => (session && !session.closed ? disconnect() : connect()));
-ui.connectBig.addEventListener('click', () => connect());
+ui.connectBig.addEventListener('click', () => {
+  const { act } = ui.connectBig.dataset;
+  if (act === 'disconnect') disconnect();
+  else if (act === 'pair') setPairForm(true);
+  else if (act === 'retry' && !target) retryHost();
+  else connect();
+});
 ui.display.addEventListener('change', () => selectDisplay(ui.display.value));
 ui.displayQuick.addEventListener('change', () => selectDisplay(ui.displayQuick.value));
 ui.mouseMode.addEventListener('change', () => setMouseMode(ui.mouseMode.value));
@@ -935,39 +1189,135 @@ ui.updateHost.addEventListener('click', () => {
 });
 
 // Settings and Files dropdowns: a toggle opens one; a click or tap anywhere else, or Esc, closes
-// it.
-function setSettingsOpen(open) {
-  if (open) setFilesOpen(false);
-  document.body.classList.toggle('more-open', open);
-  ui.moreToggle.setAttribute('aria-expanded', String(open));
+// it. While one is open the keyboard and mouse belong to it.
+const settingsOpeners = [ui.moreToggle, ui.touchSettings, ui.fsSettings];
+const openPanel = () => (document.body.classList.contains('more-open') ? ui.more
+  : document.body.classList.contains('files-open') ? ui.files : null);
+// The button that opened the panel; null when a hotkey or a dropped file did.
+let panelOpener = null;
+function claimInput(opener) {
+  panelOpener = opener;
+  input?.releaseAll();
+  ui.kbdInput.blur();
 }
-function setFilesOpen(open) {
-  if (open) setSettingsOpen(false);
+function setSettingsOpen(open, opener = null) {
+  if (open) {
+    setFilesOpen(false);
+    claimInput(opener);
+  }
+  document.body.classList.toggle('more-open', open);
+  for (const el of settingsOpeners) el.setAttribute('aria-expanded', String(open));
+}
+function setFilesOpen(open, opener = null) {
+  // Fullscreen shows only the stage, and the Files panel is not in it.
+  open &&= !document.body.classList.contains('immersive');
+  if (open) {
+    setSettingsOpen(false);
+    claimInput(opener);
+  }
   document.body.classList.toggle('files-open', open);
   ui.filesToggle.setAttribute('aria-expanded', String(open));
 }
-// Whether Advanced is unfolded is remembered per browser.
-const FOLDS_KEY = 'ws-settings-open';
-try {
-  const open = JSON.parse(localStorage.getItem(FOLDS_KEY) ?? 'null');
-  if (open && typeof open === 'object') {
-    for (const d of ui.more.querySelectorAll('details')) if (typeof open[d.id] === 'boolean') d.open = open[d.id];
+// After Esc or a panel's own button. A scrim tap moves no focus.
+function focusBack(opener) {
+  // Focused, the fullscreen button would stay over the picture and take the host's clicks.
+  if (opener === ui.fsSettings) ui.fsSettings.hidden = true;
+  (opener?.getClientRects().length ? opener : ui.stage).focus({ preventScroll: true });
+}
+// The section shortcuts scroll the panel and move focus there, so Tab carries on from the section.
+const jumpRow = $('set-jump');
+jumpRow.addEventListener('click', (e) => {
+  const section = $(e.target.dataset.jump);
+  if (!section) return;
+  ui.more.scrollTop = section.offsetTop - jumpRow.offsetHeight;
+  section.focus({ preventScroll: true });
+});
+// The panels' height limit is what the toolbar leaves of the window.
+for (const [el, name] of [[ui.bar, '--bar-height'], [ui.touchbar, '--touchbar-height']]) {
+  new ResizeObserver(() => document.documentElement.style.setProperty(name, `${el.offsetHeight}px`)).observe(el);
+}
+// Keeps a control focused by Shift+Tab out from under the sticky row, which may wrap.
+new ResizeObserver(() => ui.more.style.setProperty('--jump-height', `${jumpRow.offsetHeight}px`)).observe(jumpRow);
+for (const el of settingsOpeners) {
+  el.addEventListener('click', () => {
+    const open = !document.body.classList.contains('more-open');
+    setSettingsOpen(open, el);
+    if (!open) focusBack(el);
+  });
+}
+
+// Desktop fullscreen has no toolbar: a Settings button shows while the mouse is near the top edge.
+const FS_EDGE_PX = 60;
+const FS_LINGER_MS = 2500;
+let fsTimer = 0;
+function hideFsSettings() {
+  if (document.body.classList.contains('more-open') || ui.fsSettings.matches(':hover, :focus-visible')) {
+    fsTimer = setTimeout(hideFsSettings, FS_LINGER_MS);
+  } else {
+    ui.fsSettings.hidden = true;
   }
-} catch { /* defaults from the page */ }
-ui.more.addEventListener('toggle', () => {
-  const open = Object.fromEntries([...ui.more.querySelectorAll('details')].map((d) => [d.id, d.open]));
-  try { localStorage.setItem(FOLDS_KEY, JSON.stringify(open)); } catch { }
-}, { capture: true });
-ui.moreToggle.addEventListener('click', () => setSettingsOpen(!document.body.classList.contains('more-open')));
-ui.filesToggle.addEventListener('click', () => setFilesOpen(!document.body.classList.contains('files-open')));
+}
+ui.stage.addEventListener('pointermove', (e) => {
+  if (e.pointerType !== 'mouse' || e.clientY > FS_EDGE_PX || isTouch() || document.pointerLockElement
+      || !document.body.classList.contains('immersive')) return;
+  ui.fsSettings.hidden = false;
+  clearTimeout(fsTimer);
+  fsTimer = setTimeout(hideFsSettings, FS_LINGER_MS);
+});
+document.addEventListener('pointerlockchange', () => { if (document.pointerLockElement) ui.fsSettings.hidden = true; });
+ui.filesToggle.addEventListener('click', () => {
+  const open = !document.body.classList.contains('files-open');
+  setFilesOpen(open, ui.filesToggle);
+  if (!open) focusBack(ui.filesToggle);
+});
+// The scrim and the bare touchbar, where a Paste that is off for an open panel lets a tap land.
+const covers = [ui.scrim, ui.touchbar];
+// Pointers that went down on one of them. A mouse drag that starts in a panel also comes up there.
+const scrimPresses = new Set();
 document.addEventListener('pointerdown', (e) => {
-  if (!ui.more.contains(e.target) && !ui.moreToggle.contains(e.target)) setSettingsOpen(false);
+  // They close on release: gone any sooner, the rest of the press would land on what was under them.
+  if (covers.includes(e.target)) {
+    scrimPresses.add(e.pointerId);
+    return;
+  }
+  // A mouse released off the scrim left its entry behind.
+  scrimPresses.delete(e.pointerId);
+  if (!ui.more.contains(e.target) && !settingsOpeners.some((el) => el.contains(e.target))) setSettingsOpen(false);
   if (!ui.files.contains(e.target) && !ui.filesToggle.contains(e.target)) setFilesOpen(false);
 }, { capture: true });
+for (const el of covers) {
+  for (const ev of ['pointerup', 'pointercancel']) {
+    el.addEventListener(ev, (e) => {
+      if (!scrimPresses.delete(e.pointerId)) return;
+      // On a zoomed page a cancel is the browser starting to pan or pinch.
+      if (e.type === 'pointercancel' && pageZoomed()) return;
+      setTimeout(() => {
+        setSettingsOpen(false);
+        setFilesOpen(false);
+      });
+    });
+  }
+  // No click or mouse events made up after a touch: they would land on what was underneath.
+  el.addEventListener('touchend', (e) => { if (e.target === el) e.preventDefault(); });
+}
+ui.scrim.addEventListener('contextmenu', (e) => e.preventDefault());
 document.addEventListener('keydown', (e) => {
-  if (e.key !== 'Escape') return;
-  if (document.body.classList.contains('more-open')) setSettingsOpen(false);
-  if (document.body.classList.contains('files-open')) setFilesOpen(false);
+  const panel = openPanel();
+  if (!panel) return;
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    setSettingsOpen(false);
+    setFilesOpen(false);
+    focusBack(panelOpener);
+  } else if (e.key === 'Tab') {
+    // Round from one end of the panel to the other, and into it from wherever focus was left.
+    const controls = [...panel.querySelectorAll('button, select, input')]
+      .filter((el) => !el.disabled && el.getClientRects().length);
+    const [end, next] = e.shiftKey ? [controls[0], controls.at(-1)] : [controls.at(-1), controls[0]];
+    if (document.activeElement !== end && panel.contains(document.activeElement)) return;
+    e.preventDefault();
+    next?.focus();
+  }
 });
 
 // Files the host shares: the Files button shows how many; each row saves, cancels or says what
@@ -1139,11 +1489,25 @@ const softKeys = new SoftKeyboard({
   sendText: typeText,
   onPaste: (text) => { clip.pushText(text); typeText(text); },
 });
-const markTouch = () => { document.body.classList.add('touch'); showMouseLabel(); };
+// A page the user has zoomed (touch only: a desktop trackpad zoom keeps the mouse working). Read at
+// startup too, as a reload can keep the zoom.
+function showPageZoom() {
+  const zoomed = isTouch() && (window.visualViewport?.scale ?? 1) > 1.01;
+  // A finger or button already down will not be seen coming up.
+  if (zoomed && !pageZoomed()) input?.releaseAll();
+  document.body.classList.toggle('page-zoomed', zoomed);
+}
+const markTouch = () => {
+  document.body.classList.add('touch');
+  showMouseLabel();
+  showPageZoom();
+  showGestureCard();
+};
 if (matchMedia('(pointer: coarse)').matches) markTouch();
+showPageZoom();
 document.addEventListener('pointerdown', (e) => { if (e.pointerType === 'touch') markTouch(); }, { capture: true });
 
-for (const el of [$('touchbar'), ui.keys]) {
+for (const el of [ui.touchbar, ui.keys, ui.gestureCard]) {
   for (const ev of ['pointerdown', 'mousedown']) el.addEventListener(ev, (e) => e.preventDefault());
 }
 // Opens the keyboard on click, inside the tap's user activation.
@@ -1207,6 +1571,7 @@ if (vv) {
     if (covered && (window.scrollY || vv.offsetTop)) window.scrollTo(0, 0);
   };
   vv.addEventListener('resize', fit);
+  vv.addEventListener('resize', showPageZoom);
   vv.addEventListener('scroll', fit);
 }
 
@@ -1269,16 +1634,7 @@ function renderPcs() {
     }
     return li;
   }));
-  if (!localPaired && savedPcs.length) {
-    const li = document.createElement('li');
-    const pair = document.createElement('button');
-    pair.type = 'button';
-    pair.className = 'pc-connect';
-    pair.textContent = `Pair ${hosts.localName() || hosts.hostLabel(location.origin)}`;
-    pair.addEventListener('click', () => setPairForm(true));
-    li.append(pair);
-    ui.pcList.append(li);
-  }
+  if (!localPaired && savedPcs.length) ui.pcList.append(localRow());
   ui.pcQuick.replaceChildren(...list.map((t) => {
     const o = document.createElement('option');
     o.value = t.id;
@@ -1287,32 +1643,107 @@ function renderPcs() {
   }));
   ui.pcQuick.hidden = list.length < 2;
   if (target) ui.pcQuick.value = target.id;
-  ui.connectBig.textContent = target && list.length > 1 ? `Connect to ${target.name}` : 'Connect';
   ui.unpair.hidden = !target;
+  showStage();
+}
+
+// The page's own PC while it is not one to connect to: not paired, or not known to be.
+function localRow() {
+  const name = hosts.localName() || hosts.hostLabel(location.origin);
+  const li = document.createElement('li');
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'pc-connect';
+  if (localSilent || localPaired === null) {
+    const title = Object.assign(document.createElement('b'), { textContent: name });
+    const state = Object.assign(document.createElement('small'), { textContent: localSilent ? 'Not reachable. Try again' : 'Checking…' });
+    button.append(title, state);
+    button.disabled = !localSilent;
+    button.addEventListener('click', () => {
+      button.disabled = true;
+      state.textContent = 'Checking…';
+      retryLocal();
+    });
+  } else {
+    button.textContent = `Pair ${name}`;
+    button.addEventListener('click', () => setPairForm(true));
+  }
+  li.append(button);
+  return li;
+}
+
+async function retryLocal() {
+  // With no PC chosen the stage is about this one, and follows the answer.
+  if (!target) {
+    await retryHost();
+  } else {
+    const asked = attempt;
+    await checkPairing(() => asked === attempt);
+  }
+  // The row is redrawn also when the answer came too late to be used.
+  renderPcs();
 }
 
 async function forgetPc(t) {
   if (!confirm(`Forget ${t.name}? You will need a new code from it to connect again.`)) return;
   if (target?.id === t.id) disconnect();
-  pairing.unpair(remoteOf(t)).catch(() => {});
+  const told = pairing.unpair(remoteOf(t));
+  // Off this device's list whether or not the PC can be told.
   storePcs(hosts.removeHost(savedPcs, t.id));
   if (target?.id === t.id) target = defaultTarget();
   renderPcs();
+  await told.catch(() => sayStillTrusted(`Removed ${t.name} from this device, but couldn't reach it`, ''));
+}
+
+const sessionLive = () => !!session && !session.closed;
+
+// An unpair the PC never confirmed.
+function sayStillTrusted(what, again) {
+  const text = `${what}: it still trusts this browser. ${again}`
+    + 'On that PC, "Forget paired browsers..." on the web-stream app\'s Home tab removes all paired browsers, not only this one.';
+  // It can arrive once the user has connected again: that session's state is not a failure.
+  setStatus(text, sessionLive() ? ui.status.dataset.state : 'failed');
+  ui.announce.textContent = text;
 }
 
 // After a failed connection: tells an unreachable PC from one that no longer knows this device.
-async function recheck(t) {
-  if (!isRemote(t)) return checkPairing();
+async function recheck(t, failed, code, text) {
+  let paired;
   try {
-    const s = await pairing.getSession(remoteOf(t));
-    if (s.paired) return;
+    ({ paired } = await pairing.getSession(remoteOf(t)));
+  } catch {
+    if (failed !== session) return;
+    setStatus(`Can't reach ${t.name}`, 'failed', true);
+    setPhase('unreachable');
+    return;
+  }
+  // Disconnected, or connecting again, while the host was asked.
+  if (failed !== session) return;
+  if (!isRemote(t)) {
+    showPairing(paired);
+    if (paired) setPhase('failed', code, text);
+    else if (savedPcs.length) {
+      setStatus('Not paired', 'idle', true);
+      setPhase('unpaired');
+    }
+  } else if (paired) {
+    setPhase('failed', code, text);
+  } else {
     storePcs(hosts.forgetToken(savedPcs, t.id));
+    setPhase('idle');
     renderPcs();
     showAddPc(t.origin, `${t.name} no longer knows this device. Pair it again.`);
-  } catch {
-    setStatus(`Can't reach ${t.name}`, 'failed');
-    showTrust(t.origin);
   }
+}
+
+// "Try again" when the page's own host never answered, so there is no PC to connect to yet.
+async function retryHost() {
+  const asked = attempt;
+  const wanted = () => asked === attempt && ui.addPc.hidden;
+  setPhase('checking');
+  const paired = await checkPairing(wanted);
+  if (paired && wanted()) connect(localTarget());
+  else if (asked === attempt && connection.phase === 'checking') setPhase('idle');
 }
 
 ui.pcQuick.addEventListener('change', () => {
@@ -1323,18 +1754,32 @@ ui.pcQuick.addEventListener('change', () => {
 // Pairing this page's own host: the host sets an HttpOnly cookie once the code is confirmed.
 let pairingId = null;
 
+// A pairing form takes the keys, so no panel may stay open under it.
+function closePanels() {
+  setSettingsOpen(false);
+  setFilesOpen(false);
+}
+
 function setPairForm(on) {
-  if (on) hideAddPc();
+  if (on) {
+    closePanels();
+    hideAddPc();
+  }
   document.body.classList.toggle('unpaired', on);
   ui.pair.hidden = !on;
+  if (!on && connection.phase === 'unpaired') setPhase('idle');
   if (on) {
-    setStatus('Not paired', 'idle');
+    leaveFullscreen();
+    pairStep(false);
+    setStatus('Not paired', 'idle', true);
+    setPhase('unpaired');
     if (!ui.deviceName.value) ui.deviceName.value = pairing.defaultDeviceName();
   }
 }
 
 function showPairing(paired) {
   localPaired = paired;
+  localSilent = false;
   if (!paired && target?.id === hosts.LOCAL) {
     disconnect();
     target = null;
@@ -1344,31 +1789,54 @@ function showPairing(paired) {
   renderPcs();
 }
 
-async function checkPairing() {
+// `wanted` turns false when the user has moved on while the host was asked.
+async function checkPairing(wanted = () => true) {
   try {
     const s = await pairing.getSession();
+    if (!wanted()) return false;
     showPairing(s.paired);
     return s.paired;
   } catch {
-    setStatus('Host unreachable', 'failed');
+    if (!wanted()) return false;
+    // An earlier answer of the host's own still stands.
+    localSilent = !localPaired;
     if (!target) target = defaultTarget();
     renderPcs();
+    // With no PC to connect to, the stage says this itself.
+    // A stream from another PC, started meanwhile, keeps its own status.
+    if (!sessionLive()) setStatus('Host unreachable', 'failed', !target, isRemote(target));
+    if (!target) setPhase('unreachable');
     return false;
   }
 }
 
+// Marks the pairing form's next step: asking for a code, then sending it.
+function pairStep(codeAsked) {
+  ui.pairStart.classList.toggle('primary', !codeAsked);
+  ui.pairConfirm.classList.toggle('primary', codeAsked);
+}
+
+// A pairing form's line under its buttons: an instruction, or what went wrong.
+function formMessage(el, text, failed = false) {
+  el.textContent = text;
+  el.classList.toggle('failed', failed);
+}
+
+const unanswered = (err) => `Can't reach the PC. Check that it is on and that this device is on the same network or tunnel, then try again. (${err.message})`;
+
 ui.pairStart.addEventListener('click', async () => {
-  ui.pairMsg.textContent = '';
+  formMessage(ui.pairMsg, '');
   try {
     const r = await pairing.startPairing(ui.deviceName.value.trim() || pairing.defaultDeviceName());
     pairingId = r.pairingId;
     ui.pairCode.disabled = false;
     ui.pairConfirm.disabled = false;
     ui.pairCode.value = '';
+    pairStep(true);
     ui.pairCode.focus();
-    ui.pairMsg.textContent = `Enter the code shown on the host (valid ${r.expiresIn ?? 120} s).`;
+    formMessage(ui.pairMsg, `Enter the code shown on the host (valid ${r.expiresIn ?? 120} s).`);
   } catch (err) {
-    ui.pairMsg.textContent = err.message;
+    formMessage(ui.pairMsg, err instanceof TypeError ? unanswered(err) : err.message, true);
   }
 });
 
@@ -1380,12 +1848,12 @@ ui.pair.addEventListener('submit', async (e) => {
     pairingId = null;
     ui.pairCode.disabled = true;
     ui.pairConfirm.disabled = true;
-    ui.pairMsg.textContent = '';
+    formMessage(ui.pairMsg, '');
     target = localTarget();
     showPairing(true);
     connect(localTarget());
   } catch (err) {
-    ui.pairMsg.textContent = err.message;
+    formMessage(ui.pairMsg, err instanceof TypeError ? unanswered(err) : err.message, true);
   }
 });
 
@@ -1395,8 +1863,16 @@ ui.unpair.addEventListener('click', async () => {
     return;
   }
   if (!confirm('Unpair this browser? You will need a new code from the host to connect again.')) return;
+  const name = pcName();
   disconnect();
-  await pairing.unpair().catch(() => {});
+  try {
+    await pairing.unpair();
+  } catch {
+    // The panel would cover the message, unless the user has moved on to a session.
+    if (!sessionLive()) setSettingsOpen(false);
+    sayStillTrusted(`Couldn't reach ${name}`, 'Try Unpair again. ');
+    return;
+  }
   showPairing(false);
 });
 
@@ -1409,7 +1885,7 @@ async function pairFromLink(link) {
     showPairing(true);
     return true;
   } catch (err) {
-    if (!(err instanceof TypeError)) ui.pairMsg.textContent = err.message;
+    if (!(err instanceof TypeError)) formMessage(ui.pairMsg, err.message, true);
     return false;
   }
 }
@@ -1418,12 +1894,14 @@ async function pairFromLink(link) {
 let adding = null;
 
 function showAddPc(address = '', message = '') {
+  leaveFullscreen();
   setPairForm(false);
+  closePanels();
   document.body.classList.add('adding');
   ui.addPc.hidden = false;
   ui.addAddress.value = address ? hosts.hostLabel(address) : ui.addAddress.value;
   if (!ui.addDeviceName.value) ui.addDeviceName.value = pairing.defaultDeviceName();
-  ui.addMsg.textContent = message;
+  formMessage(ui.addMsg, message, true);
   ui.addTrust.hidden = true;
   resetAddCode();
   ui.addAddress.focus();
@@ -1440,7 +1918,13 @@ function resetAddCode() {
   ui.addCode.value = '';
   ui.addCode.disabled = true;
   ui.addConfirm.disabled = true;
+  addStep(false);
   syncAddStart();
+}
+
+function addStep(codeAsked) {
+  ui.addStart.classList.toggle('primary', !codeAsked);
+  ui.addConfirm.classList.toggle('primary', codeAsked);
 }
 
 function syncAddStart() {
@@ -1451,16 +1935,15 @@ function showTrust(origin) {
   ui.addTrustHost.textContent = hosts.hostLabel(origin);
   ui.addTrustCa.href = `${origin}/ca.crt`;
   ui.addTrustOpen.href = `${origin}/`;
-  if (!ui.addPc.hidden) ui.addTrust.hidden = false;
-  else setStatus(`Can't reach ${hosts.hostLabel(origin)}: is it on, and does this device trust its certificate?`, 'failed');
+  ui.addTrust.hidden = false;
 }
 
 function addFailed(err, origin) {
   if (err instanceof TypeError) {
-    ui.addMsg.textContent = '';
+    formMessage(ui.addMsg, '');
     showTrust(origin);
   } else {
-    ui.addMsg.textContent = err.message;
+    formMessage(ui.addMsg, err.message, true);
   }
 }
 
@@ -1478,11 +1961,11 @@ ui.addAddress.addEventListener('input', () => {
 });
 
 ui.addStart.addEventListener('click', async () => {
-  ui.addMsg.textContent = '';
+  formMessage(ui.addMsg, '');
   ui.addTrust.hidden = true;
   const t = hosts.parseTarget(ui.addAddress.value);
   if (!t) {
-    ui.addMsg.textContent = 'That is not an address. Type it as shown in the PC\'s web-stream window, like 192.168.1.20:8443.';
+    formMessage(ui.addMsg, 'That is not an address. Type it as shown in the PC\'s web-stream window, like 192.168.1.20:8443.', true);
     return;
   }
   const name = ui.addDeviceName.value.trim() || pairing.defaultDeviceName();
@@ -1502,8 +1985,9 @@ ui.addStart.addEventListener('click', async () => {
     adding = { origin: t.origin, pairingId: r.pairingId };
     ui.addCode.disabled = false;
     ui.addConfirm.disabled = false;
+    addStep(true);
     ui.addCode.focus();
-    ui.addMsg.textContent = `Enter the code shown on ${hosts.hostLabel(t.origin)} (valid ${r.expiresIn ?? 120} s).`;
+    formMessage(ui.addMsg, `Enter the code shown on ${hosts.hostLabel(t.origin)} (valid ${r.expiresIn ?? 120} s).`);
   } catch (err) {
     addFailed(err, t.origin);
   }
@@ -1537,13 +2021,16 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 navigator.storage?.persist?.().catch(() => {});
 
 target = pickTarget(hosts.lastHost());
+const opening = attempt;
 checkPairing().then(async (paired) => {
   if (!paired && pairingLink === '') {
-    ui.pairMsg.textContent = 'That pairing link was damaged. Scan the QR code on the host again.';
+    formMessage(ui.pairMsg, 'That pairing link was damaged. Scan the QR code on the host again.', true);
   }
   if (!paired && pairingLink) paired = await pairFromLink(pairingLink);
   if (!target) target = defaultTarget();
   renderPcs();
+  // The user connected or cancelled while the page was still asking.
+  if (opening !== attempt) return;
   if (pairingLink && paired) connect(localTarget());
   else if (target && settings.autoconnect) connect();
 });

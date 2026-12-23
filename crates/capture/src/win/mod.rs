@@ -4,6 +4,7 @@ mod convert;
 mod display;
 mod duplication;
 mod encode;
+pub(crate) mod experiment;
 mod mf;
 mod mode;
 mod nvenc;

@@ -20,10 +20,10 @@ From anywhere else, two things are needed:
 
 ## Forward the ports
 
-**Remote access (away from home)** in the host app's window does this for
-you where it can.
+The **Network** tab of the host app does this for you where it can.
 
-- **Automatically (UPnP):** tick **Let the router forward them (UPnP)**. If
+- **Automatically (UPnP):** tick **Let the router forward the ports (UPnP)**.
+  It applies at once. If
   it says the router forwards the ports, you're done. Only these ports go
   to this PC (with a tunnel on, not TCP 8443). The forwards are leased for an hour and renewed
   while the app runs, and removed when you quit or uninstall it (or within
@@ -32,7 +32,7 @@ you where it can.
 - **By hand:** if no router answers (UPnP is off on many routers), open the
   router's settings page and look for "Port forwarding", "Virtual server"
   or "NAT". Add the ports above, each to the same port on this PC's
-  address (the window shows it, for example `192.168.1.20`). Your router
+  address (the **Home** tab shows it, for example `192.168.1.20`). Your router
   maker's website has instructions for your model.
 
 Windows Firewall also has to allow the host on the **Public** profile as
@@ -42,9 +42,9 @@ like a network problem, because connecting from the PC itself still works.
 
 ## Test the ports
 
-Press **Test the ports** in the host app. With a tunnel on, it first says
+Press **Test the ports** on the host app's **Network** tab. With a tunnel on, it first says
 whether the tunnel is up. It learns the public address (from the router or
-the address typed in Settings) and connects to it from this PC. Without a
+the address typed under **Public addresses**) and connects to it from this PC. Without a
 tunnel it checks that the certificate answering on TCP 8443 is this host's
 and not, say, the router's admin page.
 
@@ -57,7 +57,7 @@ and not, say, the router's admin page.
 - **"no answer from inside your network":** many routers can't test
   themselves. Do the real test instead: turn Wi-Fi off on your phone and
   open the address the test shows. If the page opens, it works. To pair a
-  phone that way, type the address under **Settings > Public addresses**
+  phone that way, type the address under **Network > Public addresses**
   so the QR code can use it.
 
 UDP can't be tested from inside your network; if pairing works but the
@@ -65,20 +65,20 @@ stream never starts, the UDP port isn't forwarded or the firewall blocks
 it.
 
 The public address only goes into the pairing QR code once the test has
-found this host there, or when you type it in Settings. The router's own
+found this host there, or when you type it under **Public addresses**. The router's own
 report isn't trusted, since any device on the network can answer UPnP.
 
 ## A trusted certificate
 
 Out of the box the host makes its own (self-signed) certificate, and each
 browser warns about it once. That is fine at home, where you can compare
-the fingerprint the host app shows with the browser's. Away from home it is
+the fingerprint on the host app's **Home** tab with the browser's. Away from home it is
 a risk: on a network you don't control, someone could show the browser a
 different certificate, and clicking past that warning would let them pair.
 Through a [Cloudflare Tunnel](cloudflare-tunnel.md) there is no warning to
 click past, and the address stays the same when your home IP changes. A
 certificate from elsewhere can be passed with `--cert` and `--key` under
-**More options** (see the [host options reference](../dev/host-options.md)).
+**System > Extra options** (see the [host options reference](../dev/host-options.md)).
 
 ## How the browser finds the stream
 
@@ -87,7 +87,7 @@ DNS name) as a media address, alongside its LAN addresses. Through a
 Cloudflare Tunnel that name is Cloudflare's, so the host offers the public
 address it learns from Cloudflare's STUN server instead. If browsers
 reach the host by some other name, add its public address under
-**Settings > Public addresses** (`--public-ip`). Behind a reverse proxy
+**Network > Public addresses** (`--public-ip`). Behind a reverse proxy
 that rewrites the Host header, pass the proxy's address with
 `--allow-origin https://name`, or the browser's requests are refused as
 cross-site.

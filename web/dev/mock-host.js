@@ -158,8 +158,20 @@ async function offer() {
           sendConfig(channel);
         }
         if (c.type === 'selectSecondDisplay') {
+          // Like the real host refusing the choice: an error and no secondDisplay.
+          if (window.mockRefuseSecond && c.id != null) {
+            channel.send(JSON.stringify({ type: 'error', message: 'the second monitor must be a different display' }));
+            return;
+          }
           second = c.id === active.id ? null : c.id;
           channel.send(JSON.stringify({ type: 'secondDisplay', id: second }));
+          // Like the real host when the stream can't start: it has accepted the choice by then,
+          // so an error and the choice taken back follow.
+          if (window.mockNoSecond && second != null) {
+            second = null;
+            channel.send(JSON.stringify({ type: 'error', message: 'could not stream the second monitor: mock' }));
+            channel.send(JSON.stringify({ type: 'secondDisplay', id: null }));
+          }
         }
         if (c.type === 'setVideoConfig') {
           config = { ...config, ...c.config, codec: autoCodec ? config.codec : c.config.codec };

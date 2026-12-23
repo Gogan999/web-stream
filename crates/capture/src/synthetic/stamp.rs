@@ -116,7 +116,6 @@ pub fn draw(buf: &mut [u8], width: usize, height: usize, stamp: &Stamp) {
         line.copy_from_slice(&row);
     }
 
-    // The stamp.
     let words = stamp.words();
     for (r, word) in words.iter().enumerate() {
         let mut line = vec![BLACK; width];

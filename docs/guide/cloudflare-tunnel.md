@@ -29,8 +29,8 @@ the stream, since the tunnel's address is Cloudflare's, not this PC's.
 | Setup | A token pasted once | Nothing |
 | Cloudflare's promise | A normal service | For testing only, no uptime promise |
 
-Pick **Settings > Cloudflare Tunnel** in the tray app (flags: `--tunnel
-named` or `--tunnel quick`).
+Choose it under **Tunnel** on the tray app's **Network** tab (flags:
+`--tunnel named` or `--tunnel quick`).
 
 ## Setting up a named tunnel (once per PC)
 
@@ -51,15 +51,15 @@ Whoever owns the Cloudflare domain does this, for each PC that hosts:
 4. Send the token to the PC's owner privately (it lets anyone run that
    tunnel), together with the address.
 
-On the PC, in the tray app's **Settings**:
+On the PC, on the tray app's **Network** tab:
 
-1. **Cloudflare Tunnel**: Named (token).
-2. **Tunnel token**: paste it. It is saved in its own file in the data
+1. **Tunnel**: Named (token).
+2. **Token**: paste it. It is saved in its own file in the data
    folder (`cloudflare-tunnel-token.txt`, readable only by this user), never
    in the settings file; the service gets its own copy when installed.
 3. **Tunnel address** (optional): e.g. `alex.example.com`. Left empty, the
    host uses the name cloudflared reports from the dashboard.
-4. Save. Once cloudflared connects, the window shows the address under
+4. Save. Once cloudflared connects, the **Home** tab shows the address under
    **Open in the browser**, and the pairing QR code uses it.
 
 Forward UDP 8443 and TCP 8444 on the router (or tick UPnP, which then asks
@@ -73,7 +73,7 @@ only for those two).
   this PC. If that trade isn't acceptable, leave the tunnel off and use the
   self-signed certificate at home, or Tailscale.
 - `cloudflared` is restarted when it stops (waiting 2 s, doubling to a
-  minute). Its errors show in the tray app's log.
+  minute). Its errors show under **Activity** on the **Home** tab.
 - The host still listens on TCP 8443 for browsers on the same network
   (with the self-signed certificate). It no longer needs to be forwarded.
 - Requests through the tunnel all come from `127.0.0.1`, so the per-address
@@ -86,5 +86,5 @@ only for those two).
   (`--cloudflared` is refused there).
 - The DuckDNS / Let's Encrypt certificate this replaces is gone. A service
   installed with the old `--duckdns` flags still starts (they are dropped
-  with a warning); turn the tunnel on in Settings and reinstall the service
+  with a warning); turn the tunnel on under **Network** and reinstall the service
   to use it.

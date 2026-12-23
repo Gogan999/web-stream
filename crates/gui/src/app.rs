@@ -4,33 +4,27 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 #[cfg(windows)]
 use ws_host::serve::Notice;
 use ws_host::serve::{Command, Event};
 
 use crate::firstrun::{self, FirstRun};
 use crate::host::{FileStatus, Host, PairingCode, Status};
-use crate::settings::{CODECS, GAMEPADS, QUALITIES, Settings, TUNNELS};
+use crate::settings::Settings;
+use crate::settings_ui::{self, Env, Form, Tab, bar, display_label, good_color};
 use crate::update_check::{self, Updater};
+use crate::update_ui;
 use crate::{portcheck, qr, upnp};
 
 pub struct App {
     host: Host,
-    /// What the host was last started with.
-    settings: Settings,
-    /// What the settings form shows.
-    draft: Settings,
-    data_dir: PathBuf,
-    displays: Vec<(u32, String)>,
-    /// Playback devices, for game audio and the browser mic.
-    audio_devices: Vec<String>,
+    form: Form,
+    /// The pairing code last seen, to show a new one.
+    last_code: Option<String>,
     /// Restart the host once the running one has stopped.
     restart: bool,
     confirm_unpair: bool,
-    settings_error: Option<String>,
-    #[cfg(windows)]
-    autostart: bool,
     /// The web-stream service.
     #[cfg(windows)]
     service: crate::service_watch::Watcher,
@@ -44,7 +38,8 @@ pub struct App {
     #[cfg_attr(not(windows), allow(dead_code))]
     hide_in_frames: Option<u8>,
     updater: Updater,
-    update_prefs: update_check::Prefs,
+    /// A download or install was started here, so the banner reports how it failed.
+    update_clicked: bool,
     /// Set for the first run after an update: "Updated to vX".
     updated_to: Option<String>,
     /// The version the tray menu names as available, to change it only on a change.
@@ -94,11 +89,8 @@ impl App {
             Ok(list) => list
                 .into_iter()
                 .map(|d| {
-                    let primary = if d.primary { ", primary" } else { "" };
-                    (
-                        d.id.0,
-                        format!("{}: {}x{}{primary} {}", d.id.0, d.width, d.height, d.name),
-                    )
+                    let label = display_label(d.id.0, d.width, d.height, d.primary);
+                    (d.id.0, label, d.name)
                 })
                 .collect(),
             Err(e) => {
@@ -120,36 +112,36 @@ impl App {
 
         let repaint = cc.egui_ctx.clone();
         let updater = Updater::new(&data_dir, move || repaint.request_repaint());
-        let update_prefs = update_check::Prefs::load(&data_dir);
-        if update_prefs.notify_on_start {
-            updater.check();
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut form = Form::new(settings, data_dir, displays, audio_devices);
+        #[cfg(windows)]
+        {
+            form.autostart = Some(crate::win::autostart_enabled());
         }
-        let updated_to = update_check::take_updated_notice(&data_dir, update_check::VERSION);
+        if form.update_prefs.notify_on_start {
+            updater.check(false);
+        }
+        let updated_to = update_check::take_updated_notice(&form.data_dir, update_check::VERSION);
         if let Some(v) = &updated_to {
             host.log(format!("updated to version {v}"));
         }
 
+        let first_pairing = !form.saved.setup_done;
         let mut app = Self {
             updater,
-            update_prefs,
+            update_clicked: false,
             updated_to,
             #[cfg(windows)]
             tray_update: None,
             first_run: FirstRun::new(),
-            first_pairing: !settings.setup_done,
-            first_hint: !settings.setup_done,
+            first_pairing,
+            first_hint: first_pairing,
             upnp,
             host,
-            draft: settings.clone(),
-            settings,
-            data_dir,
-            displays,
-            audio_devices,
+            form,
+            last_code: None,
             restart: false,
             confirm_unpair: false,
-            settings_error: None,
-            #[cfg(windows)]
-            autostart: crate::win::autostart_enabled(),
             #[cfg(windows)]
             service,
             hide_in_frames: hidden.then_some(2),
@@ -168,7 +160,7 @@ impl App {
             } else {
                 "the Windows service hosts this PC: \"Connect\" (administrator) shows it here"
             });
-        } else if app.settings.start_hosting || pair {
+        } else if app.form.saved.start_hosting || pair {
             app.start();
             if pair {
                 app.host.command(Command::OpenPairing);
@@ -194,85 +186,44 @@ impl App {
             );
             return;
         }
-        match self.settings.serve_options() {
+        match self.form.saved.serve_options() {
             Ok(opts) => {
-                self.settings_error = None;
+                self.form.error = None;
                 self.host.start(opts);
             }
             Err(e) => {
                 let e = format!("{e:#}");
                 self.host.log(format!("cannot start: {e}"));
-                self.settings_error = Some(e);
+                self.form.error = Some(e);
             }
         }
     }
 
-    /// Checks and saves the form; true if it was saved.
-    fn save_settings(&mut self) -> bool {
-        if let Err(e) = self.draft.serve_options() {
-            self.settings_error = Some(format!("{e:#}"));
-            return false;
-        }
-        if let Err(e) = self.draft.save(&self.data_dir) {
-            self.settings_error = Some(format!("could not save the settings: {e:#}"));
-            return false;
-        }
-        self.draft.tunnel_token.clear();
-        self.settings_error = None;
-        self.settings = self.draft.clone();
-        self.upnp
-            .want(self.settings.upnp.then(|| self.settings.forwarded_ports()));
-        true
-    }
-
-    /// Changes one setting the setup page shows and saves it, leaving unsaved edits in the form as
-    /// they are.
-    fn save_one(&mut self, change: impl Fn(&mut Settings)) {
-        change(&mut self.settings);
-        change(&mut self.draft);
-        if let Err(e) = self.settings.save(&self.data_dir) {
-            self.host.log(format!("could not save the settings: {e:#}"));
-        }
-    }
-
-    /// Reaching the host from outside.
+    /// Reaching the host from outside: what the tunnel and the router are doing.
     fn remote_access_ui(&mut self, ui: &mut egui::Ui) {
         ui.label(
             "At home on the same Wi-Fi nothing is needed. From elsewhere, a Cloudflare Tunnel \
-             (Settings below) serves the page with no certificate warning, and the router has \
-             to forward these ports to this PC:",
+             (above) serves the page with no certificate warning, and the router has to forward \
+             these ports to this PC:",
         );
-        ui.monospace(forward_ports(&self.settings));
+        ui.monospace(forward_ports(&self.form.saved));
         match (
-            self.settings.tunnel_on(),
+            self.form.saved.tunnel_on(),
             self.host.state().tunnel_url.clone(),
         ) {
             (true, Some(url)) => {
-                ui.colored_label(Color32::GREEN, format!("Cloudflare Tunnel up at {url}/"));
+                ui.colored_label(good_color(ui), format!("Cloudflare Tunnel up at {url}/"));
             }
             (true, None) => {
                 ui.colored_label(
-                    Color32::YELLOW,
+                    ui.visuals().warn_fg_color,
                     "Cloudflare Tunnel not up yet (it is when the host is running and the \
                      token is right).",
                 );
             }
             (false, _) => {
-                ui.weak("Cloudflare Tunnel: off (Settings > Cloudflare Tunnel).");
+                ui.weak("Cloudflare Tunnel: off.");
             }
-        }
-        let mut on = self.settings.upnp;
-        if ui
-            .checkbox(&mut on, "Let the router forward them (UPnP)")
-            .on_hover_text(
-                "Asks the router to forward only these ports to this PC, renewed every 20 \
-                 minutes while the app runs. Quitting and uninstalling remove them. Leave it off \
-                 to forward them yourself on the router's settings page",
-            )
-            .changed()
-        {
-            self.save_one(|s| s.upnp = on);
-            self.upnp.want(on.then(|| self.settings.forwarded_ports()));
         }
         firstrun::upnp_status_ui(ui, &self.upnp.status());
 
@@ -289,20 +240,19 @@ impl App {
                     Status::Running { fingerprint, .. } => Some(fingerprint.clone()),
                     _ => None,
                 };
+                let settings = &self.form.saved;
                 let input = portcheck::Input {
-                    port: self.settings.port,
-                    ice_tcp_port: self.settings.ice_tcp.then(|| {
-                        self.settings
+                    port: settings.port,
+                    ice_tcp_port: settings.ice_tcp.then(|| {
+                        settings
                             .ice_tcp_port
-                            .unwrap_or(self.settings.port.saturating_add(1))
+                            .unwrap_or(settings.port.saturating_add(1))
                     }),
                     fingerprint,
-                    tunnel: self
-                        .settings
+                    tunnel: settings
                         .tunnel_on()
                         .then(|| self.host.state().tunnel_url.clone()),
-                    public_ips: self
-                        .settings
+                    public_ips: settings
                         .public_ips
                         .split([' ', ',', ';'])
                         .filter_map(|s| s.trim().parse().ok())
@@ -338,7 +288,7 @@ impl App {
             }
         };
         let choices = firstrun::addresses(
-            &self.settings,
+            &self.form.saved,
             port,
             tunnel_url.as_deref(),
             &lan,
@@ -384,7 +334,7 @@ impl App {
                     .size(18.0)
                     .strong(),
                 );
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Address:");
                     self.address_combo(ui, &choices, &host);
                 });
@@ -413,10 +363,9 @@ impl App {
             return;
         };
         if with_choice {
-            ui.horizontal(|ui| {
-                ui.label("Scan with the phone's camera. Address:");
-                self.address_combo(ui, &choices, &host);
-            });
+            // Its own line: beside the text the combo runs off a small window.
+            ui.label("Scan with the phone's camera. Address:");
+            self.address_combo(ui, &choices, &host);
         } else {
             ui.label("Scan with the phone's camera.");
         }
@@ -471,7 +420,9 @@ impl App {
         }
         self.first_pairing = false;
         self.host.command(Command::OpenPairing);
-        self.save_one(|s| s.setup_done = true);
+        if let Err(e) = self.form.save_one(|s| s.setup_done = true) {
+            self.host.log(format!("could not save the settings: {e:#}"));
+        }
     }
 
     fn quit(&mut self, ctx: &egui::Context) {
@@ -486,10 +437,6 @@ impl App {
 
     fn status_ui(&mut self, ui: &mut egui::Ui) {
         let active = self.host.is_active();
-        if !active && self.restart {
-            self.restart = false;
-            self.start();
-        }
         let status = self.host.state().status.clone();
         #[cfg(windows)]
         if let Some(running) = self.service_installed() {
@@ -499,18 +446,24 @@ impl App {
         }
         #[cfg(not(windows))]
         self.own_status_ui(ui, active, &status);
-        self.running_ui(ui, &status);
+        if let Status::Failed(e) = &status {
+            ui.colored_label(ui.visuals().error_fg_color, e);
+        }
     }
 
     /// Start and Stop for this app's own host.
     fn own_status_ui(&mut self, ui: &mut egui::Ui, active: bool, status: &Status) {
-        ui.horizontal(|ui| {
+        bar(ui, |ui| {
+            let warn = ui.visuals().warn_fg_color;
             let (text, color) = match &status {
-                Status::Stopped => ("Stopped".to_string(), Color32::GRAY),
-                Status::Starting => ("Starting...".to_string(), Color32::YELLOW),
-                Status::Stopping => ("Stopping...".to_string(), Color32::YELLOW),
-                Status::Running { port, .. } => (format!("Hosting on port {port}"), Color32::GREEN),
-                Status::Failed(_) => ("Stopped with an error".to_string(), Color32::RED),
+                Status::Stopped => ("Stopped".to_string(), ui.visuals().text_color()),
+                Status::Starting => ("Starting...".to_string(), warn),
+                Status::Stopping => ("Stopping...".to_string(), warn),
+                Status::Running { port, .. } => (format!("Hosting on port {port}"), good_color(ui)),
+                Status::Failed(_) => (
+                    "Stopped with an error".to_string(),
+                    ui.visuals().error_fg_color,
+                ),
             };
             ui.label(RichText::new(text).strong().color(color));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -537,51 +490,50 @@ impl App {
     fn service_status_ui(&mut self, ui: &mut egui::Ui, running: bool, status: &Status) {
         let elevated = self.service.elevated;
         let attached = self.host.attached();
-        ui.horizontal(|ui| {
+        bar(ui, |ui| {
+            let good = good_color(ui);
             let (text, color) = match (running, status) {
-                (false, _) => ("The Windows service is stopped".to_string(), Color32::GRAY),
+                (false, _) => (
+                    "The Windows service is stopped".to_string(),
+                    ui.visuals().text_color(),
+                ),
                 (true, Status::Running { port, .. }) if attached => (
                     format!("The Windows service is hosting on port {port}"),
-                    Color32::GREEN,
+                    good,
                 ),
                 (true, _) if elevated => (
                     "The Windows service is starting its host...".to_string(),
-                    Color32::YELLOW,
+                    ui.visuals().warn_fg_color,
                 ),
-                (true, _) => (
-                    "The Windows service hosts this PC".to_string(),
-                    Color32::GREEN,
-                ),
+                (true, _) => ("The Windows service hosts this PC".to_string(), good),
             };
             ui.label(RichText::new(text).strong().color(color))
                 .on_hover_text(
                     "While the service is installed it hosts this PC, and this app doesn't: \
                      only one host can have the ports",
                 );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !running {
-                    if ui.button("Start the service").clicked() {
-                        self.run_service(&["start"]);
-                    }
-                } else if !elevated {
-                    if ui
-                        .button("Connect (administrator)")
-                        .on_hover_text(
-                            "Opens this app as administrator, which pairing, the connected \
-                             browser and files for the service take",
-                        )
-                        .clicked()
-                    {
-                        self.hand_over(false);
-                    }
-                } else if ui
-                    .button("Stop the service")
-                    .on_hover_text("Until you start it again, or Windows restarts")
+            if !running {
+                if ui.button("Start the service").clicked() {
+                    self.run_service(&["start"]);
+                }
+            } else if !elevated {
+                if ui
+                    .button("Connect (administrator)")
+                    .on_hover_text(
+                        "Opens this app as administrator, which pairing, the connected browser \
+                         and files for the service take",
+                    )
                     .clicked()
                 {
-                    self.run_service(&["stop"]);
+                    self.hand_over(false);
                 }
-            });
+            } else if ui
+                .button("Stop the service")
+                .on_hover_text("Until you start it again, or Windows restarts")
+                .clicked()
+            {
+                self.run_service(&["stop"]);
+            }
         });
         if running && !attached && !elevated {
             ui.weak(
@@ -609,7 +561,8 @@ impl App {
     #[cfg(windows)]
     fn sync_update_tray(&mut self) {
         if crate::win::take_update_request() {
-            self.updater.check();
+            self.form.tab = Tab::System;
+            self.updater.check(true);
         }
         let known = match self.updater.state() {
             update_check::State::Available(r)
@@ -706,77 +659,63 @@ impl App {
     }
 
     /// Where the running host can be reached.
-    fn running_ui(&mut self, ui: &mut egui::Ui, status: &Status) {
-        match status {
-            Status::Failed(e) => {
-                ui.colored_label(Color32::RED, e);
+    fn running_ui(&mut self, ui: &mut egui::Ui) {
+        let status = self.host.state().status.clone();
+        if let Status::Running {
+            port,
+            ips,
+            fingerprint,
+            self_signed,
+            web_root,
+        } = &status
+        {
+            let tunnel_url = self.host.state().tunnel_url.clone();
+            ui.label("Open in the browser");
+            if let Some(url) = &tunnel_url {
+                let url = format!("{url}/");
+                if ui
+                    .link(RichText::new(&url).monospace())
+                    .on_hover_text("Through the Cloudflare Tunnel. Click to copy")
+                    .clicked()
+                {
+                    ui.ctx().copy_text(url);
+                }
             }
-            Status::Running {
-                port,
-                ips,
-                fingerprint,
-                self_signed,
-                web_root,
-            } => {
-                let tunnel_url = self.host.state().tunnel_url.clone();
-                egui::Grid::new("running").num_columns(2).show(ui, |ui| {
-                    ui.label("Open in the browser");
-                    ui.vertical(|ui| {
-                        if let Some(url) = &tunnel_url {
-                            let url = format!("{url}/");
-                            if ui
-                                .link(RichText::new(&url).monospace())
-                                .on_hover_text("Through the Cloudflare Tunnel. Click to copy")
-                                .clicked()
-                            {
-                                ui.ctx().copy_text(url);
-                            }
-                        }
-                        if ips.is_empty() {
-                            ui.monospace(format!("https://<this PC>:{port}/"));
-                        }
-                        for ip in ips {
-                            let url = format!("https://{ip}:{port}/");
-                            if ui
-                                .link(RichText::new(&url).monospace())
-                                .on_hover_text("Click to copy")
-                                .clicked()
-                            {
-                                ui.ctx().copy_text(url);
-                            }
-                        }
-                    });
-                    ui.end_row();
-                    ui.label("Forward on the router")
-                        .on_hover_text("Only to reach this PC from outside your network");
-                    ui.monospace(forward_ports(&self.settings));
-                    ui.end_row();
-                    ui.label("Certificate SHA-256");
-                    ui.vertical(|ui| {
-                        ui.add(
-                            egui::Label::new(RichText::new(fingerprint).monospace().small()).wrap(),
-                        );
-                        if *self_signed {
-                            ui.weak(
-                                "Self-signed: browsers warn until you accept it. Compare this \
-                                 fingerprint before you do. The Cloudflare Tunnel address \
-                                 (Settings) has no warning.",
-                            )
-                            .on_hover_text(
-                                "Someone on the network could show a different certificate; \
-                                 clicking past that warning would let them pair",
-                            );
-                        }
-                    });
-                    ui.end_row();
-                    if let Some(dir) = web_root {
-                        ui.label("Web client");
-                        ui.label(format!("from {}", dir.display()));
-                        ui.end_row();
-                    }
-                });
+            if ips.is_empty() {
+                ui.monospace(format!("https://<this PC>:{port}/"));
             }
-            _ => {}
+            for ip in ips {
+                let url = format!("https://{ip}:{port}/");
+                if ui
+                    .link(RichText::new(&url).monospace())
+                    .on_hover_text("Click to copy")
+                    .clicked()
+                {
+                    ui.ctx().copy_text(url);
+                }
+            }
+            ui.add_space(4.0);
+            ui.label("Forward on the router")
+                .on_hover_text("Only to reach this PC from outside your network");
+            ui.monospace(forward_ports(&self.form.saved));
+            ui.add_space(4.0);
+            ui.label("Certificate SHA-256");
+            ui.add(egui::Label::new(RichText::new(fingerprint).monospace().small()).wrap());
+            if *self_signed {
+                ui.weak(
+                    "Self-signed: browsers warn until you accept it. Compare this \
+                         fingerprint before you do. The Cloudflare Tunnel address (Network tab) \
+                         has no warning.",
+                )
+                .on_hover_text(
+                    "Someone on the network could show a different certificate; clicking \
+                         past that warning would let them pair",
+                );
+            }
+            if let Some(dir) = web_root {
+                ui.label(format!("Web client from {}", dir.display()));
+            }
+            ui.separator();
         }
     }
 
@@ -816,7 +755,7 @@ impl App {
         let link = self.host.state().pairing_link.clone();
         let view = pairing_view(pairing_until, code.as_ref(), link.is_some(), locked, now);
 
-        ui.horizontal(|ui| {
+        bar(ui, |ui| {
             // The service hosts, and its pairing takes an administrator.
             #[cfg(windows)]
             let hand_over = self.service_installed() == Some(true) && !self.service.elevated;
@@ -855,7 +794,7 @@ impl App {
             }
         });
         if let Some(notice) = locked_notice(&view) {
-            ui.colored_label(Color32::RED, notice);
+            ui.colored_label(ui.visuals().error_fg_color, notice);
         }
         match (view.stage, &code) {
             (PairingStage::Code, Some(code)) => {
@@ -882,14 +821,11 @@ impl App {
             self.pairing_qr_ui(ui, link, view.stage != PairingStage::AwaitingCode);
             self.certificate_hint_ui(ui);
         }
-        if connected.is_some() {
-            self.first_hint = false;
-        }
         if pairing_until.is_some() || code.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if self.confirm_unpair {
                 ui.label("Forget every paired browser?");
                 if ui.button("Yes, forget them").clicked() {
@@ -924,10 +860,10 @@ impl App {
             }
             ui.weak("or drop files on this window");
         });
-        if self.settings.allow_upload {
-            ui.horizontal(|ui| {
+        if self.form.saved.allow_upload {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Files from the browser go to");
-                let dir = match self.settings.upload_dir.trim() {
+                let dir = match self.form.saved.upload_dir.trim() {
                     "" => ws_host::options::default_upload_dir(),
                     d => PathBuf::from(d),
                 };
@@ -940,467 +876,42 @@ impl App {
         if shared.is_empty() {
             return;
         }
-        egui::Grid::new("shared")
-            .num_columns(3)
-            .striped(true)
-            .show(ui, |ui| {
-                for f in &shared {
-                    ui.add(egui::Label::new(&f.name).truncate())
-                        .on_hover_text(&f.name);
-                    let status = match &f.status {
-                        FileStatus::Offered => format!("{}, waiting for Save", size(f.size)),
-                        FileStatus::Sending(n) => {
-                            let pct = (n * 100).checked_div(f.size).unwrap_or(100);
-                            format!("{pct}% of {}", size(f.size))
-                        }
-                        FileStatus::Sent => format!("{}, sent", size(f.size)),
-                        FileStatus::Cancelled => "stopped by the browser".into(),
-                        FileStatus::Failed(e) => format!("failed: {e}"),
-                    };
-                    ui.label(status);
-                    if ui.small_button("Stop sharing").clicked() {
-                        self.host.command(Command::StopSharing(f.id));
-                    }
-                    ui.end_row();
+        for f in &shared {
+            ui.add(egui::Label::new(&f.name).truncate())
+                .on_hover_text(&f.name);
+            let status = match &f.status {
+                FileStatus::Offered => format!("{}, waiting for Save", size(f.size)),
+                FileStatus::Sending(n) => {
+                    let pct = (n * 100).checked_div(f.size).unwrap_or(100);
+                    format!("{pct}% of {}", size(f.size))
                 }
-            });
-    }
-
-    fn settings_ui(&mut self, ui: &mut egui::Ui) {
-        let service = self.service_installed().is_some();
-        let from_source = ws_host::update::can_update_from_source();
-        let d = &mut self.draft;
-        egui::Grid::new("settings-video")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Display");
-                let selected = match d.display {
-                    None => "Primary".to_string(),
-                    Some(id) => self
-                        .displays
-                        .iter()
-                        .find(|(i, _)| *i == id)
-                        .map(|(_, name)| name.clone())
-                        .unwrap_or_else(|| format!("Display {id}")),
-                };
-                egui::ComboBox::from_id_salt("display")
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut d.display, None, "Primary");
-                        for (id, name) in &self.displays {
-                            ui.selectable_value(&mut d.display, Some(*id), name);
-                        }
-                    });
-                ui.end_row();
-
-                ui.label("Codec");
-                combo(ui, "codec", &mut d.codec, CODECS);
-                ui.end_row();
-                ui.label("Size");
-                ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut d.width).range(320..=7680));
-                    ui.label("x");
-                    ui.add(egui::DragValue::new(&mut d.height).range(180..=4320));
-                });
-                ui.end_row();
-                ui.label("Frame rate");
-                ui.add(
-                    egui::DragValue::new(&mut d.fps)
-                        .range(1..=240)
-                        .suffix(" fps"),
-                );
-                ui.end_row();
-                ui.label("Bitrate cap");
-                ui.add(
-                    egui::DragValue::new(&mut d.kbps)
-                        .range(500..=200_000)
-                        .speed(100)
-                        .suffix(" kbps"),
-                );
-                ui.end_row();
-                ui.label("Quality");
-                combo(ui, "quality", &mut d.quality, QUALITIES);
-                ui.end_row();
-            });
-        egui::Grid::new("settings-audio")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Game audio");
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut d.game_audio, "send, from");
-                    ui.add_enabled_ui(d.game_audio, |ui| {
-                        device_combo(
-                            ui,
-                            "audio-device",
-                            &mut d.audio_device,
-                            ("", "Default output"),
-                            &self.audio_devices,
-                        );
-                    });
-                });
-                ui.end_row();
-                ui.label("Browser mic");
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut d.mic, "play into");
-                    ui.add_enabled_ui(d.mic, |ui| {
-                        device_combo(
-                            ui,
-                            "mic-device",
-                            &mut d.mic_device,
-                            ("auto", "auto (CABLE Input, else Steam)"),
-                            &self.audio_devices,
-                        );
-                    });
-                });
-                ui.end_row();
-                ui.label("Gamepads");
-                let name = GAMEPADS
-                    .iter()
-                    .find(|(v, _)| *v == d.gamepad)
-                    .map_or(d.gamepad.as_str(), |(_, n)| n);
-                egui::ComboBox::from_id_salt("gamepad")
-                    .selected_text(format!("as {name}"))
-                    .show_ui(ui, |ui| {
-                        for (value, name) in GAMEPADS {
-                            ui.selectable_value(&mut d.gamepad, value.to_string(), *name);
-                        }
-                    })
-                    .response
-                    .on_hover_text(
-                        "The virtual controller each browser gamepad becomes (ViGEmBus)",
-                    );
-                ui.end_row();
-            });
-        egui::Grid::new("settings-access")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Resolution");
-                ui.checkbox(
-                    &mut d.allow_resolution_change,
-                    "let the browser change this PC's resolution",
-                );
-                ui.end_row();
-                ui.label("Clipboard");
-                ui.checkbox(
-                    &mut d.clipboard,
-                    "share copied text with the connected browser",
-                )
-                .on_hover_text(
-                    "Text you copy here appears on the browser's clipboard and the other \
-                     way round, up to 256 KiB, only while a browser is connected. Any \
-                     paired browser can read what you copy on this PC while connected: \
-                     turn this off if that is not what you want. In the Windows service \
-                     the browser's page shows whether it works",
-                );
-                ui.end_row();
-                ui.label("Files");
-                ui.vertical(|ui| {
-                    ui.add_enabled(
-                        !service,
-                        egui::Checkbox::new(
-                            &mut d.allow_upload,
-                            "let the browser send files to this PC",
-                        ),
-                    )
-                    .on_hover_text(
-                        "They are saved in this folder, marked as downloaded from the \
-                             internet, and never opened by the host",
-                    );
-                    ui.add_enabled(
-                        d.allow_upload && !service,
-                        egui::TextEdit::singleline(&mut d.upload_dir)
-                            .hint_text("Downloads\\web-stream"),
-                    );
-                    if service {
-                        ui.weak("Not available while the Windows service hosts this PC");
-                    }
-                });
-                ui.end_row();
-                if from_source {
-                    ui.label("Updates");
-                    ui.vertical(|ui| {
-                        ui.add_enabled(
-                            !service,
-                            egui::Checkbox::new(
-                                &mut d.allow_remote_update,
-                                "let the browser update and restart this host",
-                            ),
-                        )
-                        .on_hover_text(
-                            "Adds \"Update host\" to the browser's settings: it runs \
-                             scripts\\update.ps1 here (pull main, build), then this app \
-                             restarts on the new build. Only paired browsers can use it",
-                        );
-                        if service {
-                            ui.weak("Not available while the Windows service hosts this PC");
-                        }
-                    });
-                    ui.end_row();
-                }
-                ui.label("On launch");
-                ui.checkbox(&mut d.start_hosting, "start hosting when the app opens");
-                ui.end_row();
-            });
-        egui::CollapsingHeader::new("Network")
-            .id_salt("settings-net")
-            .default_open(false)
-            .show(ui, |ui| {
-                egui::Grid::new("settings-net")
-                    .num_columns(2)
-                    .spacing([12.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("Port (TCP and UDP)");
-                        ui.add(egui::DragValue::new(&mut d.port).range(1..=65534));
-                        ui.end_row();
-                        ui.label("ICE-TCP fallback")
-                            .on_hover_text("Media over TCP for networks that block UDP");
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut d.ice_tcp, "on TCP");
-                            let next = d.port.saturating_add(1);
-                            let mut port = d.ice_tcp_port.unwrap_or(next);
-                            if ui
-                                .add_enabled(
-                                    d.ice_tcp,
-                                    egui::DragValue::new(&mut port).range(1..=65535),
-                                )
-                                .changed()
-                            {
-                                d.ice_tcp_port = (port != next).then_some(port);
-                            }
-                        });
-                        ui.end_row();
-                        ui.label("Extra UDP ports").on_hover_text(
-                            "More ports for media, for clients on networks that block the \
-                             main one. UDP 443 is often open. Forward them on the router too",
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut d.extra_udp_ports)
-                                .hint_text("e.g. 443 (optional)"),
-                        );
-                        ui.end_row();
-                        ui.label("Public addresses");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut d.public_ips)
-                                .hint_text("WAN IPs that forward here (optional)"),
-                        );
-                        ui.end_row();
-                        ui.label("Host names").on_hover_text(
-                            "Names or IPs browsers use to reach this PC, put in its \
-                             self-signed certificate. Changing them makes a new certificate, \
-                             which browsers warn about once",
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut d.hostnames)
-                                .hint_text("e.g. a DDNS name (optional)"),
-                        );
-                        ui.end_row();
-                        ui.label("Forget browsers");
-                        ui.add(
-                            egui::DragValue::new(&mut d.forget_after_days)
-                                .range(1..=3650)
-                                .prefix("unused for ")
-                                .suffix(" days"),
-                        );
-                        ui.end_row();
-                    });
-            });
-        egui::CollapsingHeader::new("Cloudflare Tunnel")
-            .id_salt("settings-tunnel")
-            .default_open(false)
-            .show(ui, |ui| {
-            egui::Grid::new("settings-tunnel")
-                .num_columns(2)
-                .spacing([12.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label("Cloudflare Tunnel").on_hover_text(
-                        "Serves the web page through Cloudflare, with Cloudflare's certificate: no \
-                         warning in the browser, and no HTTPS port to forward. Video, audio and \
-                         input still come straight to this PC. Named: a tunnel made in the \
-                         Cloudflare dashboard, with a name that stays. Quick: no account, but a new \
-                         trycloudflare.com address (and pairing again) every time the host starts",
-                    );
-                    let label = TUNNELS
-                        .iter()
-                        .find(|(v, _)| *v == d.tunnel)
-                        .map_or("Off", |(_, l)| *l);
-                    egui::ComboBox::from_id_salt("tunnel")
-                        .selected_text(label)
-                        .show_ui(ui, |ui| {
-                            for (value, label) in TUNNELS {
-                                ui.selectable_value(&mut d.tunnel, value.to_string(), *label);
-                            }
-                        });
-                    ui.end_row();
-                    if d.tunnel == "named" {
-                        let saved = self
-                            .data_dir
-                            .join(ws_host::options::TUNNEL_TOKEN_FILE)
-                            .exists();
-                        ui.label("Tunnel token");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut d.tunnel_token)
-                                .password(true)
-                                .hint_text(if saved {
-                                    "saved (paste to replace)"
-                                } else {
-                                    "from the Cloudflare dashboard"
-                                }),
-                        );
-                        ui.end_row();
-                        ui.label("Tunnel address").on_hover_text(
-                            "The public hostname set for the tunnel in the dashboard. Empty: the \
-                             one cloudflared reports",
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut d.tunnel_hostname)
-                                .hint_text("e.g. pc.example.com (optional)"),
-                        );
-                        ui.end_row();
-                    }
-                });
-            });
-        egui::CollapsingHeader::new("Advanced")
-            .id_salt("settings-adv")
-            .default_open(false)
-            .show(ui, |ui| {
-                egui::Grid::new("settings-adv")
-                    .num_columns(2)
-                    .spacing([12.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("Audio quality");
-                        ui.add_enabled_ui(d.game_audio, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut d.audio_kbps)
-                                        .range(32..=510)
-                                        .suffix(" kbps"),
-                                )
-                                .on_hover_text("192 kbps and up is hard to tell from the original");
-                                egui::ComboBox::from_id_salt("audio-frame")
-                                    .selected_text(format!("{} ms frames", d.audio_frame_ms))
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut d.audio_frame_ms,
-                                            10,
-                                            "10 ms (lowest delay)",
-                                        );
-                                        ui.selectable_value(
-                                            &mut d.audio_frame_ms,
-                                            20,
-                                            "20 ms (better sound)",
-                                        );
-                                    });
-                            });
-                        });
-                        ui.end_row();
-                        ui.label("Allowed origins").on_hover_text(
-                    "Other addresses (https://name) a browser may open the web client from, \
-                     for a reverse proxy in front of this PC. The built-in addresses and the \
-                     tunnel's are always allowed",
-                );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut d.allow_origins)
-                                .hint_text("e.g. https://pc.example.com (optional)"),
-                        );
-                        ui.end_row();
-                        ui.label("Web client folder");
-                        ui.add_enabled(
-                            !service,
-                            egui::TextEdit::singleline(&mut d.web_root).hint_text(if service {
-                                "not used by the Windows service"
-                            } else {
-                                "empty: the one built into the host"
-                            }),
-                        );
-                        ui.end_row();
-                        ui.label("More options");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut d.extra_args)
-                                .hint_text("host flags, e.g. --cert a.pem --key b.pem"),
-                        );
-                        ui.end_row();
-                    });
-            });
-
-        #[cfg(windows)]
-        {
-            let mut autostart = self.autostart;
-            if ui
-                .checkbox(&mut autostart, "Start with Windows (in the tray)")
-                .changed()
-            {
-                match crate::win::set_autostart(autostart) {
-                    Ok(()) => self.autostart = autostart,
-                    Err(e) => self.host.log(format!("could not change autostart: {e:#}")),
-                }
-            }
-        }
-
-        if let Some(e) = &self.settings_error {
-            ui.colored_label(Color32::RED, e);
-        }
-        let changed = self.draft != self.settings;
-        let service = self.service_installed().is_some();
-        ui.horizontal(|ui| {
-            let (label, hover) = if service {
-                (
-                    "Save and apply to the service",
-                    "Reinstalls the service with these settings and restarts it (an \
-                     administrator prompt, unless this app runs as one)",
-                )
-            } else {
-                if self.host.is_active() {
-                    ("Save and restart", "Restarts the host with these settings")
-                } else {
-                    (
-                        "Save",
-                        "The host is stopped: the settings apply when it starts",
-                    )
-                }
+                FileStatus::Sent => format!("{}, sent", size(f.size)),
+                FileStatus::Cancelled => "stopped by the browser".into(),
+                FileStatus::Failed(e) => format!("failed: {e}"),
             };
-            if ui
-                .add_enabled(changed, egui::Button::new(label))
-                .on_hover_text(hover)
-                .clicked()
-                && self.save_settings()
-            {
-                if service {
-                    #[cfg(windows)]
-                    self.apply_to_service();
-                } else if self.host.is_active() {
-                    self.host.stop();
-                    self.restart = true;
-                } else {
-                    self.host
-                        .log("settings saved; they apply when hosting starts");
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(status);
+                if ui.small_button("Stop sharing").clicked() {
+                    self.host.command(Command::StopSharing(f.id));
                 }
-            }
-            if ui.add_enabled(changed, egui::Button::new("Undo")).clicked() {
-                self.draft = self.settings.clone();
-                self.settings_error = None;
-            }
-        });
-
-        #[cfg(windows)]
-        {
-            ui.separator();
-            self.service_ui(ui);
+            });
         }
     }
 
     /// Reinstalls the service with the saved settings.
     #[cfg(windows)]
     fn apply_to_service(&mut self) {
-        match self.settings.service_args() {
+        match self.form.saved.service_args() {
             Ok(rest) => {
                 let mut args = vec!["install"];
                 args.extend(rest.iter().map(String::as_str));
                 self.run_service(&args);
             }
-            Err(e) => self.settings_error = Some(format!("{e:#}")),
+            Err(e) => {
+                let e = format!("{e:#}");
+                self.host.log(format!("cannot set up the service: {e}"));
+                self.form.error = Some(e);
+            }
         }
     }
 
@@ -1419,88 +930,105 @@ impl App {
             None => "Not installed: this app hosts",
             Some(_) => "Installed: it hosts this PC instead of this app, with the saved settings",
         });
-        ui.horizontal_wrapped(|ui| match installed {
-            None => {
-                if ui
-                    .button("Install the service")
-                    .on_hover_text(
-                        "With the saved settings. This app stops its own host first: they \
+        ui.scope(|ui| {
+            settings_ui::tall(ui);
+            ui.horizontal_wrapped(|ui| match installed {
+                None => {
+                    if ui
+                        .button("Install the service")
+                        .on_hover_text(
+                            "With the saved settings. This app stops its own host first: they \
                          share the ports",
-                    )
-                    .clicked()
-                {
-                    self.apply_to_service();
+                        )
+                        .clicked()
+                    {
+                        self.apply_to_service();
+                    }
                 }
-            }
-            Some(running) => {
-                let (label, action) = if running {
-                    ("Stop the service", "stop")
-                } else {
-                    ("Start the service", "start")
-                };
-                if ui.button(label).clicked() {
-                    self.run_service(&[action]);
-                }
-                if ui
-                    .button("Update the service")
-                    .on_hover_text("Copies this build to the service and restarts it")
-                    .clicked()
-                {
-                    self.run_service(&["update"]);
-                }
-                if ui
-                    .button("Uninstall")
-                    .on_hover_text(
-                        "Removes the service; its paired browsers and logs stay. Then this \
+                Some(running) => {
+                    let (label, action) = if running {
+                        ("Stop the service", "stop")
+                    } else {
+                        ("Start the service", "start")
+                    };
+                    if ui.button(label).clicked() {
+                        self.run_service(&[action]);
+                    }
+                    if ui
+                        .button("Update the service")
+                        .on_hover_text("Copies this build to the service and restarts it")
+                        .clicked()
+                    {
+                        self.run_service(&["update"]);
+                    }
+                    if ui
+                        .button("Uninstall")
+                        .on_hover_text(
+                            "Removes the service; its paired browsers and logs stay. Then this \
                          app hosts again (Start)",
-                    )
-                    .clicked()
-                {
-                    self.run_service(&["uninstall"]);
+                        )
+                        .clicked()
+                    {
+                        self.run_service(&["uninstall"]);
+                    }
                 }
-            }
+            });
         });
     }
 
-    /// At the top of the window: "Updated to vX" once after an update, and a newer version once a
-    /// check has found one.
+    /// Under the tabs: "Updated to vX" once after an update, and a newer version from when a check
+    /// finds one until it is installed. The System tab has the latter itself.
     fn update_banner_ui(&mut self, ui: &mut egui::Ui) {
         if let Some(v) = self.updated_to.clone() {
-            ui.horizontal(|ui| {
-                ui.colored_label(
-                    Color32::from_rgb(60, 160, 90),
-                    format!("Updated to version {v}."),
-                );
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(good_color(ui), format!("Updated to version {v}."));
                 if ui.small_button("Dismiss").clicked() {
                     self.updated_to = None;
                 }
             });
         }
-        if let update_check::State::Available(r) = self.updater.state() {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("Version {} is available.", r.version)).strong());
-                self.update_buttons(ui);
-            });
-            ui.separator();
+        if self.form.tab == Tab::System {
+            return;
+        }
+        match self.updater.state() {
+            update_check::State::Available(r) => {
+                let heading = format!("Version {} is available.", r.version);
+                self.update_step_ui(ui, Some(&heading));
+            }
+            update_check::State::Ready(r, _) => {
+                let heading = format!("Version {} is downloaded.", r.version);
+                self.update_step_ui(ui, Some(&heading));
+            }
+            update_check::State::Downloading(r, _) => {
+                let heading = format!("Downloading version {}", r.version);
+                self.update_step_ui(ui, Some(&heading));
+            }
+            update_check::State::Failed(e) if self.update_clicked => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                    if ui.small_button("Dismiss").clicked() {
+                        self.update_clicked = false;
+                    }
+                });
+            }
+            _ => {}
         }
     }
 
-    /// Settings > Updates: this version, the manual check, the optional check at start.
+    /// The System tab's updates: this version and the manual check.
     fn updates_ui(&mut self, ui: &mut egui::Ui) {
         ui.strong("Updates");
         ui.label(format!("This is version {}.", update_check::VERSION));
-        ui.horizontal(|ui| {
-            let busy = matches!(
-                self.updater.state(),
-                update_check::State::Checking | update_check::State::Downloading(..)
-            );
+        let busy = matches!(self.updater.state(), update_check::State::Downloading(..));
+        bar(ui, |ui| {
             if ui
                 .add_enabled(!busy, egui::Button::new("Check for updates"))
                 .clicked()
             {
-                self.updater.check();
+                self.update_clicked = true;
+                self.updater.check(true);
             }
-            self.update_buttons(ui);
+            ui.weak("Also downloads the update when there is one.");
         });
         match self.updater.state() {
             update_check::State::Idle => {}
@@ -1511,66 +1039,69 @@ impl App {
                 ui.label("You have the latest version.");
             }
             update_check::State::Available(r) | update_check::State::Ready(r, _) => {
-                ui.label(format!("Version {} is available.", r.version));
+                ui.label(format!("Version {} is newer.", r.version));
+                self.update_step_ui(ui, None);
+                // Below the button, so that its coming and going doesn't move it.
+                if let Some(note) = self.updater.note() {
+                    ui.weak(note);
+                }
                 if !r.notes.is_empty() {
                     ui.weak(&r.notes);
                 }
             }
-            update_check::State::Downloading(r, done) => {
-                let frac = (done as f32 / r.size.max(1) as f32).clamp(0.0, 1.0);
-                ui.add(egui::ProgressBar::new(frac).text(format!(
-                    "Downloading version {}: {:.1} of {:.1} MB",
-                    r.version,
-                    done as f64 / 1e6,
-                    r.size as f64 / 1e6
-                )));
-            }
+            update_check::State::Downloading(..) => self.update_step_ui(ui, None),
             update_check::State::Failed(e) => {
-                ui.colored_label(Color32::RED, e);
+                ui.colored_label(ui.visuals().error_fg_color, e);
             }
         }
-        if ui
-            .checkbox(
-                &mut self.update_prefs.notify_on_start,
-                "Look for a new version when the app starts",
-            )
-            .on_hover_text("Only looks and tells you; nothing is installed until you click")
-            .changed()
-        {
-            if let Err(e) = self.update_prefs.save(&self.data_dir) {
-                self.host
-                    .log(format!("could not save the update setting: {e:#}"));
-            }
-        }
-        ui.weak("Updates are never installed on their own. The installer is not signed: Windows may warn about it.");
+        ui.weak(
+            "Nothing installs until you press Install now. The installer is not signed: Windows \
+             may warn about it.",
+        );
     }
 
-    /// The button for the next step: download, or install what is downloaded.
-    fn update_buttons(&mut self, ui: &mut egui::Ui) {
-        match self.updater.state() {
-            update_check::State::Available(_) => {
-                if ui.button("Download update").clicked() {
-                    self.updater.download();
+    /// The controls for the next step of an update.
+    fn update_step_ui(&mut self, ui: &mut egui::Ui, heading: Option<&str>) {
+        let connected = self.host.state().connected.clone();
+        let action = update_ui::step(
+            ui,
+            heading,
+            &self.updater.state(),
+            connected.as_deref(),
+            self.form.draft != self.form.saved,
+        );
+        match action {
+            Some(update_ui::Action::Download) => {
+                self.update_clicked = true;
+                self.updater.download();
+            }
+            Some(update_ui::Action::Cancel) => self.updater.cancel(),
+            Some(update_ui::Action::Install) => {
+                #[cfg(windows)]
+                if let update_check::State::Ready(release, path) = self.updater.state() {
+                    self.update_clicked = true;
+                    self.install_update(&release, &path);
                 }
             }
-            #[cfg(windows)]
-            update_check::State::Ready(r, path) => {
-                let install = ui
-                    .button(format!("Install {} and restart", r.version))
-                    .on_hover_text(
-                        "Stops hosting, runs the installer (a Windows administrator prompt), \
-                         and starts the app again",
-                    )
-                    .clicked();
-                if install {
-                    self.install_update(&r, &path);
-                }
-            }
-            #[cfg(not(windows))]
-            update_check::State::Ready(..) => {
-                ui.weak("Downloaded. Installing is only done on Windows.");
-            }
-            _ => {}
+            None => {}
+        }
+    }
+
+    /// A browser asking for a code brings up the tab that shows it.
+    fn show_new_code(&mut self) {
+        let (code, connected) = {
+            let s = self.host.state();
+            (
+                s.code.as_ref().map(|c| c.code.clone()),
+                s.connected.is_some(),
+            )
+        };
+        if code.is_some() && code != self.last_code {
+            self.form.tab = Tab::Home;
+        }
+        self.last_code = code;
+        if connected {
+            self.first_hint = false;
         }
     }
 
@@ -1585,35 +1116,6 @@ impl App {
                 }
             });
     }
-}
-
-/// A playback device by name: `first` (value, label) then `devices`, and the saved name if it is
-/// not among them.
-fn device_combo(
-    ui: &mut egui::Ui,
-    id: &str,
-    value: &mut String,
-    first: (&str, &str),
-    devices: &[String],
-) {
-    let selected = if value == first.0 {
-        first.1
-    } else {
-        value.as_str()
-    };
-    egui::ComboBox::from_id_salt(id)
-        .selected_text(selected.to_string())
-        .width(220.0)
-        .show_ui(ui, |ui| {
-            ui.selectable_value(value, first.0.to_string(), first.1);
-            if *value != first.0 && !devices.contains(value) {
-                let v = value.clone();
-                ui.selectable_value(value, v.clone(), v);
-            }
-            for d in devices {
-                ui.selectable_value(value, d.clone(), d);
-            }
-        });
 }
 
 /// The ports a router forwards to this PC, as the host was started.
@@ -1637,14 +1139,103 @@ fn forward_ports(s: &Settings) -> String {
     out
 }
 
-fn combo(ui: &mut egui::Ui, id: &str, value: &mut String, choices: &[&str]) {
-    egui::ComboBox::from_id_salt(id)
-        .selected_text(value.as_str())
-        .show_ui(ui, |ui| {
-            for c in choices {
-                ui.selectable_value(value, c.to_string(), *c);
+impl settings_ui::Shell for App {
+    fn form(&mut self) -> &mut Form {
+        &mut self.form
+    }
+
+    fn env(&self) -> Env {
+        Env {
+            service: self.service_installed().is_some(),
+            hosting: self.host.is_active(),
+            from_source: ws_host::update::can_update_from_source(),
+        }
+    }
+
+    fn banner(&mut self, ui: &mut egui::Ui) {
+        self.update_banner_ui(ui);
+    }
+
+    fn footer(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Open data folder")
+                .on_hover_text("Certificate, paired browsers, settings and log")
+                .clicked()
+            {
+                open_folder(&self.form.data_dir);
+            }
+            let (label, hover) = if self.service_installed().is_some() {
+                (
+                    "Close tray (service keeps running)",
+                    "Closes this app and its tray icon. The Windows service goes on hosting; \
+                     stop it on the System tab",
+                )
+            } else {
+                ("Quit", "Stops hosting and closes this app")
+            };
+            if ui.button(label).on_hover_text(hover).clicked() {
+                self.quit(ui.ctx());
             }
         });
+    }
+
+    fn page(&mut self, tab: Tab, ui: &mut egui::Ui) {
+        match tab {
+            Tab::Home => {
+                self.status_ui(ui);
+                ui.separator();
+                self.session_ui(ui);
+                ui.separator();
+                self.running_ui(ui);
+                ui.strong("Activity");
+                self.log_ui(ui);
+            }
+            Tab::Network => self.remote_access_ui(ui),
+            Tab::System => {
+                self.updates_ui(ui);
+                #[cfg(windows)]
+                {
+                    ui.separator();
+                    self.service_ui(ui);
+                }
+            }
+            Tab::Video | Tab::AudioInput | Tab::Access => {}
+        }
+    }
+
+    fn handle(&mut self, event: settings_ui::Event) {
+        match event {
+            settings_ui::Event::Saved => {
+                let saved = &self.form.saved;
+                self.upnp.want(saved.upnp.then(|| saved.forwarded_ports()));
+                if self.service_installed().is_some() {
+                    #[cfg(windows)]
+                    self.apply_to_service();
+                } else if self.host.is_active() {
+                    self.host.stop();
+                    self.restart = true;
+                } else {
+                    self.host
+                        .log("settings saved; they apply when hosting starts");
+                }
+            }
+            settings_ui::Event::Upnp(on) => {
+                self.upnp
+                    .want(on.then(|| self.form.saved.forwarded_ports()));
+            }
+            settings_ui::Event::Autostart(on) => {
+                #[cfg(windows)]
+                match crate::win::set_autostart(on) {
+                    Ok(()) => self.form.autostart = Some(on),
+                    Err(e) => self.host.log(format!("could not change autostart: {e:#}")),
+                }
+                #[cfg(not(windows))]
+                let _ = on;
+            }
+            settings_ui::Event::Log(line) => self.host.log(line),
+        }
+    }
 }
 
 impl eframe::App for App {
@@ -1668,8 +1259,18 @@ impl eframe::App for App {
         }
 
         #[cfg(windows)]
-        self.sync_update_tray();
+        {
+            self.sync_update_tray();
+            if crate::win::take_pair_request() {
+                self.form.tab = Tab::Home;
+            }
+        }
+        self.show_new_code();
         self.open_first_pairing();
+        if self.restart && !self.host.is_active() {
+            self.restart = false;
+            self.start();
+        }
         #[cfg(windows)]
         {
             let service = self.service_installed().is_some();
@@ -1694,47 +1295,7 @@ impl eframe::App for App {
             }
         }
 
-        egui::TopBottomPanel::bottom("footer").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("Open data folder").clicked() {
-                    open_folder(&self.data_dir);
-                }
-                ui.weak("certificate, paired browsers, settings and log");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (label, hover) = if self.service_installed().is_some() {
-                        (
-                            "Close tray (service keeps running)",
-                            "Closes this app and its tray icon. The Windows service goes on \
-                             hosting; stop it in Settings",
-                        )
-                    } else {
-                        ("Quit", "Stops hosting and closes this app")
-                    };
-                    if ui.button(label).on_hover_text(hover).clicked() {
-                        self.quit(ctx);
-                    }
-                });
-            });
-        });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                self.update_banner_ui(ui);
-                self.status_ui(ui);
-                ui.separator();
-                self.session_ui(ui);
-                ui.separator();
-                egui::CollapsingHeader::new("Remote access (away from home)")
-                    .show(ui, |ui| self.remote_access_ui(ui));
-                egui::CollapsingHeader::new("Settings").show(ui, |ui| {
-                    self.settings_ui(ui);
-                    ui.separator();
-                    self.updates_ui(ui);
-                });
-                egui::CollapsingHeader::new("Activity")
-                    .default_open(true)
-                    .show(ui, |ui| self.log_ui(ui));
-            });
-        });
+        settings_ui::window(ctx, self);
 
         // A pending restart waits for the old host to stop.
         if self.restart {
@@ -2037,5 +1598,223 @@ mod tests {
         let v = pairing_view(None, Some(&c), false, false, now);
         assert_eq!(v.stage, PairingStage::Code);
         assert!(!v.offer_qr);
+    }
+}
+
+/// The whole window, on an `App` that started no host and asked the system nothing.
+#[cfg(all(test, windows))]
+mod window_tests {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    use super::*;
+    use crate::host::SharedFile;
+    use crate::update_check::fake;
+
+    const MIN_SIZE: [f32; 2] = [420.0, 360.0];
+
+    fn app(dir: &std::path::Path, updater: Updater) -> App {
+        let settings = Settings {
+            setup_done: true,
+            ..Settings::default()
+        };
+        App {
+            host: Host::new(Arc::new(|_| {})),
+            form: Form::new(settings, dir.to_path_buf(), Vec::new(), Vec::new()),
+            last_code: None,
+            restart: false,
+            confirm_unpair: false,
+            service: crate::service_watch::Watcher::fake(None),
+            first_run: FirstRun::new(),
+            first_pairing: false,
+            first_hint: false,
+            upnp: upnp::mapper(|| {}),
+            hide_in_frames: None,
+            updater,
+            update_clicked: false,
+            updated_to: None,
+            tray_update: None,
+            tray_service_label: false,
+        }
+    }
+
+    fn window(app: App) -> Harness<'static, App> {
+        Harness::builder()
+            .with_size(MIN_SIZE)
+            .with_max_steps(60)
+            .build_state(settings_ui::window, app)
+    }
+
+    fn click(harness: &mut Harness<'static, App>, label: &str) {
+        harness.get_by_label(label).scroll_to_me();
+        harness.run();
+        harness.get_by_label(label).click();
+        harness.run();
+    }
+
+    #[test]
+    fn an_update_is_installed_in_three_clicks_and_only_by_the_third() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, downloads) = fake::source(Some(fake::release()));
+        let updater = Updater::with_source(dir.path(), || {}, source);
+        let mut h = window(app(dir.path(), updater));
+
+        click(&mut h, "System");
+        click(&mut h, "Check for updates");
+        downloads
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .send(Ok(()))
+            .unwrap();
+        fake::wait(&h.state().updater, |s| {
+            matches!(s, update_check::State::Ready(..))
+        });
+        h.run();
+        assert!(matches!(
+            h.state().updater.state(),
+            update_check::State::Ready(..)
+        ));
+        click(&mut h, "Install now");
+        // The press reached the installer step, which refuses a file that isn't there.
+        let state = h.state().updater.state();
+        assert!(
+            matches!(&state, update_check::State::Failed(e) if e.contains("installer")),
+            "{state:?}"
+        );
+    }
+
+    fn button(h: &Harness<'static, App>, label: &str) -> egui::Rect {
+        h.get_by_label(label).rect()
+    }
+
+    fn pointer(h: &mut Harness<'static, App>, pos: egui::Pos2, pressed: bool) {
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+
+    /// The download finishing as Cancel is pressed must not turn the press into an install.
+    #[test]
+    fn a_press_meant_for_cancel_never_installs() {
+        let release = fake::release;
+        let downloading = || update_check::State::Downloading(release(), 1_000_000);
+        for (size, tab) in [MIN_SIZE, [560.0, 640.0]]
+            .into_iter()
+            .flat_map(|size| [(size, Tab::Home), (size, Tab::System)])
+        {
+            for held in [true, false] {
+                let what = format!("{size:?} {tab:?} held: {held}");
+                let dir = tempfile::tempdir().unwrap();
+                let updater = Updater::new(dir.path(), || {});
+                let mut a = app(dir.path(), updater);
+                a.form.tab = tab;
+                a.updater.set(downloading());
+                let mut h = window(a);
+                h.set_size(size.into());
+                h.run();
+                h.get_by_label("Cancel").scroll_to_me();
+                h.run();
+                let cancel = button(&h, "Cancel");
+                let pos = cancel.center();
+                h.input_mut().events.push(egui::Event::PointerMoved(pos));
+                h.step();
+                let ready = update_check::State::Ready(release(), "setup.exe".into());
+                if held {
+                    pointer(&mut h, pos, true);
+                    h.step();
+                    h.state().updater.set(ready);
+                    h.step();
+                    h.step();
+                } else {
+                    h.state().updater.set(ready);
+                    pointer(&mut h, pos, true);
+                }
+                pointer(&mut h, pos, false);
+                h.run();
+                // An install would have failed on the missing file.
+                let state = h.state().updater.state();
+                assert!(
+                    matches!(state, update_check::State::Ready(..)),
+                    "{what}: {state:?}"
+                );
+                let install = button(&h, "Install now");
+                assert!(
+                    !install.intersects(cancel),
+                    "{what}: {install:?} {cancel:?}"
+                );
+            }
+        }
+    }
+
+    fn check_width(h: &Harness<'static, App>, what: &str) {
+        for node in h.root().children_recursive() {
+            if node.accesskit_node().bounding_box().is_some() {
+                let r = node.rect();
+                assert!(
+                    r.min.x >= 0.0 && r.max.x <= MIN_SIZE[0],
+                    "{what}: {r:?} {node:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn home_updates_and_service_controls_fit_the_minimum_width() {
+        let dir = tempfile::tempdir().unwrap();
+        let updater = Updater::new(dir.path(), || {});
+        let mut a = app(dir.path(), updater);
+        a.host.fake_thread();
+        {
+            let mut s = a.host.state();
+            s.status = Status::Running {
+                port: 8443,
+                ips: vec!["192.168.100.200".parse().unwrap()],
+                fingerprint: vec!["AB"; 32].join(":"),
+                self_signed: true,
+                web_root: None,
+            };
+            s.pairing_until = Some(Instant::now() + Duration::from_secs(100));
+            s.pairing_link = Some("abcdefghijklmnopqrstuvwxyz012345".into());
+            s.code = Some(PairingCode {
+                code: "482913".into(),
+                device_name: "A phone with a rather long name".into(),
+                expires: Instant::now() + Duration::from_secs(50),
+            });
+            s.connected = Some("A phone with a rather long name".into());
+            s.shared = vec![SharedFile {
+                id: ws_host::serve::FileId(1),
+                name: "a file with a very long name that cannot fit on one line.zip".into(),
+                size: 48_000_000,
+                status: FileStatus::Offered,
+            }];
+        }
+        a.updated_to = Some("9.0.0".into());
+        let mut h = window(a);
+        check_width(&h, "home");
+        for state in [
+            update_check::State::Available(fake::release()),
+            update_check::State::Downloading(fake::release(), 1_000_000),
+            update_check::State::Ready(fake::release(), "setup.exe".into()),
+            update_check::State::Failed("could not reach GitHub: connection timed out".into()),
+        ] {
+            h.state_mut().update_clicked = true;
+            h.state().updater.set(state);
+            for tab in [Tab::Home, Tab::System] {
+                h.state_mut().form.tab = tab;
+                h.run();
+                check_width(&h, tab.title());
+            }
+        }
+        for installed in [Some(true), Some(false)] {
+            h.state_mut().service = crate::service_watch::Watcher::fake(installed);
+            for tab in [Tab::Home, Tab::System] {
+                h.state_mut().form.tab = tab;
+                h.run();
+                check_width(&h, tab.title());
+            }
+        }
     }
 }

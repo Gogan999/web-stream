@@ -152,6 +152,9 @@ enum Report {
         bwe: Option<u64>,
         bytes_tx: u64,
         trouble: [u32; 5],
+        /// Absent from an older service, which never sends audio twice.
+        #[serde(default)]
+        redundant_audio: bool,
     },
 }
 
@@ -657,6 +660,7 @@ fn report(ev: TransportEvent) -> (Report, Vec<u8>) {
                 s.trouble.send_drops,
                 s.trouble.recovered,
             ],
+            redundant_audio: s.redundant_audio,
         },
     };
     (report, Vec::new())
@@ -702,6 +706,7 @@ fn event(report: Report, payload: Vec<u8>) -> Option<TransportEvent> {
             bwe,
             bytes_tx,
             trouble,
+            redundant_audio,
         } => TransportEvent::Stats(TransportStats {
             rtt: rtt_us.map(Duration::from_micros),
             egress_loss,
@@ -714,6 +719,7 @@ fn event(report: Report, payload: Vec<u8>) -> Option<TransportEvent> {
                 send_drops: trouble[3],
                 recovered: trouble[4],
             },
+            redundant_audio,
         }),
     })
 }
@@ -922,6 +928,17 @@ mod tests {
     }
 
     #[test]
+    fn stats_from_an_older_service_mean_audio_goes_once() {
+        let old = r#"{"Stats":{"rtt_us":null,"egress_loss":0.1,"bwe":9000000,"bytes_tx":7,"trouble":[0,0,0,0,0]}}"#;
+        let report: Report = serde_json::from_str(old).unwrap();
+        let Some(TransportEvent::Stats(stats)) = event(report, Vec::new()) else {
+            panic!("not Stats");
+        };
+        assert!(!stats.redundant_audio);
+        assert_eq!(stats.bytes_tx, 7);
+    }
+
+    #[test]
     fn the_encode_start_crosses_the_bridge() {
         let up = Up::Video {
             lane: 0,
@@ -1126,6 +1143,7 @@ mod tests {
                 send_drops: 4,
                 recovered: 5,
             },
+            redundant_audio: true,
         };
         let events = [
             TransportEvent::Connected,

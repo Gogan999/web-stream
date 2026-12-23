@@ -63,7 +63,7 @@ export class CursorView {
   // `shift`: () => { x, y } added to the host's positions.
   constructor({ video, overlay, displaySize, onPlace = null, shift = null }) {
     this.video = video;
-    this.overlay = overlay; // an <img> over the video
+    this.overlay = overlay;
     this.displaySize = displaySize;
     this.shift = shift;
     this.onPlace = onPlace;

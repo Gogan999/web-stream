@@ -1,0 +1,67 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>web-stream static source</title>
+<style>html,body{margin:0;background:#000;overflow:hidden;cursor:none}canvas{display:block}</style>
+<canvas id="c"></canvas>
+<script src="../lib/stamp.js"></script>
+<script>
+// A still picture for the resource harness (resources.mjs), the "connected, static desktop" state:
+// fill a display with this page (full screen) and nothing on it changes, so every frame the host
+// sends is an idle repeat. It is drawn once, and again only when the window is resized (going full
+// screen); there is no animation, no timer and no requestAnimationFrame loop, because any of them
+// would make the desktop change and the host encode real frames.
+//
+// What it draws, so the encoder has a realistic still image to code (its keyframe size and repeat
+// cost depend on the content): smooth gradients like a photo or wallpaper, a deterministic speckle
+// (a fixed seed, so every run codes the same picture), and blocks of text like a document. The
+// stamp (lib/stamp.js) sits in the top two cell rows, as in source.html, with a fixed time and
+// frame 0: the client's probe needs readable frames to see the stream start, and the stamp says
+// which display it is. ?display=N is what the stamp says.
+const display = Number(new URLSearchParams(location.search).get('display') || 0);
+const c = document.getElementById('c');
+const g = c.getContext('2d', { alpha: false });
+
+function draw() {
+  const w = (c.width = innerWidth), h = (c.height = innerHeight);
+  const cell = Math.floor(w / wsStamp.COLS);
+  // Wallpaper: a diagonal gradient and a few soft radial highlights.
+  const bg = g.createLinearGradient(0, 0, w, h);
+  bg.addColorStop(0, '#1d3557'); bg.addColorStop(0.45, '#457b9d'); bg.addColorStop(0.75, '#a8dadc'); bg.addColorStop(1, '#f1faee');
+  g.fillStyle = bg; g.fillRect(0, 0, w, h);
+  for (const [fx, fy, fr, color] of [[0.2, 0.7, 0.35, '#e6394680'], [0.7, 0.3, 0.3, '#ffb70380'], [0.85, 0.8, 0.25, '#2a9d8f80']]) {
+    const r = g.createRadialGradient(fx * w, fy * h, 0, fx * w, fy * h, fr * Math.max(w, h));
+    r.addColorStop(0, color); r.addColorStop(1, '#00000000');
+    g.fillStyle = r; g.fillRect(0, 0, w, h);
+  }
+  // Speckle, like photo grain, from a fixed-seed generator so the picture is the same every run.
+  let seed = 12345;
+  const rand = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
+  for (let i = 0; i < 30000; i++) {
+    g.fillStyle = `rgba(${(rand() * 255) | 0},${(rand() * 255) | 0},${(rand() * 255) | 0},0.25)`;
+    g.fillRect(rand() * w, rand() * h, 1 + rand() * 2, 1 + rand() * 2);
+  }
+  // A document-like panel of text.
+  const px = Math.round(w * 0.08), py = Math.round(h * 0.15), pw = Math.round(w * 0.45), ph = Math.round(h * 0.7);
+  g.fillStyle = '#fdfdfd'; g.fillRect(px, py, pw, ph);
+  g.fillStyle = '#111';
+  g.font = `bold ${Math.round(h / 30)}px sans-serif`;
+  g.fillText('web-stream static source', px + 30, py + h / 18);
+  g.font = `${Math.round(h / 60)}px serif`;
+  const words = 'the host repeats an unchanged frame so a lost packet is repaired without a keyframe and this page never changes'.split(' ');
+  for (let line = 0, y = py + h / 9; y < py + ph - 20; line++, y += h / 45) {
+    let text = '';
+    for (let k = 0; k < 14; k++) text += words[(line * 5 + k * 3) % words.length] + ' ';
+    g.fillText(text, px + 30, y);
+  }
+  // The stamp, one square cell per bit, over a black band: time and frame never change.
+  g.fillStyle = '#000'; g.fillRect(0, 0, w, 2 * cell);
+  wsStamp.words({ time: 0, display, frame: 0 }).forEach((word, r) => {
+    for (let col = 0; col < wsStamp.COLS; col++) {
+      g.fillStyle = (word >>> (31 - col)) & 1 ? '#ebebeb' : '#101010';
+      g.fillRect(col * cell, r * cell, cell, cell);
+    }
+  });
+}
+addEventListener('resize', draw);
+draw();
+</script>

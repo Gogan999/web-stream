@@ -22,6 +22,13 @@
 //! (CSP, `Cache-Control: no-store` and the rest) are added by the router's layers around this, on
 //! `304`s as well.
 //!
+//! Because of that `no-store`, browsers keep no copy to revalidate and never send
+//! `If-None-Match`, and the service worker (`web/sw.js`) fetches plainly too. So today the `304`
+//! path is reached only by a client that sends `If-None-Match` itself, and the whole saving on a
+//! page load comes from gzip. The ETags cost one hash per file, once, and are ready for when the
+//! client's cache policy changes (`no-cache` would make browsers revalidate), which is a separate
+//! decision because it lets client files sit in the browser's disk cache.
+//!
 //! Measurement switch (GOAL-50, G-D14): `WS_G50_GZIP=old`, read once per process, restores the
 //! previous behaviour exactly: identity bodies, no ETag, `ServeDir` for `--web-root`. With
 //! `WS_DIAG` on, every web-client response logs a `web_req` line (bytes on the wire, encoding,

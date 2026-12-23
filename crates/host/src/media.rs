@@ -1474,10 +1474,9 @@ impl Media {
 
     /// The current bandwidth estimate, or what a new connection starts from.
     fn estimate_bps(&self) -> u64 {
-        let bps = self.last_bwe.unwrap_or_else(|| {
-            self.kept_estimate()
-                .unwrap_or(TransportConfig::default().initial_bitrate_bps)
-        });
+        let bps = self
+            .last_bwe
+            .unwrap_or_else(|| self.kept_estimate().unwrap_or_else(new_link_bps));
         opening_estimate(bps, self.opening)
     }
 
@@ -2770,6 +2769,12 @@ fn worth_changing(current: u32, target: u32) -> bool {
 
 fn follow_redundancy(flag: &AtomicBool, stats: &TransportStats) {
     flag.store(stats.redundant_audio, Ordering::Relaxed);
+}
+
+/// What the transport's estimate starts from without a kept one; `WS_G50_START_KBPS` replaces it on
+/// both sides ([`ws_transport::start_bps`]).
+fn new_link_bps() -> u64 {
+    ws_transport::start_bps(TransportConfig::default().initial_bitrate_bps)
 }
 
 /// The estimate to encode for: no more than [`OPENING_BPS`] while the connection is `opening`.

@@ -1,4 +1,11 @@
 //! WebRTC transport between the host and the browser.
+//!
+//! Measurement switch (GOAL-50, G-D24): `WS_G50_START_KBPS=<n>`, read once per process, sets the
+//! bandwidth estimate a connection starts from when none is kept from the one before, in place of
+//! [`TransportConfig::initial_bitrate_bps`]. A lower start (4 Mb/s was simulated) puts less on a
+//! slow link before the first feedback, but slows the climb on every link, so it is not the default
+//! until measured. Unset changes nothing, and a kept estimate is used either way. The host starts
+//! its encoder from the same figure ([`start_bps`]), so both sides follow the switch.
 
 mod net;
 mod redundancy;
@@ -12,7 +19,7 @@ pub use remote::{Remote, RemoteCmd};
 use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use str0m::net::Protocol;
@@ -39,6 +46,42 @@ const RECOVERY_WAIT: Duration = Duration::from_millis(150);
 pub const ESTIMATE_KEPT_FOR: Duration = Duration::from_secs(60);
 /// It starts a little under it.
 pub const KEPT_ESTIMATE_SHARE: f64 = 0.8;
+/// What `WS_G50_START_KBPS` takes: from a link that barely carries video to the default
+/// [`TransportConfig::max_bitrate_bps`].
+const START_KBPS: std::ops::RangeInclusive<u64> = 100..=50_000;
+
+/// The bandwidth estimate, in bits per second, that a connection starts from when none is kept:
+/// `configured` unless the measurement switch `WS_G50_START_KBPS` replaces it (see the crate docs).
+pub fn start_bps(configured: u64) -> u64 {
+    static SWITCH: OnceLock<Option<u64>> = OnceLock::new();
+    SWITCH
+        .get_or_init(|| {
+            let kbps = start_kbps_from_switch(std::env::var("WS_G50_START_KBPS").ok().as_deref());
+            if let Some(kbps) = kbps {
+                diag!("g50_switch", "name=WS_G50_START_KBPS kbps={kbps}");
+                tracing::info!(kbps, "start bandwidth estimate overridden for measurement");
+            }
+            kbps.map(|kbps| kbps * 1000)
+        })
+        .unwrap_or(configured)
+}
+
+/// The start estimate the switch asks for, in kb/s; `None` when it is unset, or not a number in
+/// [`START_KBPS`], which is ignored with a warning.
+fn start_kbps_from_switch(value: Option<&str>) -> Option<u64> {
+    let value = value?;
+    match value.trim().parse::<u64>() {
+        Ok(kbps) if START_KBPS.contains(&kbps) => Some(kbps),
+        Ok(_) => {
+            tracing::warn!(value, "WS_G50_START_KBPS out of range; ignored");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(value, "WS_G50_START_KBPS is not a number; ignored");
+            None
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct TransportConfig {
@@ -1108,7 +1151,7 @@ impl Driver {
             Some((bps, at)) if now.saturating_duration_since(at) < ESTIMATE_KEPT_FOR => {
                 ((bps as f64 * KEPT_ESTIMATE_SHARE) as u64).min(self.config.max_bitrate_bps)
             }
-            _ => self.config.initial_bitrate_bps,
+            _ => start_bps(self.config.initial_bitrate_bps),
         }
     }
 
@@ -1196,6 +1239,21 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_start_estimate_switch_takes_only_a_sensible_rate() {
+        assert_eq!(start_kbps_from_switch(None), None);
+        assert_eq!(start_kbps_from_switch(Some("4000")), Some(4_000));
+        assert_eq!(start_kbps_from_switch(Some(" 2000 ")), Some(2_000));
+        // The ends of the range are in.
+        assert_eq!(start_kbps_from_switch(Some("100")), Some(100));
+        assert_eq!(start_kbps_from_switch(Some("50000")), Some(50_000));
+        for value in [
+            "", "0", "99", "50001", "-1", "4000.5", "4M", "NaN", "old", "4000000",
+        ] {
+            assert_eq!(start_kbps_from_switch(Some(value)), None, "{value:?}");
+        }
+    }
 
     #[test]
     fn first_send_is_once_per_lane_per_connection() {

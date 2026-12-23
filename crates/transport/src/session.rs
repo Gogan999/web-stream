@@ -27,6 +27,12 @@ const KEYFRAME_DRAIN_MAX: Duration = Duration::from_millis(250);
 const TIMER_SLACK: Duration = Duration::from_millis(1);
 /// The longest Opus frame str0m keeps whole under RED.
 const MAX_RED_PRIMARY: usize = 1119;
+/// An Opus packet this long or shorter is a DTX packet: the encoder left the frame out (see
+/// `ws_audio::encode`).
+const DTX_PACKET_MAX: usize = 2;
+/// DTX packets in a row that may go out under RED; the ones after them go out as plain Opus. The
+/// encoder starts each DTX run with one more than this, so every run ends with a plain one.
+const DTX_UNDER_RED: u32 = 2;
 /// Most timeouts [`Session::poll`] runs early before it returns.
 const MAX_EARLY_TIMEOUTS: usize = 256;
 /// When the file channel drains below this, [`TransportEvent::ChannelLow`].
@@ -71,6 +77,9 @@ pub struct Session {
     red_negotiated: bool,
     /// Overrides [`Redundancy`], for tests and measurements.
     pub force_redundancy: Option<bool>,
+    dtx_run: DtxRun,
+    /// RTP packets of all streams, resends and probes included, sent since the last stats report.
+    rtp_sent: u64,
     channels: HashMap<ChannelId, &'static str>,
     /// Media can flow: DTLS is up and ICE is not disconnected.
     connected: bool,
@@ -151,6 +160,8 @@ impl Session {
             redundancy: Redundancy::default(),
             red_negotiated: false,
             force_redundancy: None,
+            dtx_run: DtxRun::default(),
+            rtp_sent: 0,
             channels: chans,
             connected: false,
             dtls_up: false,
@@ -393,7 +404,10 @@ impl Session {
         // second copy itself when the two do not fit together.
         // The switch applies when str0m payloads the frame, so this relies on the driver draining
         // after every write: two frames queued together would both get the later setting.
-        let wrap = self.redundant_audio() && packet.data.len() <= MAX_RED_PRIMARY;
+        // The later packets of a DTX run go out once too, which makes str0m forget the packet before
+        // them; see [`DtxRun`].
+        let repeatable = self.dtx_run.allows_red(packet.data.len());
+        let wrap = self.redundant_audio() && repeatable && packet.data.len() <= MAX_RED_PRIMARY;
         self.rtc.direct_api().set_red_send(self.audio, wrap);
         let Some(writer) = self.rtc.writer(self.audio) else {
             return false;
@@ -408,10 +422,9 @@ impl Session {
         // From the packet's own capture time, so across an Opus DTX gap (no packets for up to
         // 400 ms of silence) the RTP timestamp jumps by the samples left out while the sequence
         // numbers str0m assigns stay consecutive: RFC 7587's DTX, which the browser plays as
-        // comfort noise rather than loss. Under RED str0m copies the packet written before this
-        // one, so after a gap the copy is the gap's last packet (often the 1-byte DTX one), and
-        // it leaves the copy out when the gap is too long for RED's 14-bit offset (over about
-        // 341 ms); `tests/audio_dtx.rs` holds both.
+        // comfort noise rather than loss. Under RED str0m adds a copy of the packet written before
+        // this one, but not to the first packet after a DTX gap ([`DtxRun`]), nor when the offset
+        // does not fit RED's 14 bits (over about 341 ms); `tests/audio_dtx.rs` holds both.
         let rtp_time =
             MediaTime::from_micros(packet.capture_time).rebase(Frequency::FORTY_EIGHT_KHZ);
         let age = Duration::from_micros(ws_proto::mono_now().saturating_sub(packet.capture_time));
@@ -463,12 +476,15 @@ impl Session {
                         return t;
                     }
                 }
-                Ok(Output::Transmit(t)) => out(Step::Transmit {
-                    proto: t.proto,
-                    source: t.source,
-                    destination: t.destination,
-                    data: &t.contents,
-                }),
+                Ok(Output::Transmit(t)) => {
+                    self.rtp_sent += u64::from(is_rtp(&t.contents));
+                    out(Step::Transmit {
+                        proto: t.proto,
+                        source: t.source,
+                        destination: t.destination,
+                        data: &t.contents,
+                    });
+                }
                 Ok(Output::Event(e)) => {
                     if let Some(ev) = self.translate(e) {
                         out(Step::Event(ev));
@@ -591,7 +607,10 @@ impl Session {
             Event::PeerStats(s) => {
                 let bwe = s.bwe_tx.map(|b| b.as_u64());
                 let was = self.redundant_audio();
-                self.redundancy.update(s.egress_loss_fraction);
+                // Counted here rather than taken from str0m's per-stream totals: those arrive after
+                // this event, so they would be a second behind the loss they belong to.
+                let sent = std::mem::take(&mut self.rtp_sent);
+                self.redundancy.update(s.egress_loss_fraction, sent);
                 let on = self.note_redundancy(was, "report", s.egress_loss_fraction, None);
                 TransportEvent::Stats(TransportStats {
                     rtt: s.rtt,
@@ -629,6 +648,40 @@ impl Session {
 
     fn label(&self, id: ChannelId) -> Option<&'static str> {
         self.channels.get(&id).copied()
+    }
+}
+
+/// Whether a datagram str0m hands over to send is RTP, rather than RTCP, DTLS or STUN on the same
+/// port. RFC 7983 tells RTP and RTCP from the rest by the first byte, RFC 5761 the two apart by the
+/// second; neither is encrypted.
+fn is_rtp(datagram: &[u8]) -> bool {
+    matches!(datagram, [first, second, ..] if first >> 6 == 2 && !(192..=223).contains(second))
+}
+
+/// The Opus DTX packets handed over in a row, which decides whether the next one may go out under
+/// RED (GOAL-50 G-D22).
+///
+/// str0m puts the packet written just before into each RED packet. After a DTX gap that would be the
+/// gap's last DTX packet, up to 400 ms old, and the browser's NetEq takes the copy as the sender
+/// going quiet again just as sound returns: it restarts its comfort noise and holds the sound some
+/// 30 ms longer. str0m 0.24.1 drops its RED history when a packet goes out with RED switched off
+/// (`Media::do_payload` in its `media/mod.rs`), so sending the end of each run as plain Opus leaves
+/// the first packet after the gap with nothing to repeat. The first two still go out under RED: they
+/// carry a second copy of the last coded frame and of the first DTX packet, which a lossy link may
+/// need. When sound cuts a run short before its third packet there was no gap, so the copy it gets
+/// is the frame right before it and not stale.
+#[derive(Debug, Default)]
+struct DtxRun(u32);
+
+impl DtxRun {
+    /// Takes the next packet's length; returns whether it may go out under RED.
+    fn allows_red(&mut self, len: usize) -> bool {
+        self.0 = if len <= DTX_PACKET_MAX {
+            self.0.saturating_add(1)
+        } else {
+            0
+        };
+        self.0 <= DTX_UNDER_RED
     }
 }
 
@@ -731,6 +784,23 @@ mod tests {
     }
 
     #[test]
+    fn the_third_dtx_packet_in_a_row_and_later_ones_stay_out_of_red() {
+        let mut run = DtxRun::default();
+        // Sound, a DTX run, its refresh frame (3 bytes in silence) and the run after it, sound.
+        let lens = [240, 240, 1, 1, 1, 1, 3, 1, 1, 1, 240, 2, 1, 240];
+        let red = lens.map(|len| run.allows_red(len));
+        assert_eq!(
+            red,
+            [
+                true, true, true, true, false, false, true, true, true, false, true, true, true,
+                true
+            ]
+        );
+        // The encoder sends just enough of them for the last to be plain.
+        assert_eq!(DTX_UNDER_RED + 1, ws_audio::encode::DTX_LEAD);
+    }
+
+    #[test]
     fn loss_doubles_the_audio_only_for_a_receiver_that_takes_red() {
         for takes_red in [true, false] {
             let now = Instant::now();
@@ -748,33 +818,35 @@ mod tests {
             session.accept_answer(&answer.to_sdp_string()).unwrap();
             assert!(!session.redundant_audio(), "nothing lost yet");
             for _ in 0..20 {
-                session.redundancy.update(Some(0.2));
+                session.redundancy.update(Some(0.2), 1000);
             }
             assert_eq!(session.redundant_audio(), takes_red);
         }
     }
 
-    #[test]
-    fn the_receivers_audio_loss_count_reaches_the_gate() {
-        let audio_stats = |mid, lost: Option<u64>| {
-            Event::MediaEgressStats(str0m::stats::MediaEgressStats {
-                mid,
-                rid: None,
-                bytes: 1000,
-                packets: 100,
-                firs: 0,
-                plis: 0,
-                nacks: 0,
-                rtt: None,
-                loss: None,
-                timestamp: Instant::now(),
-                remote: lost.map(|packets_lost| str0m::stats::RemoteIngressStats {
-                    jitter: 0,
-                    maximum_sequence_number: 100.into(),
-                    packets_lost,
-                }),
-            })
-        };
+    /// The audio stats str0m reports when the receiver has counted `lost` audio packets as lost.
+    fn audio_stats(mid: Mid, lost: Option<u64>) -> Event {
+        Event::MediaEgressStats(str0m::stats::MediaEgressStats {
+            mid,
+            rid: None,
+            bytes: 1000,
+            packets: 100,
+            firs: 0,
+            plis: 0,
+            nacks: 0,
+            rtt: None,
+            loss: None,
+            timestamp: Instant::now(),
+            remote: lost.map(|packets_lost| str0m::stats::RemoteIngressStats {
+                jitter: 0,
+                maximum_sequence_number: 100.into(),
+                packets_lost,
+            }),
+        })
+    }
+
+    /// A session whose receiver takes RED, with the shipped redundancy gate.
+    fn session_with_red() -> Session {
         let now = Instant::now();
         let address = "127.0.0.1:9".parse().unwrap();
         let candidate = Candidate::host(address, "udp").unwrap();
@@ -789,6 +861,12 @@ mod tests {
         let answer = peer.sdp_api().accept_offer(offer).unwrap();
         session.accept_answer(&answer.to_sdp_string()).unwrap();
         session.redundancy = Redundancy::shipped();
+        session
+    }
+
+    #[test]
+    fn the_receivers_audio_loss_count_reaches_the_gate() {
+        let mut session = session_with_red();
         let audio = session.audio;
         assert!(session.translate(audio_stats(audio, None)).is_none());
         assert!(session.translate(audio_stats(audio, Some(0))).is_none());
@@ -802,6 +880,48 @@ mod tests {
             session.redundant_audio(),
             "audio loss while the session settles"
         );
+    }
+
+    #[test]
+    fn the_packets_sent_since_the_last_report_reach_the_gate() {
+        let mut session = session_with_red();
+        session.translate(audio_stats(session.audio, Some(1)));
+        let mut report = |sent: u64| {
+            session.rtp_sent = sent;
+            session.translate(Event::PeerStats(str0m::stats::PeerStats {
+                peer_bytes_rx: 0,
+                peer_bytes_tx: 0,
+                bytes_rx: 0,
+                bytes_tx: 0,
+                timestamp: Instant::now(),
+                bwe_tx: None,
+                egress_loss_fraction: Some(0.0),
+                ingress_loss_fraction: None,
+                rtt: None,
+                selected_candidate_pair: None,
+            }));
+            assert_eq!(session.rtp_sent, 0, "counted from this report on");
+            session.redundant_audio()
+        };
+        // Settling, then loss-free reports with too few packets to count, then ones that do.
+        for sent in [1000; 8].into_iter().chain([20; 10]).chain([1000; 4]) {
+            assert!(report(sent));
+        }
+        assert!(!report(1000));
+    }
+
+    #[test]
+    fn only_rtp_counts_as_a_packet_sent() {
+        // Video, Opus, and RED with the marker bit.
+        for payload_type in [96, 0x80 | 96, 111, 63, 0x80 | 63] {
+            assert!(is_rtp(&[0x90, payload_type, 0, 1]), "{payload_type}");
+        }
+        // RTCP sender and receiver reports and transport feedback, then STUN and DTLS.
+        for datagram in [[0x80, 200], [0x81, 201], [0x8f, 205], [0, 1], [22, 254]] {
+            assert!(!is_rtp(&datagram), "{datagram:?}");
+        }
+        assert!(!is_rtp(&[]));
+        assert!(!is_rtp(&[0x80]));
     }
 
     #[test]

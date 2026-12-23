@@ -469,6 +469,7 @@ impl Session {
         if invalidated {
             self.recovers_from = Some(self.recovers_from.map_or(from, |r| r.min(from)));
             self.intra_next |= next - from >= u64::from(DPB_FRAMES);
+            self.sched.loss_reported();
         } else {
             self.sched.dropped();
         }

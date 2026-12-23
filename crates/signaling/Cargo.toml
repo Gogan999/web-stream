@@ -8,8 +8,10 @@ license.workspace = true
 
 [dependencies]
 ws-proto.workspace = true
+ws-diag.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
+flate2 = "1.1"
 getrandom = "0.3"
 hmac = "0.12"
 rcgen = "0.14"

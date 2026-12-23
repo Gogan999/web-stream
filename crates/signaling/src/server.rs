@@ -16,6 +16,7 @@ use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::timeout::TimeoutLayer;
 
+use crate::assets::{self, EmbeddedAssets, Mode, RootAssets};
 use crate::config::SignalingConfig;
 use crate::pairing::{CODE_TTL, ConfirmError, DEFAULT_WINDOW, Pairing, StartError};
 use crate::store::DeviceStore;
@@ -328,6 +329,11 @@ impl SignalingServer {
 }
 
 fn router(shared: Arc<Shared>, extra: Option<Router>) -> Router {
+    router_with(shared, extra, Mode::from_env())
+}
+
+/// [`router`] with the web client served as `mode` says (see [`crate::assets`]).
+fn router_with(shared: Arc<Shared>, extra: Option<Router>, mode: Mode) -> Router {
     let api = Router::new()
         .route("/api/session", get(session_status))
         .route("/api/pair/start", post(pair_start))
@@ -345,13 +351,28 @@ fn router(shared: Arc<Shared>, extra: Option<Router>) -> Router {
     };
 
     let embedded = shared.config.embedded_web;
-    let app = match &shared.config.web_root {
-        Some(root) => api.fallback_service(ServeDir::new(root)),
-        None if !embedded.is_empty() => {
+    let app = match (&shared.config.web_root, mode) {
+        (Some(root), Mode::Old) => api.fallback_service(ServeDir::new(root)),
+        (Some(root), Mode::Gzip) => {
+            let files = Arc::new(RootAssets::new(root.clone()));
+            api.fallback_service(Router::new().fallback_service(ServeDir::new(root)).layer(
+                axum::middleware::from_fn_with_state(files, assets::root_asset),
+            ))
+        }
+        (None, Mode::Old) if !embedded.is_empty() => {
             api.fallback(move |uri: axum::http::Uri| async move { embedded_file(embedded, &uri) })
         }
-        None => api.fallback(|| async { Html(PLACEHOLDER) }),
+        (None, Mode::Gzip) if !embedded.is_empty() => {
+            let files = Arc::new(EmbeddedAssets::new(embedded));
+            api.fallback(move |req: Request| async move { files.serve(req).await })
+        }
+        (None, _) => api.fallback(|| async { Html(PLACEHOLDER) }),
     };
+
+    // What each web-client response puts on the wire, in both modes (with WS_DIAG only).
+    let app = app.layer(axum::middleware::from_fn(move |req, next| {
+        assets::log_request(mode, req, next)
+    }));
 
     app.layer(axum::middleware::from_fn(no_cross_site_autoconnect))
         .layer(SetResponseHeaderLayer::overriding(
@@ -417,14 +438,7 @@ fn embedded_file(
     let Some((name, body)) = files.iter().find(|(name, _)| *name == path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let mime = match name.rsplit('.').next() {
-        Some("html") => "text/html; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("js") => "text/javascript; charset=utf-8",
-        Some("webmanifest") => "application/manifest+json",
-        Some("png") => "image/png",
-        _ => "application/octet-stream",
-    };
+    let mime = assets::content_type(name).unwrap_or("application/octet-stream");
     ([(header::CONTENT_TYPE, mime)], *body).into_response()
 }
 
@@ -1015,6 +1029,65 @@ mod tests {
         let r = embedded_file(FILES, &"/icons/icon-192.png".parse().unwrap());
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(r.headers()[header::CONTENT_TYPE], "image/png");
+    }
+
+    /// A GET with `Accept-Encoding: gzip`: (status, lower-cased head, body).
+    async fn get_gzip(router: Router, path: &str, inm: Option<&str>) -> (u16, String, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAccept-Encoding: gzip\r\n"
+        );
+        if let Some(tag) = inm {
+            req += &format!("If-None-Match: {tag}\r\n");
+        }
+        req += "\r\n";
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8(raw[..split].to_vec())
+            .unwrap()
+            .to_lowercase();
+        (
+            head[9..12].parse().unwrap(),
+            head,
+            raw[split + 4..].to_vec(),
+        )
+    }
+
+    const PAGE: &[u8] = b"<!doctype html><p>hello hello hello hello hello hello hello hello</p>";
+
+    /// `WS_G50_GZIP=old` serves exactly as before: identity, no ETag, no Vary, so no `304`.
+    #[tokio::test]
+    async fn old_mode_serves_identity_without_etags() {
+        let data = tempfile::tempdir().unwrap();
+        let web = tempfile::tempdir().unwrap();
+        std::fs::write(web.path().join("index.html"), PAGE).unwrap();
+        let mut config =
+            SignalingConfig::new("127.0.0.1:0".parse().unwrap(), data.path().to_path_buf());
+        config.embedded_web = &[("index.html", PAGE)];
+        let (server, _events) = SignalingServer::new(config.clone()).unwrap();
+        config.web_root = Some(web.path().to_path_buf());
+        let (rooted, _events) = SignalingServer::new(config).unwrap();
+        for shared in [server.shared, rooted.shared] {
+            for (mode, gzip) in [(Mode::Old, false), (Mode::Gzip, true)] {
+                let router = router_with(shared.clone(), None, mode);
+                let (status, head, body) = get_gzip(router.clone(), "/", None).await;
+                assert_eq!(status, 200);
+                assert_eq!(head.contains("content-encoding: gzip"), gzip, "{head}");
+                assert_eq!(head.contains("etag:"), gzip, "{head}");
+                assert_eq!(head.contains("vary: accept-encoding"), gzip, "{head}");
+                assert!(head.contains("content-security-policy"));
+                assert!(head.contains("cache-control: no-store"));
+                assert_eq!(body == PAGE, !gzip);
+                let (status, ..) = get_gzip(router, "/", Some("*")).await;
+                assert_eq!(status, if gzip { 304 } else { 200 });
+            }
+        }
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! one-time code, and carries WebRTC signaling over a WebSocket.
 
 mod acl;
+mod assets;
 pub mod config;
 mod listen;
 mod pairing;

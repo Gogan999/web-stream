@@ -52,8 +52,11 @@
 //!
 //! Doubling straight after motion would count as a freeze in the browser (G-D16). Chrome's
 //! `freezeCount` comes from libwebrtc's `VideoQualityObserver`: a frame is a freeze when its
-//! inter-frame delay is at least `max(3 x mean, mean + 150 ms)`, the mean taken over the 30 delays
-//! before it. After 60 fps motion that mean is ~17 ms, so a 200 ms gap is a freeze, and so is
+//! inter-frame delay is at least `max(3 x mean, mean + 150 ms)`, the mean taken over the recent
+//! delays. libwebrtc's mean includes the current delay; the cap and its test use the stricter
+//! form, the mean of the 30 delays before it (G-D20): a long current delay only raises
+//! libwebrtc's mean and so its threshold, so a gap under the stricter threshold is under Chrome's
+//! too. After 60 fps motion that mean is ~17 ms, so a 200 ms gap is a freeze, and so is
 //! every doubling until the mean catches up. Each idle gap after the first is therefore also
 //! capped at [`FREEZE_MARGIN`] of that threshold, computed over the pacer's own last
 //! [`FREEZE_WINDOW`] encode gaps (what the browser sees, less network jitter): the gaps grow by
@@ -210,6 +213,9 @@ pub(crate) struct Pacer {
     /// idle-repeat cap is computed over.
     gaps: VecDeque<Duration>,
     gaps_sum: Duration,
+    /// The gap before an encode the browser never got, taken out of `gaps` to be added to the
+    /// next one ([`Self::skip_last_gap`]).
+    skipped_gap: Option<Duration>,
     /// When the source last delivered a frame, and the smoothed time between its frames.
     last_source: Option<Instant>,
     source_interval: Option<Duration>,
@@ -229,6 +235,7 @@ impl Pacer {
             last_encode: None,
             gaps: VecDeque::with_capacity(FREEZE_WINDOW),
             gaps_sum: Duration::ZERO,
+            skipped_gap: None,
             last_source: None,
             source_interval: None,
         }
@@ -371,6 +378,22 @@ impl Pacer {
         self.hold != HoldMode::Old
     }
 
+    /// The browser never got the last encode (it was not delivered, or a loss or drop was
+    /// reported): there the gap before it and the gap after it are one inter-frame delay, so
+    /// the freeze cap's history takes the last gap out and adds it to the next one. Which frame
+    /// a late report is about is not known; merging the newest gap keeps the history's span and
+    /// takes one delay out of it, which is what the browser saw. A second report before the next
+    /// encode is taken as being about the same frame and merges nothing more.
+    pub(crate) fn skip_last_gap(&mut self) {
+        if self.skipped_gap.is_some() {
+            return;
+        }
+        if let Some(gap) = self.gaps.pop_back() {
+            self.gaps_sum = self.gaps_sum.saturating_sub(gap);
+            self.skipped_gap = Some(gap);
+        }
+    }
+
     /// A frame went into the encoder at `now`; `idle` if it repeated an unchanged image.
     pub(crate) fn encoded(&mut self, now: Instant, idle: bool) {
         let base = match self.next_due {
@@ -383,7 +406,8 @@ impl Pacer {
                 let oldest = self.gaps.pop_front().unwrap_or_default();
                 self.gaps_sum = self.gaps_sum.saturating_sub(oldest);
             }
-            let gap = now.saturating_duration_since(last);
+            let gap =
+                now.saturating_duration_since(last) + self.skipped_gap.take().unwrap_or_default();
             self.gaps.push_back(gap);
             self.gaps_sum += gap;
         }
@@ -668,6 +692,7 @@ impl Scheduler {
     /// the loss, so on a still desktop the idle repeat must not be backed off.
     pub(crate) fn loss_reported(&mut self) {
         self.pacer.restart_idle_backoff();
+        self.pacer.skip_last_gap();
     }
 
     /// A bitrate cut is waiting that should reach the encoder at once
@@ -742,6 +767,7 @@ impl Scheduler {
     pub(crate) fn dropped(&mut self) {
         self.idr_next = true;
         self.pacer.restart_idle_backoff();
+        self.pacer.skip_last_gap();
     }
 
     /// Records the outcome of `job`.
@@ -774,6 +800,7 @@ impl Scheduler {
         if !delivered {
             self.idr_next = true;
             self.pacer.restart_idle_backoff();
+            self.pacer.skip_last_gap();
         }
     }
 
@@ -1406,6 +1433,10 @@ mod tests {
     /// as G-D16 states it: a frame is a freeze when its inter-frame delay is at least
     /// `max(3 x mean, mean + 150 ms)`, the mean (rounded down to whole ms, as libwebrtc does)
     /// taken over the 30 delays before it, once there are 5. Returns when each freeze ended.
+    ///
+    /// This is the stricter form of the rule (G-D20). libwebrtc adds the current delay to its
+    /// mean before testing it, so a long delay raises its own threshold there; leaving it out
+    /// can only find more freezes, never fewer, so 0 freezes here means 0 in Chrome.
     fn chrome_freezes(rendered: &[f64]) -> Vec<f64> {
         let mut delays = VecDeque::new();
         let mut freezes = Vec::new();
@@ -1583,6 +1614,58 @@ mod tests {
                 .unwrap_or_else(|| panic!("{what}: no repeat in {after:?}"));
             let gap = times[first_idle + 1] - times[first_idle];
             assert_eq!(gap, IDLE_REPEAT, "{what}: {after:?}");
+        }
+    }
+
+    /// The reviewer's minor on G4: a frame the browser never got leaves one longer delay there,
+    /// so the freeze cap's history merges the gaps on either side of it, once per lost frame.
+    #[test]
+    fn a_frame_the_browser_never_got_merges_its_gaps() {
+        type Lose = fn(&mut Scheduler, Instant, EncodeJob);
+        let losses: [(&str, Lose); 3] = [
+            ("undelivered", |s, t, job| s.encoded(t, job, false)),
+            ("loss report", |s, t, job| {
+                s.encoded(t, job, true);
+                s.loss_reported();
+                s.loss_reported();
+            }),
+            ("dropped frame", |s, t, job| {
+                s.encoded(t, job, true);
+                s.dropped();
+                s.dropped();
+            }),
+        ];
+        let gaps =
+            |s: &Scheduler| -> Vec<u128> { s.pacer.gaps.iter().map(Duration::as_millis).collect() };
+        for (what, lose) in losses {
+            let t0 = Instant::now();
+            let mut s = Scheduler::with_modes(60, Modes::DEFAULT);
+            let encode = |s: &mut Scheduler, at: u64, lost: bool| {
+                let t = t0 + Duration::from_millis(at);
+                s.new_image(t);
+                let job = s
+                    .poll(t)
+                    .unwrap_or_else(|| panic!("{what}: frame at {at} ms"));
+                if lost {
+                    lose(s, t, job);
+                } else {
+                    s.encoded(t, job, true);
+                }
+            };
+            encode(&mut s, 0, false);
+            encode(&mut s, 20, false);
+            encode(&mut s, 40, true);
+            assert_eq!(gaps(&s), [20], "{what}: the lost frame's gap is held back");
+            encode(&mut s, 60, false);
+            assert_eq!(gaps(&s), [20, 40], "{what}: and added to the next one");
+            assert_eq!(s.pacer.gaps_sum, Duration::from_millis(60), "{what}");
+            assert_eq!(
+                s.pacer.mean_gap(),
+                Some(Duration::from_millis(30)),
+                "{what}"
+            );
+            encode(&mut s, 80, false);
+            assert_eq!(gaps(&s), [20, 40, 20], "{what}: one merge per lost frame");
         }
     }
 }

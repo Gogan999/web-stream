@@ -481,8 +481,8 @@ export function startGpuSampler(dir) {
 
 // The counter sampler: one PowerShell for a state, printing proc.csv lines. Each loop takes one
 // Get-Counter sample (two raw readings a second apart, for the rates) of every counter of the
-// image's processes and threads, keeps the instances whose "ID Process" is one of ours, and sums
-// thread context switches per owning PID. It asks again each second instead of using -Continuous
+// image's processes and keeps the instances whose "ID Process" is one of ours; every ~10 s it adds
+// the context-switch rate per PID from the threads' raw CIM counters (see the script). It asks again each second instead of using -Continuous
 // because -Continuous expands the wildcards once: threads started later (a session's encoder and
 // sender threads) would be missed, and thread instance names are indexes that shift as threads
 // exit. Numbers are printed in the invariant culture so a decimal comma can't split a column.
@@ -493,30 +493,49 @@ $want = @{}
 foreach ($p in $env:WS_PROC_PIDS.Split(' ')) { if ($p) { $want[[int]$p] = $true } }
 $names = 'ID Process', '% Processor Time', 'Private Bytes', 'Working Set', 'Thread Count', 'Handle Count', 'IO Data Bytes/sec'
 $procPaths = @($names | ForEach-Object { "\Process($image*)\$_" })
-$allPaths = $procPaths + @("\Thread($image/*)\ID Process", "\Thread($image/*)\Context Switches/sec")
-$re = [regex]::new('\\(process|thread)\((.+)\)\\([^\\]+)$', 'IgnoreCase')
+$re = [regex]::new('\\(process)\((.+)\)\\([^\\]+)$', 'IgnoreCase')
 $inv = [Globalization.CultureInfo]::InvariantCulture
+# Context switches come from the threads' raw counters through CIM, every ~10 s, as a rate over
+# the threads present in both readings: a Get-Counter wildcard over \Thread(...) walks every
+# thread on the machine and takes minutes per sample, so it can't run each second.
+function Read-Switches {
+  $out = @{}
+  foreach ($id in $want.Keys) {
+    $rows = Get-CimInstance Win32_PerfRawData_PerfProc_Thread -Filter "IDProcess=$id" -Property Name, ContextSwitchesPersec, Timestamp_Sys100NS
+    $t = @{}; $ts = 0
+    foreach ($r in @($rows)) { $t[$r.Name] = [double]$r.ContextSwitchesPersec; $ts = [double]$r.Timestamp_Sys100NS }
+    if ($ts -gt 0) { $out[$id] = @{ ts = $ts; threads = $t } }
+  }
+  return $out
+}
+$prevSw = Read-Switches
+$lastSw = [DateTime]::UtcNow
 [Console]::Out.WriteLine('time_ms,pid,cpu_pct,private_bytes,working_set,threads,handles,io_bytes_per_s,ctx_switches_per_s')
 [Console]::Out.Flush()
 while ($true) {
-  $set = Get-Counter -Counter $allPaths -SampleInterval 1 -MaxSamples 1
-  # A thread wildcard that matches nothing can fail the whole call: fall back to the processes.
-  if (-not $set) { $set = Get-Counter -Counter $procPaths -SampleInterval 1 -MaxSamples 1 }
+  $set = Get-Counter -Counter $procPaths -SampleInterval 1 -MaxSamples 1
   if (-not $set) { Start-Sleep -Milliseconds 500; continue }
   $ms = ([DateTimeOffset]$set.Timestamp).ToUnixTimeMilliseconds()
-  $proc = @{}; $thr = @{}
+  $ctx = @{}
+  if (([DateTime]::UtcNow - $lastSw).TotalSeconds -ge 10) {
+    $sw = Read-Switches
+    foreach ($id in $sw.Keys) {
+      if (-not $prevSw.ContainsKey($id)) { continue }
+      $a = $prevSw[$id]; $b = $sw[$id]; $dt = ($b.ts - $a.ts) / 1e7
+      if ($dt -le 0) { continue }
+      $sum = 0.0
+      foreach ($k in $b.threads.Keys) { if ($a.threads.ContainsKey($k) -and $b.threads[$k] -ge $a.threads[$k]) { $sum += $b.threads[$k] - $a.threads[$k] } }
+      $ctx[$id] = $sum / $dt
+    }
+    $prevSw = $sw; $lastSw = [DateTime]::UtcNow
+  }
+  $proc = @{}
   foreach ($s in $set.CounterSamples) {
     $m = $re.Match($s.Path)
     if (-not $m.Success) { continue }
-    $table = if ($m.Groups[1].Value -ieq 'process') { $proc } else { $thr }
     $inst = $m.Groups[2].Value
-    if (-not $table.ContainsKey($inst)) { $table[$inst] = @{} }
-    $table[$inst][$m.Groups[3].Value.ToLowerInvariant()] = $s.CookedValue
-  }
-  $ctx = @{}
-  foreach ($t in $thr.Values) {
-    $id = [int]$t['id process']
-    if ($want.ContainsKey($id) -and $t.ContainsKey('context switches/sec')) { $ctx[$id] = [double]$ctx[$id] + $t['context switches/sec'] }
+    if (-not $proc.ContainsKey($inst)) { $proc[$inst] = @{} }
+    $proc[$inst][$m.Groups[3].Value.ToLowerInvariant()] = $s.CookedValue
   }
   foreach ($p in $proc.Values) {
     $id = [int]$p['id process']

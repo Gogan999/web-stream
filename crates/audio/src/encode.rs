@@ -30,6 +30,11 @@
 //! ones, where the packets are, keep nearly all of the saving: DTX starts 2.2 s into them, libopus
 //! coding its first 200 ms as always.
 //!
+//! And never while packets go out twice (G-D26). On a lossy link with RED on, sound after a DTX gap
+//! still played some 16 ms later than NetEq aimed for, against 4 ms without DTX. RED stays on only
+//! where the link loses packets, so a clean link keeps the saving. The host hears of a change of RED
+//! up to a second late; the three packets above are for that time.
+//!
 //! Nothing changes when sound starts again: its first frame is not silent, so it is coded with DTX
 //! off as a normal frame, and what follows are full packets. Timestamps keep following the sample
 //! count through a gap, so the packet after one carries the RTP time of its own first sample and the
@@ -134,7 +139,8 @@ pub struct OpusFrameEncoder {
     dtx: bool,
     /// Samples per channel of digital silence up to the end of the last frame.
     silent_samples: u64,
-    /// What libopus' own DTX setting is now: on from [`DTX_AFTER`] into a silence to its end.
+    /// What libopus' own DTX setting is now: on from [`DTX_AFTER`] into a silence to its end, except
+    /// while packets go out twice.
     dtx_armed: bool,
     /// DTX frames in a row up to the last one; only the first [`DTX_LEAD`] are sent.
     dtx_run: u32,
@@ -189,8 +195,9 @@ impl OpusFrameEncoder {
         &mut self.encoder
     }
 
-    /// Keeps frames within [`MAX_REDUNDANT_FRAME_BYTES`] whenever `redundant` is set, which
-    /// lowers the bitrate if it was above about 220 kb/s with 20 ms frames (440 with 10 ms).
+    /// Whenever `redundant` is set, leaves DTX off and keeps frames within
+    /// [`MAX_REDUNDANT_FRAME_BYTES`], which lowers the bitrate if it was above about 220 kb/s with
+    /// 20 ms frames (440 with 10 ms).
     pub fn follow_redundancy(&mut self, redundant: Arc<AtomicBool>) {
         self.redundant = redundant;
     }
@@ -277,15 +284,16 @@ impl OpusFrameEncoder {
         Ok(())
     }
 
-    /// Sets libopus' DTX for the frame about to be encoded: on if it is digitally silent and so was
-    /// all of the [`DTX_AFTER`] before it, else off (see the module docs). Never touched with DTX
-    /// off for this encoder.
+    /// Sets libopus' DTX for the frame about to be encoded: on if it is digitally silent, so was
+    /// all of the [`DTX_AFTER`] before it, and packets go out once; else off (see the module docs).
+    /// Never touched with DTX off for this encoder.
     fn arm_dtx(&mut self) -> Result<(), AudioError> {
         if !self.dtx {
             return Ok(());
         }
         let silent = is_silent(&self.pending);
         let arm = silent
+            && !self.redundant.load(Ordering::Relaxed)
             && self.silent_samples >= DTX_AFTER.as_millis() as u64 * u64::from(SAMPLE_RATE) / 1000;
         self.silent_samples = if silent {
             self.silent_samples + self.frame_samples as u64
@@ -565,6 +573,24 @@ mod tests {
         let packets = encode_all(&mut enc, &samples, Instant::now());
         assert_eq!(packets.len(), 800);
         assert_eq!(enc.dtx_skipped(), 0);
+    }
+
+    #[test]
+    fn silence_is_sent_in_full_while_packets_go_out_twice() {
+        let flag = Arc::new(AtomicBool::new(true));
+        let mut enc = OpusFrameEncoder::with_dtx(DEFAULT_BITRATE, true).unwrap();
+        enc.follow_redundancy(flag.clone());
+        let start = Instant::now();
+        let silence = vec![0.0; 4000 * 48 * CHANNELS];
+        let at = |s| start + Duration::from_secs(s);
+        assert_eq!(encode_all(&mut enc, &silence, start).len(), 400);
+        // It goes into DTX once they go out once, and comes back out if that changes in a silence.
+        flag.store(false, Ordering::Relaxed);
+        assert!(encode_all(&mut enc, &silence, at(4)).len() < 80);
+        flag.store(true, Ordering::Relaxed);
+        let packets = encode_all(&mut enc, &silence, at(8));
+        assert_eq!(packets.len(), 400);
+        assert!(packets.iter().all(|p| p.data.len() > DTX_PACKET_MAX));
     }
 
     #[test]

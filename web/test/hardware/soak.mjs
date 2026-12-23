@@ -10,12 +10,20 @@
 //   node test/hardware/soak.mjs --out ../soak-base --runs 6
 //   node test/hardware/soak.mjs --summarize ../soak-base
 //
+// The pure parts are exported and unit-tested in test/unit/soak.test.js.
+//
 // Each run is a fresh host with its own diagnostic log (WS_DIAG), the stamped source page full
 // screen on every display, and a headless Chrome as the client with its media going through the
 // impairment proxy. The link is clean for --lead seconds (start-up, the first keyframe and the
 // bandwidth estimate's ramp are not counted), then the profile is applied and exactly --seconds
 // are measured from that moment, so the window includes the adaptation to the new link, as a user
 // whose network gets worse sees it. Then everything is closed and the next run starts after --gap.
+//
+// With --capacity the link's rate then follows a script through the window, so a run can hold a drop
+// and a recovery. What it measures is C7: the host's size steps down and up, the ones it took back
+// (reversals and flaps, diaglog.mjs sizeSteps), and how long after each rise of the link the first
+// step up came. A drop to a size and a return after the link recovered are both right, so one
+// reversal per recovery is not a fault; a flap is.
 //
 // Order: for each repetition, for each profile, every arm in turn (A B A B ...), so slow drift of
 // the machine (clocks, temperature, background work) spreads over the arms instead of landing on
@@ -28,9 +36,12 @@
 // plus per-second samples), conditions.json and gpu.csv (common.mjs), ws-diag.log and host.log.
 // Per run: the window [from, to] (wall-clock ms); the client's getStats deltas over it (video:
 // frames decoded and dropped, freezes, PLI/FIR/NACK, packets, bytes, keyframes, jitter buffer;
-// audio: concealed, silent concealed, time-stretch, packets lost, jitter buffer); each second's
-// frame size and video rate, so resolution steps show; the stamp figures (lib/metrics.js); the
-// proxy's counts; and the host's own counts from its diag log inside the window (diaglog.mjs).
+// audio: concealed, silent concealed, time-stretch, packets lost, and the jitter buffer's delay and
+// NetEq's target for it: the mean over the window, and the p95 of the per-second means (ajbP95,
+// ajbTargetP95), which a short spell of high delay moves and the mean hides); each second's frame
+// size, video rate and audio figures, so resolution steps show; the stamp figures (lib/metrics.js);
+// the proxy's counts; and the host's own counts from its diag log inside the window (diaglog.mjs), plus
+// the pacer's queue age over the connection's first 15 s (pacerAgeOpeningMs) apart from the window's.
 // A run that measured nothing (video under 100 kb/s, no stamped frame, an error, no media through
 // the proxy) is kept and marked valid: false with its reasons, never dropped. So is a run whose
 // capture broke in the window (the host's diag log has a dxgi_lost or capture_error line in it, or
@@ -50,6 +61,14 @@
 //                       is unlimited; the loss is random, both ways; the RTT is added as half each way;
 //                       queueMs is the bottleneck's buffer (default 300). Default
 //                       "4000:3:20,2000:0:20,8000:0:20,4000:1:20,0:3:20"
+//   --capacity LIST     change every profile's rate during the window: "kbps@seconds,...", the rate from
+//                       that many seconds into the window on (0 is unlimited). The profile's own rate
+//                       holds until the first entry; its loss, RTT and queue stay. For the picture to
+//                       step up again the default minScale must be lowered, the window must be long
+//                       enough (a step up waits 10 s or more, scale.rs, after the estimate has grown),
+//                       and the last rate high enough: 1080p60 needs an estimate of about 10 Mb/s. e.g.
+//                       --profiles 20000:0:20 --capacity 2000@20,20000@50 --seconds 140
+//                       --settings '{"minScale":0}'
 //   --arms LIST         "name=<host args>[|ENV=V ...];name2=..." host args separated by spaces, then
 //                       optional environment for that host after a |. Default one arm, "base=".
 //                       e.g. "base=;rt=|WS_GPU_PRIORITY=realtime"
@@ -80,14 +99,17 @@
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { collect, connect, now, startHost } from '../lib/host.js';
-import { startImpairment } from '../lib/impair.js';
-import { summarize } from '../lib/metrics.js';
-import { browsers, defaultHostBin, keepDisplaysAwake, listDisplays, sleep, startConditions } from './common.mjs';
+import { pathToFileURL } from 'node:url';
+import { parseCapacity, playCapacity, startImpairment } from '../lib/impair.js';
+import { percentile, summarize } from '../lib/metrics.js';
 import { hostCounters, parseLog } from './diaglog.mjs';
 
 const DEFAULT_PROFILES = '4000:3:20,2000:0:20,8000:0:20,4000:1:20,0:3:20';
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// What lib/host.js and common.mjs export. Both import Playwright, so main() loads them for a soak
+// only: the unit tests and --summarize work without it.
+let harness;
 
 // Whether the host scaled the stream below the size the client asked for at any point in the
 // window (the stamps can't be read then, and a misread gives nonsense latencies).
@@ -101,7 +123,7 @@ function inSummary(r) {
   return r.valid || (scaledDown(r) && r.reasons.length === 1 && r.reasons[0] === 'no stamped frames in the window');
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const o = { profiles: DEFAULT_PROFILES, arms: 'base=', runs: 1, seconds: 50, lead: 15, gap: 10, seedBase: 0, display: 2,
     size: '1920x1080', fps: 60, kbps: 20000, settings: {}, keepAwake: true };
   for (let i = 0; i < argv.length; i++) {
@@ -119,6 +141,7 @@ function parseArgs(argv) {
     switch (flag) {
       case '--out': o.out = val(); break;
       case '--profiles': o.profiles = val(); break;
+      case '--capacity': o.capacity = val(); break;
       case '--arms': o.arms = val(); break;
       case '--runs': o.runs = number(); break;
       case '--seconds': o.seconds = number(); break;
@@ -146,6 +169,14 @@ function parseArgs(argv) {
   o.height = h;
   if (!(o.runs >= 1) || !(o.seconds > 0) || !(o.lead >= 0) || !(o.gap >= 0)) throw new Error('--runs >= 1, --seconds > 0, --lead and --gap >= 0');
   o.profileList = parseProfiles(o.profiles);
+  if (o.capacity != null) {
+    const capacity = parseCapacity(o.capacity);
+    const late = capacity.find((s) => s.atS >= o.seconds);
+    if (late) throw new Error(`--capacity: ${late.rateKbps}@${late.atS} is not inside the ${o.seconds} s window`);
+    // In the label, so the runs' folders and the summary's groups say which script they ran.
+    const label = capacity.map((s) => `${s.rateKbps}@${s.atS}`).join('-');
+    o.profileList = o.profileList.map((p) => ({ ...p, label: `${p.label}-cap${label}`, capacity }));
+  }
   o.armList = parseArms(o.arms);
   if (o.displays) {
     o.positions = o.displays.split(';').map((p) => p.split(',').map(Number));
@@ -308,15 +339,54 @@ async function measure(client, seconds) {
       kbps: bytes == null ? null : round((bytes * 8) / secs / 1000),
       fps: round(perSec(delta(p.video, s.video, 'framesDecoded'), secs)),
       freezes: delta(p.video, s.video, 'freezeCount'),
+      audio: audioSecond(p.audio, s.audio),
     };
   });
   return { from: samples[0].t, to: samples.at(-1).t, first: samples[0], last: samples.at(-1), perSecond };
+}
+
+// One second of the audio stream, between two pageStats readings. The jitter-buffer figures are the
+// means over that second (getStats keeps running sums over every sample played), and null when
+// nothing was played in it or the busiest stream changed, which starts its sums again.
+export function audioSecond(a0, a1) {
+  if (!a0 || !a1) return null;
+  const emitted = delta(a0, a1, 'jitterBufferEmittedCount');
+  const meanMs = (k) => (emitted > 0 ? round(ratioMs(delta(a0, a1, k), emitted), 2) : null);
+  const concealed = delta(a0, a1, 'concealedSamples');
+  return {
+    ajbMs: meanMs('jitterBufferDelay'),
+    ajbTargetMs: meanMs('jitterBufferTargetDelay'),
+    ajbMinimumMs: meanMs('jitterBufferMinimumDelay'),
+    concealedMs: concealed == null ? null : round((concealed / (a1.clockRate || 48000)) * 1000),
+    packetsLost: delta(a0, a1, 'packetsLost'),
+  };
+}
+
+// The p95 over a window's seconds of what audioSecond gives for each: every second counts the same.
+export function audioP95(perSecond) {
+  const p95 = (k) => percentile(perSecond.map((s) => s.audio?.[k]).filter((v) => v != null), 95);
+  return { ajbP95: p95('ajbMs'), ajbTargetP95: p95('ajbTargetMs') };
+}
+
+// For each rise of the link's capacity in the window, how long until the host's first step up in
+// size, before the capacity changed again or the window ended; null when there was none (also right
+// when the picture was never shrunk). `capacity` is what playCapacity applied, `steps` the size
+// steps from the host's log. A rate of 0 is unlimited, so going to it is a rise.
+export function upStepDelays(capacity, steps, to) {
+  const rate = (c) => c.rateKbps || Infinity;
+  return capacity.flatMap((c, i) => {
+    if (i === 0 || rate(c) <= rate(capacity[i - 1])) return [];
+    const end = capacity[i + 1]?.t ?? to;
+    const first = steps.find((s) => s.to > s.from && s.t >= c.t && s.t < end);
+    return [{ atS: c.atS, rateKbps: c.rateKbps, seconds: first ? round((first.t - c.t) / 1000) : null }];
+  });
 }
 
 const proxyDelta = (a, b) => Object.fromEntries(['down', 'up'].map((dir) => [dir, Object.fromEntries(Object.keys(b[dir]).map((k) => [k, b[dir][k] - a[dir][k]]))]));
 
 // One run, start to finish. Never throws: a failure is recorded in the run and the soak goes on.
 async function oneRun(o, item, ctx) {
+  const { browsers, collect, connect, startConditions, startHost } = harness;
   const dir = join(o.out, item.dir);
   await mkdir(dir, { recursive: true });
   const { profile, arm, rep, seed } = item;
@@ -382,11 +452,17 @@ async function oneRun(o, item, ctx) {
     net.set(o.shapedLead ? shape : {});
     await sleep(o.lead * 1000);
     const p0 = net.stats();
-    net.set(shape);
+    if (profile.capacity) {
+      rec.capacity = [];
+      t.after(playCapacity(net, shape, profile.capacity, (step) => rec.capacity.push(step)));
+    } else {
+      net.set(shape);
+    }
     const m = await measure(session.page, o.seconds);
     const p1 = net.stats();
     rec.window = [Math.round(m.from), Math.round(m.to)];
     rec.client = clientDeltas(m.first, m.last);
+    if (rec.client.audio) Object.assign(rec.client.audio, audioP95(m.perSecond));
     rec.perSecond = m.perSecond;
     rec.heights = [...new Set(m.perSecond.map((s) => s.h).filter((h) => h != null))];
     rec.resolutionSteps = m.perSecond.reduce((n, s, i) => n + (i > 0 && s.h != null && m.perSecond[i - 1].h != null && s.h !== m.perSecond[i - 1].h ? 1 : 0), 0);
@@ -412,6 +488,7 @@ async function oneRun(o, item, ctx) {
       rec.host = hostCounters(parseLog(await readFile(diagFile, 'utf8')), rec.window[0], rec.window[1]);
       if (rec.host.diagDropped) rec.warnings.push(`the diag log dropped ${rec.host.diagDropped} lines in the window: host counts may be short`);
       if (!rec.host.lines) rec.warnings.push('no diag lines in the window');
+      if (rec.capacity) rec.upStepDelays = upStepDelays(rec.capacity, rec.host.sizeSteps.steps, rec.window[1]);
     } catch (e) {
       rec.host = null;
       rec.warnings.push(`no diag log: ${e.message}`);
@@ -445,9 +522,9 @@ function runLine(r, k, n) {
   const v = r.client?.video, a = r.client?.audio, h = r.host;
   const head = `[${k}/${n}] rep ${r.rep} ${r.profile} ${r.arm}: ${r.valid ? 'ok' : `INVALID (${r.reasons.join('; ')})`}`;
   if (!v) return head;
-  return `${head} | ${v.fps} fps ${r.client.videoKbps} kb/s h ${r.heights?.join('/') || '?'} | vjb ${v.vjbMs} ajb ${a?.ajbMs ?? '?'} concealed ${a?.concealedMs ?? '?'} ms`
+  return `${head} | ${v.fps} fps ${r.client.videoKbps} kb/s h ${r.heights?.join('/') || '?'} | vjb ${v.vjbMs} ajb ${a?.ajbMs ?? '?'} (p95 ${a?.ajbP95 ?? '?'}) concealed ${a?.concealedMs ?? '?'} ms`
     + ` | freezes ${v.freezeCount} pli+fir ${pliFir(r)} dropped ${v.framesDropped}`
-    + (h ? ` | late ${h.lateDrops} idr ${h.frames.idrRecovery}+${h.frames.idrRestart} holds ${h.holds.starts} bwe p50 ${h.bweKbps.p50} dxgi lost ${h.dxgiLost}` : ' | no host counts')
+    + (h ? ` | late ${h.lateDrops} idr ${h.frames.idrRecovery}+${h.frames.idrRestart} holds ${h.holds.starts} bwe p50 ${h.bweKbps.p50} size steps -${h.sizeSteps.down}+${h.sizeSteps.up} flaps ${h.sizeSteps.flaps} dxgi lost ${h.dxgiLost}` : ' | no host counts')
     + ` | stamp p50 ${r.stamps?.latencyMs?.p50 ?? '?'} ms${r.warnings.length ? ` | ${r.warnings.length} warning(s)` : ''}`;
 }
 
@@ -458,6 +535,14 @@ function summarizeDir(dir) {
   const file = join(dir, 'soak.jsonl');
   if (!existsSync(file)) throw new Error(`no soak.jsonl in ${dir}`);
   const rows = readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+  console.log(`${rows.length} runs in ${file}`);
+  for (const line of summaryLines(rows)) console.log(line);
+}
+
+// The summary's lines for the records of a soak.jsonl. Records from before a figure was added don't
+// have it: every figure is read as possibly missing, and one no run has prints n/a.
+export function summaryLines(rows) {
+  const out = [];
   const groups = new Map();
   for (const r of rows) {
     const key = `${r.profile} x ${r.arm}`;
@@ -477,19 +562,21 @@ function summarizeDir(dir) {
     const variance = sum(ys.map((y) => (y - mean) ** 2)) / (ys.length - 1);
     return mean > 0 ? round(variance / mean, 2) : null;
   };
-  console.log(`${rows.length} runs in ${file}`);
   for (const [key, all] of groups) {
     const rs = all.filter(inSummary);
     const seconds = sum(rs.map((r) => r.client?.seconds));
     const hostFrames = sum(rs.map((r) => r.host?.frames.encoded));
     const decoded = sum(rs.map((r) => r.client?.video?.framesDecoded));
-    console.log(`\n${key}: ${rs.length}/${all.length} valid, ${round(seconds, 0)} s, ${hostFrames} host frames encoded, ${decoded} decoded`);
-    for (const r of all.filter((x) => !inSummary(x))) console.log(`  invalid ${r.dir}: ${r.reasons.join('; ')}`);
+    out.push(`\n${key}: ${rs.length}/${all.length} valid, ${round(seconds, 0)} s, ${hostFrames} host frames encoded, ${decoded} decoded`);
+    for (const r of all.filter((x) => !inSummary(x))) out.push(`  invalid ${r.dir}: ${r.reasons.join('; ')}`);
     if (!rs.length) continue;
     const col = (f) => rs.map(f);
     const lines = [
       ['vjb ms', col((r) => r.client?.video?.vjbMs)],
       ['ajb ms', col((r) => r.client?.audio?.ajbMs)],
+      ['ajb p95 ms', col((r) => r.client?.audio?.ajbP95)],
+      ['ajb target ms', col((r) => r.client?.audio?.ajbTargetMs)],
+      ['ajb target p95 ms', col((r) => r.client?.audio?.ajbTargetP95)],
       ['concealed ms', col((r) => r.client?.audio?.concealedMs)],
       ['freezes/run', col((r) => r.client?.video?.freezeCount)],
       ['PLI+FIR/run', col(pliFir)],
@@ -501,8 +588,12 @@ function summarizeDir(dir) {
       ['stamp latency p50 ms', col((r) => (scaledDown(r) ? null : r.stamps?.latencyMs?.p50))],
       ['holds/run', col((r) => r.host?.holds.starts)],
       ['bwe p50 kb/s', col((r) => r.host?.bweKbps.p50)],
+      ['pacer p99 ms, window', col((r) => r.host?.pacerAgeMs?.p99)],
+      ['pacer p99 ms, opening', col((r) => r.host?.pacerAgeOpeningMs?.p99)],
+      ['size steps down/run', col((r) => r.host?.sizeSteps?.down)],
+      ['size steps up/run', col((r) => r.host?.sizeSteps?.up)],
     ];
-    for (const [name, xs] of lines) console.log(`  ${name.padEnd(26)} ${fmt(xs)}`);
+    for (const [name, xs] of lines) out.push(`  ${name.padEnd(26)} ${fmt(xs)}`);
     // Pooled counts: total over the valid runs, with the exposure, and the per-run var/mean.
     const counts = [
       ['freezes', col((r) => r.client?.video?.freezeCount), 'frames decoded', decoded],
@@ -520,14 +611,23 @@ function summarizeDir(dir) {
     const why = {};
     for (const r of rs) for (const [k, v] of Object.entries(r.host?.frames.idrByWhy ?? {})) why[k] = (why[k] ?? 0) + v;
     const resizes = sum(rs.map((r) => r.host?.captureResizes.length));
+    // Only the runs of a recovering link have rises; a rise without a step up counts in the total.
+    const rises = rs.flatMap((r) => r.upStepDelays ?? []);
+    if (rises.length) out.push(`  first size step up after a rise in capacity: ${fmt(rises.map((x) => x.seconds))} s, in ${rises.filter((x) => x.seconds != null).length} of ${rises.length} rises`);
+    const stepped = sum(rs.map((r) => (r.host?.sizeSteps ? r.client?.seconds : 0)));
+    counts.push(
+      ['size reversals in 60 s', col((r) => r.host?.sizeSteps?.reversals), 'seconds', stepped],
+      ['size flaps in 60 s', col((r) => r.host?.sizeSteps?.flaps), 'seconds', stepped],
+    );
     const restarts = sum(rs.map((r) => r.host?.frames.idrRestart));
-    console.log(`  IDRs by cause: ${Object.entries(why).map(([k, v]) => `${k} ${v}`).join(', ') || 'none'}; of them after a size change ${restarts}; capture resizes ${resizes}`);
-    console.log('  pooled (count; exposure; per-run var/mean):');
+    out.push(`  IDRs by cause: ${Object.entries(why).map(([k, v]) => `${k} ${v}`).join(', ') || 'none'}; of them after a size change ${restarts}; capture resizes ${resizes}`);
+    out.push('  pooled (count; exposure; per-run var/mean):');
     for (const [name, xs, unit, exposure] of counts) {
       const have = xs.filter((x) => x != null);
-      console.log(`    ${name.padEnd(26)} ${sum(have)} in ${round(exposure, 0)} ${unit} over ${have.length} runs; var/mean ${dispersion(have) ?? 'n/a'}`);
+      out.push(`    ${name.padEnd(26)} ${sum(have)} in ${round(exposure, 0)} ${unit} over ${have.length} runs; var/mean ${dispersion(have) ?? 'n/a'}`);
     }
   }
+  return out;
 }
 
 function median(xs) {
@@ -539,6 +639,8 @@ function median(xs) {
 async function main() {
   const o = parseArgs(process.argv.slice(2));
   if (o.summarize) return summarizeDir(o.summarize);
+  harness = { ...await import('../lib/host.js'), ...await import('./common.mjs') };
+  const { defaultHostBin, keepDisplaysAwake, listDisplays } = harness;
   o.out = resolve(o.out);
   o.hostBin = resolve(o.hostBin ?? defaultHostBin());
   if (!existsSync(o.hostBin)) throw new Error(`host not found at ${o.hostBin}: build it (cargo build --release -p ws-host --example test-host) or pass --host-bin`);
@@ -550,6 +652,9 @@ async function main() {
     const { displays, error } = await listDisplays();
     ctx.positions = displays.filter((d) => d.x != null).map((d) => [d.x, d.y]);
     if (!ctx.positions.length) throw new Error(`could not list the displays (${error ?? 'displays.ps1 printed nothing'}): pass --displays "x,y;..."`);
+  }
+  if (o.capacity != null && Number(o.settings.minScale ?? 100) >= 100) {
+    console.log('note: minScale is 100, so the host keeps the picture at full size: no size step or flap can happen (--settings {"minScale":0} lets it)');
   }
   const order = runOrder(o);
   const perRun = o.lead + o.seconds + o.gap + 20; // + start-up and teardown, about 20 s
@@ -594,10 +699,12 @@ async function main() {
   summarizeDir(o.out);
 }
 
-try {
-  await main();
-  process.exit(0);
-} catch (e) {
-  console.error(e.stack ?? e);
-  process.exit(1);
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  try {
+    await main();
+    process.exit(0);
+  } catch (e) {
+    console.error(e.stack ?? e);
+    process.exit(1);
+  }
 }

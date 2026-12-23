@@ -131,6 +131,59 @@ export function restartIdrs(entries, from, to) {
   return n;
 }
 
+// How long after the connection the opening lasts: the start rate, the first keyframe and the
+// estimate's ramp. No longer than soak.mjs's default --lead, so there it is over before the window.
+export const OPENING_MS = 15000;
+
+// The opening of the connection a window belongs to: [connected, connected + OPENING_MS), cut short
+// at the window so no frame is in both. The transport asks for lane 0's keyframe as it connects
+// (crates/transport/src/lib.rs), and that line is the connection's time; the last one before the
+// window counts, since an earlier one is a connection that was replaced. Null without one.
+export function openingOf(entries, from) {
+  const connected = entries.findLast((e) => e.kind === 'keyframe_needed' && e.f.cause === 'connected' && e.wall <= from);
+  return connected ? [connected.wall, Math.min(connected.wall + OPENING_MS, from)] : null;
+}
+
+// A size step undone within this long is a reversal (C7).
+export const FLAP_MS = 60000;
+
+// The main stream's changes of height in the window [from, to), and how many of them went back on
+// an earlier one (C7). Read from the `streaming` lines (a new stream's config, or resized=), which
+// carry the size really streamed: the larger of the two controllers' steps (scale.rs, bottleneck.rs),
+// where an `autoscale` line is only one controller's wish. A reversal is a step the other way within
+// FLAP_MS of the one before; one of those is right when the link itself recovered. A flap is two in a
+// row (down, up, down again) with all three inside FLAP_MS: the size didn't hold. Steps before the
+// window are not counted, but the first ones in it are judged against them.
+export function sizeSteps(entries, from, to) {
+  const all = [];
+  let height = null;
+  for (const e of entries) {
+    if (e.wall >= to) break;
+    if (e.kind !== 'streaming' || e.f._ === 'second') continue; // the second monitor's own stream
+    const h = Number(/^\d+x(\d+)$/.exec(e.f.resized ?? '')?.[1] ?? parseStruct(e.rest, 'VideoConfig')?.height);
+    if (!h) continue;
+    if (height != null && h !== height) all.push({ t: e.wall, from: height, to: h });
+    height = h;
+  }
+  const up = (s) => s.to > s.from;
+  // Whether step i goes the other way from the one before it.
+  const turns = (i) => i > 0 && up(all[i]) !== up(all[i - 1]);
+  const count = (hit) => all.filter((s, i) => s.t >= from && hit(s, i)).length;
+  return {
+    down: count((s) => !up(s)),
+    up: count(up),
+    reversals: count((s, i) => turns(i) && s.t - all[i - 1].t <= FLAP_MS),
+    flaps: count((s, i) => turns(i) && turns(i - 1) && s.t - all[i - 2].t <= FLAP_MS),
+    steps: all.filter((s) => s.t >= from),
+  };
+}
+
+// Percentiles of the pacer queue's age when each frame of `entries` was sent (A6).
+function pacerAge(entries) {
+  const ages = entries.filter((e) => e.kind === 'send').map((e) => num(e.f.pacer_age_ms)).filter((v) => v != null);
+  return { p50: percentile(ages, 50), p95: percentile(ages, 95), p99: percentile(ages, 99), max: ages.length ? Math.max(...ages) : null };
+}
+
 // The host-side figures for the window [from, to): what the encoder made, what the transport dropped
 // or held back, what the browser asked for, and what the bandwidth estimate did. Kinds and fields:
 // crates/capture/src/session.rs (frame), win/pipeline.rs (hold, dxgi_lost, capture_resize,
@@ -170,12 +223,12 @@ export function hostCounters(entries, from, to) {
   }
 
   const sends = of('send');
-  const pacerAge = sends.map((e) => num(e.f.pacer_age_ms)).filter((v) => v != null);
   const sinceEnc = sends.map((e) => num(e.f.since_enc_ms)).filter((v) => v != null);
   const timerLate = of('loop_timer_late').map((e) => num(e.f.ms)).filter((v) => v != null);
   const slowEvents = of('media_slow_event').map((e) => num(e.f.ms)).filter((v) => v != null);
   const egress = (key) => counterDelta(entries, from, to, 'video_egress', key);
   const sum = (xs) => xs.reduce((a, b) => a + b, 0);
+  const opening = openingOf(entries, from);
 
   return {
     lines: w.length,
@@ -218,11 +271,15 @@ export function hostCounters(entries, from, to) {
     egress: { nacks: egress('nacks'), plis: egress('plis'), firs: egress('firs'), packets: egress('packets'), bytes: egress('bytes') },
     bweKbps: { n: bwe.length, min: bwe.length ? round(Math.min(...bwe), 0) : null, p50: round(percentile(bwe, 50), 0) },
     rttMs: stats(rtt),
-    pacerAgeMs: { p50: percentile(pacerAge, 50), p95: percentile(pacerAge, 95), p99: percentile(pacerAge, 99), max: pacerAge.length ? Math.max(...pacerAge) : null },
+    pacerAgeMs: pacerAge(sends),
+    // The one figure here from outside the window: a connection's first seconds queue in the pacer
+    // for their own reasons, and one p99 over both would hide which of the two it came from.
+    pacerAgeOpeningMs: opening && { seconds: round((opening[1] - opening[0]) / 1000), ...pacerAge(cutWindow(entries, ...opening)) },
     sinceEncP50: percentile(sinceEnc, 50),
     sends: sends.length,
     sendResults: tally(sends.map((e) => e.f.result ?? '?')),
     captureResizes: of('capture_resize').filter((e) => e.f.size).map((e) => e.f.size),
+    sizeSteps: sizeSteps(entries, from, to),
     autoscale: of('autoscale').map((e) => `${e.f.step}:${e.f.size}`),
     bottlenecks: tally(of('bottleneck').map((e) => e.f.limiter ?? '?')),
     encoderBitrateChanges: of('encoder_bitrate').length,

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { counterDelta, cutWindow, hostCounters, num, parseFields, parseLine, parseLog, parseStruct, restartIdrs } from '../hardware/diaglog.mjs';
+import { counterDelta, cutWindow, hostCounters, num, parseFields, openingOf, parseLine, parseLog, parseStruct, restartIdrs, sizeSteps } from '../hardware/diaglog.mjs';
 
 // A few seconds of a host's WS_DIAG log, in the formats crates/ writes. The window under test is
 // [2000, 4000): the lines at 1000 and 4000 are outside it.
@@ -125,6 +125,52 @@ test('host counters for the window', () => {
   assert.deepEqual(c.captureResizes, ['1440x808']);
   assert.equal(c.dxgiLost, 0);
   assert.equal(c.captureErrors, 0);
+});
+
+test('pacer age: the opening from the connection, apart from the window', () => {
+  const send = (t, age) => `${t} 1.000 send lane=0 idx=1 result=Sent pacer_age_ms=${age}`;
+  const log = [
+    send(900, '999.00'), // a connection before this one
+    '1000 1.000 keyframe_needed lane=0 cause=connected suppressed=false',
+    send(1500, '40.00'),
+    '2000 1.000 keyframe_needed lane=0 cause=browser suppressed=false',
+    send(15999, '60.00'),
+    send(16000, '500.00'), // 15 s in, and before the window: in neither
+    send(20000, '3.00'),
+    '21000 1.000 keyframe_needed lane=0 cause=connected suppressed=false', // a reconnect inside the window
+    send(22000, '7.00'),
+  ].join('\n');
+  const entries = parseLog(log);
+  const c = hostCounters(entries, 20000, 30000);
+  assert.deepEqual(c.pacerAgeOpeningMs, { seconds: 15, p50: 40, p95: 60, p99: 60, max: 60 });
+  assert.deepEqual(c.pacerAgeMs, { p50: 3, p95: 7, p99: 7, max: 7 });
+  // A window that starts sooner ends the opening, and a log with no connection has none.
+  assert.deepEqual(openingOf(entries, 5000), [1000, 5000]);
+  assert.equal(hostCounters(parseLog(LOG), 2000, 4000).pacerAgeOpeningMs, null);
+});
+
+test('size steps: directions, reversals and flaps, in the window and against the step before it', () => {
+  const start = '0 0.0 streaming display=2 config=VideoConfig { codec: H264, width: 1920, height: 1080, fps: 60 }';
+  const at = (s, size) => `${s * 1000} 0.0 streaming resized=${size}`;
+  const steps = (lines, from = 0, to = 1e9) => sizeSteps(parseLog(lines.join('\n')), from, to);
+  const counts = ({ down, up, reversals, flaps }) => [down, up, reversals, flaps];
+
+  // Down with the link and back up with it: one reversal, no flap.
+  const recovery = steps([start, at(20, '960x536'), at(60, '1440x808'), at(75, '1920x1080')]);
+  assert.deepEqual(counts(recovery), [1, 2, 1, 0]);
+  assert.deepEqual(recovery.steps[0], { t: 20000, from: 1080, to: 536 });
+  // Down, up and down again inside 60 s: the size didn't hold.
+  assert.deepEqual(counts(steps([start, at(20, '1440x808'), at(40, '1920x1080'), at(50, '1440x808')])), [2, 1, 2, 1]);
+  // Each turn within 60 s of the one before, but the three spread over more: reversals only.
+  assert.deepEqual(counts(steps([start, at(20, '1440x808'), at(60, '1920x1080'), at(100, '1440x808')])), [2, 1, 2, 0]);
+  // Slower than 60 s: neither.
+  assert.deepEqual(counts(steps([start, at(20, '1440x808'), at(81, '1920x1080')])), [1, 1, 0, 0]);
+  // A step before the window isn't counted, but the first one in it is judged against it.
+  assert.deepEqual(counts(steps([start, at(20, '1440x808'), at(40, '1920x1080')], 30000)), [0, 1, 1, 0]);
+  // A new stream at the same size, and the second monitor's stream, are not steps.
+  assert.deepEqual(counts(steps([start, start.replace(/^0/, '5'), '9 0.0 streaming second display=1 config=VideoConfig { width: 1280, height: 720 }'])), [0, 0, 0, 0]);
+  // hostCounters carries them.
+  assert.equal(hostCounters(parseLog([start, at(20, '960x536')].join('\n')), 0, 30000).sizeSteps.down, 1);
 });
 
 // soak.mjs marks a run invalid when capture broke in its window, so these two must be counted

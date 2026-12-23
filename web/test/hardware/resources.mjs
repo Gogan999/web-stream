@@ -21,12 +21,16 @@
 // What is sampled, every second, per host process:
 //   - Windows performance counters (one long-running PowerShell child per state, killed at the end
 //     of the state): % Processor Time (as % of one core: the Process counter is summed over cores),
-//     Private Bytes, Working Set, Thread Count, Handle Count, IO Data Bytes/sec, and the sum of
-//     Context Switches/sec over that process's threads (E12's wakeups). Instances are matched by
-//     their "ID Process" counter, not by name: Windows names same-image instances test-host,
+//     Private Bytes, Working Set, Thread Count, Handle Count, IO Data Bytes/sec. Instances
+//     are matched by their "ID Process" counter, not by name: Windows names same-image instances test-host,
 //     test-host#1, ... and renumbers them as processes come and go, so a name can point at another
 //     process from one sample to the next. Get-Process can't stand in: it can't read the SYSTEM
 //     service's processes, and this harness should work the same way on them.
+//   - Every ~10 s, each host thread's running total of context switches (E12's wakeups), written raw
+//     to threads.csv by process and thread ID. The rate is summed here over the threads present in
+//     two readings in a row (threadRates below), and the threads that appeared or vanished between
+//     them are counted: their switches in that time are in no rate, so a state with many of them
+//     has a rate that reads low, and says so.
 //   - The host's diag log (WS_DIAG, one per run): frames encoded and how many were idle repeats
 //     (`frame ... repeat=true`), frames handed to the transport (`send`), and a count of every
 //     other line kind (holds, keyframe causes, losses), per state.
@@ -42,6 +46,7 @@
 //                          GPU name and driver, HAGS
 //   r<N>/diag.log          the host's diag log;  r<N>/host.log  what the host printed
 //   r<N>-<state>/proc.csv  the counter samples;  r<N>-<state>/gpu.csv  nvidia-smi's samples
+//   r<N>-<state>/threads.csv    the context-switch totals per thread
 //   r<N>-<state>/client.jsonl   the client's counters every 10 s (static, motion)
 //   summary.json           per run and state, then per state across runs (each figure's per-run
 //                          values and their median); the same is printed
@@ -142,15 +147,16 @@ const mean = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : nu
 const max = (xs) => (xs.length ? Math.max(...xs) : null);
 const median = (xs) => percentile(xs, 50);
 
-// The header the sampler writes (PROC_SAMPLER below), and the field each column becomes.
+// The header the sampler writes (PROC_SAMPLER below), and the field each column becomes. The last one
+// is only in files from before threads.csv: a rate matched by thread name, which reads too high for
+// any sample in which a thread exited.
 export const PROC_COLUMNS = {
   time_ms: 't', pid: 'pid', cpu_pct: 'cpuPct', private_bytes: 'privateBytes', working_set: 'workingSet',
   threads: 'threads', handles: 'handles', io_bytes_per_s: 'ioBytesPerSec', ctx_switches_per_s: 'ctxPerSec',
 };
 
 // proc.csv -> one row per process per sample. Columns are found by the header, so a sampler that
-// adds one doesn't break this; an empty or unreadable cell is null (the context-switch sum is
-// empty when no thread of the process could be read).
+// adds one doesn't break this; an empty or unreadable cell is null.
 export function parseProcCsv(text) {
   const lines = text.split(/\r?\n/).filter((l) => l.trim());
   if (!lines.length) return [];
@@ -170,6 +176,61 @@ export function parseProcCsv(text) {
     if (row.t != null && row.pid != null) rows.push(row);
   }
   return rows;
+}
+
+// threads.csv -> one entry per process per reading: { t, ts, pid, threads: Map(thread ID -> total) }.
+// t is the time_ms of the proc.csv sample it was taken with; ts is the counters' own clock, in 100 ns.
+// The sampler is killed at the end of a state, so a last line without its newline may be cut short,
+// and the threads missing from it would look like exits: it is left out.
+export function parseThreadCsv(text) {
+  const readings = [];
+  for (const line of text.slice(0, text.lastIndexOf('\n') + 1).split(/\r?\n/)) {
+    const m = /^(\d+),(\d+),(\d+),(.+)$/.exec(line);
+    if (!m) continue; // the header, or a blank line
+    const threads = new Map();
+    for (const pair of m[4].trim().split(/\s+/)) {
+      const [tid, total] = pair.split(':').map(Number);
+      if (Number.isFinite(tid) && Number.isFinite(total)) threads.set(tid, total);
+    }
+    readings.push({ t: Number(m[1]), ts: Number(m[2]), pid: Number(m[3]), threads });
+  }
+  return readings;
+}
+
+// Context switches per second between each reading of a process and the one before it, over the
+// threads present in both. Threads are matched by process and thread ID, never by instance name: the
+// names are indexes ("test-host/3"), so one exit renames every later thread, and each of those is
+// then compared with another thread's total. A total that went down means Windows gave the ID of a
+// thread that exited to a new one: one gone and one new, not the same thread.
+export function threadRates(readings) {
+  const last = new Map();
+  const out = [];
+  for (const r of readings) {
+    const before = last.get(r.pid);
+    const secs = before ? (r.ts - before.ts) / 1e7 : null;
+    if (before && !(secs > 0)) continue;
+    last.set(r.pid, r);
+    if (!before) continue;
+    let both = 0, switches = 0;
+    for (const [tid, total] of r.threads) {
+      const then = before.threads.get(tid);
+      if (then == null || total < then) continue;
+      both++;
+      switches += total - then;
+    }
+    out.push({
+      t: r.t, pid: r.pid,
+      ctxPerSec: both ? switches / secs : null, // no thread to compare is not a rate of 0
+      threadsAppeared: r.threads.size - both, threadsVanished: before.threads.size - both,
+    });
+  }
+  return out;
+}
+
+// proc.csv's rows with the figures of threadRates on the rows they were taken with.
+export function withThreadRates(rows, rates) {
+  const at = new Map(rates.map((r) => [`${r.t} ${r.pid}`, r]));
+  return rows.map((r) => ({ ...r, ...at.get(`${r.t} ${r.pid}`) }));
 }
 
 // Least-squares slope of ys over xs, or null with fewer than two distinct xs.
@@ -195,6 +256,8 @@ export function procFigures(rows) {
   const privMB = priv.map((r) => r.privateBytes / MB);
   const ws = v('workingSet').map((b) => b / MB);
   const threads = v('threads'), handles = v('handles'), ctx = v('ctxPerSec'), io = v('ioBytesPerSec');
+  // A total over the state, null when no two thread readings could be compared.
+  const total = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) : null);
   return {
     samples: rows.length,
     cpuPct: { mean: round(mean(cpu), 3), p95: round(percentile(cpu, 95), 3) },
@@ -204,9 +267,10 @@ export function procFigures(rows) {
     workingSetMB: { mean: round(mean(ws)), max: round(max(ws)) },
     threads: { mean: round(mean(threads), 1), max: max(threads) },
     handles: { mean: round(mean(handles), 1), max: max(handles) },
-    // The median too: a thread that exits renumbers the thread instances between the two readings
-    // of one sample, which can turn one sample's rate into nonsense.
+    // The median too: there is a reading only every ~10 s, so one busy stretch moves the mean.
     ctxSwitchesPerSec: { mean: round(mean(ctx), 1), median: round(median(ctx), 1) },
+    // Threads whose switches in part of the state are in no rate (threadRates).
+    threadsAppeared: total(v('threadsAppeared')), threadsVanished: total(v('threadsVanished')),
     ioBytesPerSec: { mean: round(mean(io), 0) },
   };
 }
@@ -227,7 +291,7 @@ export function summarizeProc(rows, from = -Infinity, to = Infinity, roles = {})
   const sum = (rs, k) => (rs.some((r) => r[k] != null) ? rs.reduce((a, r) => a + (r[k] ?? 0), 0) : null);
   const totals = [...byTime.entries()].sort((a, b) => a[0] - b[0]).map(([t, rs]) => {
     const row = { t, processes: rs.length };
-    for (const k of Object.values(PROC_COLUMNS)) if (k !== 't' && k !== 'pid') row[k] = sum(rs, k);
+    for (const k of [...Object.values(PROC_COLUMNS), 'threadsAppeared', 'threadsVanished']) if (k !== 't' && k !== 'pid') row[k] = sum(rs, k);
     return row;
   });
   return {
@@ -372,6 +436,7 @@ export function stateSummary({ proc, diag, gpu, client = null }) {
     threadsMean: t.threads.mean, threadsMax: t.threads.max,
     handlesMean: t.handles.mean, handlesMax: t.handles.max,
     ctxSwitchesPerSec: t.ctxSwitchesPerSec.mean, ctxSwitchesPerSecMedian: t.ctxSwitchesPerSec.median,
+    threadsAppeared: t.threadsAppeared, threadsVanished: t.threadsVanished,
     ioBytesPerSec: t.ioBytesPerSec.mean,
     encodesPerSec: diag?.encodesPerSec ?? null, repeatsPerSec: diag?.repeatsPerSec ?? null, sendsPerSec: diag?.sendsPerSec ?? null,
     videoPktsPerSec: client?.videoPktsPerSec ?? null, audioPktsPerSec: client?.audioPktsPerSec ?? null,
@@ -386,7 +451,7 @@ export function stateSummary({ proc, diag, gpu, client = null }) {
 
 // The flat figures of stateSummary, compared across runs.
 export const KEY_FIGURES = ['cpuPctMean', 'cpuPctP95', 'privateMBMean', 'privateMBMax', 'privateMBPerHour', 'threadsMean', 'handlesMean',
-  'ctxSwitchesPerSec', 'encodesPerSec', 'repeatsPerSec', 'sendsPerSec', 'videoPktsPerSec', 'audioPktsPerSec', 'wireKbps', 'gpuUtilMedian', 'encoderUtilMedian'];
+  'ctxSwitchesPerSec', 'threadsAppeared', 'threadsVanished', 'encodesPerSec', 'repeatsPerSec', 'sendsPerSec', 'videoPktsPerSec', 'audioPktsPerSec', 'wireKbps', 'gpuUtilMedian', 'encoderUtilMedian'];
 
 // [{ run, states: { name: stateSummary } }] -> { name: { figure: { runs: [per run], median } } }.
 // Per-run values rather than pooled samples: GOAL-50 R5 compares runs, and a run's samples are
@@ -409,7 +474,7 @@ export function aggregateRuns(runs) {
 export function formatState(label, s) {
   const f = (v, unit = '') => (v == null ? '-' : `${v}${unit}`);
   return `${label.padEnd(18)} cpu ${f(s.cpuPctMean, '%')} (p95 ${f(s.cpuPctP95, '%')})  private ${f(s.privateMBMean)} MB (max ${f(s.privateMBMax)}, ${f(s.privateMBPerHour)} MB/h)`
-    + `  threads ${f(s.threadsMean)}  handles ${f(s.handlesMean)}  cs/s ${f(s.ctxSwitchesPerSec)}`
+    + `  threads ${f(s.threadsMean)}  handles ${f(s.handlesMean)}  cs/s ${f(s.ctxSwitchesPerSec)} (threads +${f(s.threadsAppeared)} -${f(s.threadsVanished)})`
     + `  enc/s ${f(s.encodesPerSec)} (repeats ${f(s.repeatsPerSec)})  send/s ${f(s.sendsPerSec)}`
     + `  audio pkt/s ${f(s.audioPktsPerSec)}  wire ${f(s.wireKbps)} kb/s  gpu ${f(s.gpuUtilMedian, '%')} enc ${f(s.encoderUtilMedian, '%')}`;
 }
@@ -481,11 +546,11 @@ export function startGpuSampler(dir) {
 
 // The counter sampler: one PowerShell for a state, printing proc.csv lines. Each loop takes one
 // Get-Counter sample (two raw readings a second apart, for the rates) of every counter of the
-// image's processes and keeps the instances whose "ID Process" is one of ours; every ~10 s it adds
-// the context-switch rate per PID from the threads' raw CIM counters (see the script). It asks again each second instead of using -Continuous
-// because -Continuous expands the wildcards once: threads started later (a session's encoder and
-// sender threads) would be missed, and thread instance names are indexes that shift as threads
-// exit. Numbers are printed in the invariant culture so a decimal comma can't split a column.
+// image's processes and keeps the instances whose "ID Process" is one of ours; every ~10 s it also
+// writes each thread's context-switch total to threads.csv (see the script). It asks again each
+// second instead of using -Continuous because -Continuous expands the wildcards once, and process
+// instance names shift as processes exit. Numbers are printed in the invariant culture so a decimal
+// comma can't split a column.
 const PROC_SAMPLER = String.raw`
 $ErrorActionPreference = 'SilentlyContinue'
 $image = $env:WS_PROC_IMAGE
@@ -495,40 +560,31 @@ $names = 'ID Process', '% Processor Time', 'Private Bytes', 'Working Set', 'Thre
 $procPaths = @($names | ForEach-Object { "\Process($image*)\$_" })
 $re = [regex]::new('\\(process)\((.+)\)\\([^\\]+)$', 'IgnoreCase')
 $inv = [Globalization.CultureInfo]::InvariantCulture
-# Context switches come from the threads' raw counters through CIM, every ~10 s, as a rate over
-# the threads present in both readings: a Get-Counter wildcard over \Thread(...) walks every
-# thread on the machine and takes minutes per sample, so it can't run each second.
-function Read-Switches {
-  $out = @{}
+# Context switches come from the threads' raw counters through CIM, every ~10 s: a Get-Counter
+# wildcard over \Thread(...) walks every thread on the machine and takes minutes per sample, so it
+# can't run each second. Only the totals are written, one line per process with "<thread ID>:<total>"
+# for each thread; the harness matches the threads and works out the rate (threadRates).
+$threadsCsv = [IO.StreamWriter]::new($env:WS_THREADS_CSV, $false)
+$threadsCsv.AutoFlush = $true
+$threadsCsv.WriteLine('time_ms,ts_100ns,pid,threads')
+function Write-Switches([long]$at) {
   foreach ($id in $want.Keys) {
-    $rows = Get-CimInstance Win32_PerfRawData_PerfProc_Thread -Filter "IDProcess=$id" -Property Name, ContextSwitchesPersec, Timestamp_Sys100NS
-    $t = @{}; $ts = 0
-    foreach ($r in @($rows)) { $t[$r.Name] = [double]$r.ContextSwitchesPersec; $ts = [double]$r.Timestamp_Sys100NS }
-    if ($ts -gt 0) { $out[$id] = @{ ts = $ts; threads = $t } }
+    $rows = Get-CimInstance Win32_PerfRawData_PerfProc_Thread -Filter "IDProcess=$id" -Property Name, IDThread, ContextSwitchesPersec, Timestamp_Sys100NS
+    $totals = @(); $ts = 0
+    foreach ($r in @($rows)) { if ($r) { $totals += "$($r.IDThread):$($r.ContextSwitchesPersec)"; $ts = $r.Timestamp_Sys100NS } }
+    if ($ts -gt 0) { $threadsCsv.WriteLine("$at,$ts,$id,$($totals -join ' ')") }
   }
-  return $out
 }
-$prevSw = Read-Switches
+Write-Switches ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
 $lastSw = [DateTime]::UtcNow
-[Console]::Out.WriteLine('time_ms,pid,cpu_pct,private_bytes,working_set,threads,handles,io_bytes_per_s,ctx_switches_per_s')
+[Console]::Out.WriteLine('time_ms,pid,cpu_pct,private_bytes,working_set,threads,handles,io_bytes_per_s')
 [Console]::Out.Flush()
 while ($true) {
   $set = Get-Counter -Counter $procPaths -SampleInterval 1 -MaxSamples 1
   if (-not $set) { Start-Sleep -Milliseconds 500; continue }
   $ms = ([DateTimeOffset]$set.Timestamp).ToUnixTimeMilliseconds()
-  $ctx = @{}
-  if (([DateTime]::UtcNow - $lastSw).TotalSeconds -ge 10) {
-    $sw = Read-Switches
-    foreach ($id in $sw.Keys) {
-      if (-not $prevSw.ContainsKey($id)) { continue }
-      $a = $prevSw[$id]; $b = $sw[$id]; $dt = ($b.ts - $a.ts) / 1e7
-      if ($dt -le 0) { continue }
-      $sum = 0.0
-      foreach ($k in $b.threads.Keys) { if ($a.threads.ContainsKey($k) -and $b.threads[$k] -ge $a.threads[$k]) { $sum += $b.threads[$k] - $a.threads[$k] } }
-      $ctx[$id] = $sum / $dt
-    }
-    $prevSw = $sw; $lastSw = [DateTime]::UtcNow
-  }
+  # The sample's own time, so the harness can put the rate on this sample's rows.
+  if (([DateTime]::UtcNow - $lastSw).TotalSeconds -ge 10) { Write-Switches $ms; $lastSw = [DateTime]::UtcNow }
   $proc = @{}
   foreach ($s in $set.CounterSamples) {
     $m = $re.Match($s.Path)
@@ -540,9 +596,8 @@ while ($true) {
   foreach ($p in $proc.Values) {
     $id = [int]$p['id process']
     if (-not $want.ContainsKey($id)) { continue }
-    $cs = if ($ctx.ContainsKey($id)) { $ctx[$id].ToString('F1', $inv) } else { '' }
-    $line = [string]::Format($inv, '{0},{1},{2:F3},{3:F0},{4:F0},{5:F0},{6:F0},{7:F1},{8}', $ms, $id,
-      $p['% processor time'], $p['private bytes'], $p['working set'], $p['thread count'], $p['handle count'], $p['io data bytes/sec'], $cs)
+    $line = [string]::Format($inv, '{0},{1},{2:F3},{3:F0},{4:F0},{5:F0},{6:F0},{7:F1}', $ms, $id,
+      $p['% processor time'], $p['private bytes'], $p['working set'], $p['thread count'], $p['handle count'], $p['io data bytes/sec'])
     [Console]::Out.WriteLine($line)
   }
   [Console]::Out.Flush()
@@ -550,14 +605,14 @@ while ($true) {
 `;
 
 // Starts the counter sampler for `pids` (processes of `image`, the exe name without .exe),
-// writing <dir>/proc.csv. stop() kills that one PowerShell.
+// writing <dir>/proc.csv and <dir>/threads.csv. stop() kills that one PowerShell.
 async function startProcSampler(dir, pids, image) {
   const script = join(dir, 'procstat.ps1');
   await writeFile(script, PROC_SAMPLER);
   const out = createWriteStream(join(dir, 'proc.csv'));
   const child = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script], {
     stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
-    env: { ...process.env, WS_PROC_IMAGE: image, WS_PROC_PIDS: pids.join(' ') },
+    env: { ...process.env, WS_PROC_IMAGE: image, WS_PROC_PIDS: pids.join(' '), WS_THREADS_CSV: join(dir, 'threads.csv') },
   });
   child.stdout.pipe(out);
   let err = '';
@@ -874,7 +929,8 @@ async function main() {
     for (const state of STATES) {
       const w = runResult.windows[state];
       if (!w?.to) continue;
-      const procRows = parseProcCsv(await readFile(join(w.dir, 'proc.csv'), 'utf8').catch(() => ''));
+      const rates = threadRates(parseThreadCsv(await readFile(join(w.dir, 'threads.csv'), 'utf8').catch(() => '')));
+      const procRows = withThreadRates(parseProcCsv(await readFile(join(w.dir, 'proc.csv'), 'utf8').catch(() => '')), rates);
       const gpuRows = parseGpuCsv(await readFile(join(w.dir, 'gpu.csv'), 'utf8').catch(() => ''));
       const proc = summarizeProc(procRows, w.from, w.to, roles);
       if (!proc.total.samples) runResult.problems.push(`${state}: no counter samples (see ${join(w.dir, 'proc.err.txt')})`);

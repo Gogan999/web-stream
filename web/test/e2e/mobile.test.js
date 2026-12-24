@@ -147,9 +147,13 @@ test('phone: touch input, on-screen keyboard and small-screen toolbar', { timeou
   assert.ok(got.indexOf(abs) < got.findIndex((e) => e.type === 'mouse-button'));
 
   await clearLog();
-  await touch('touchStart', [{ x: cx - 40, y: cy, id: 1 }]);
-  await touch('touchMove', [{ x: cx - 60, y: cy, id: 1 }]);
-  await touch('touchStart', [{ x: cx - 60, y: cy, id: 1 }, { x: cx + 40, y: cy, id: 2 }]);
+  // All sent at once: the page takes one finger for a drag when the second is over SECOND_FINGER_MS
+  // late (touch.js), which waiting for an answer to each step on a busy machine can make it.
+  await Promise.all([
+    touch('touchStart', [{ x: cx - 40, y: cy, id: 1 }]),
+    touch('touchMove', [{ x: cx - 60, y: cy, id: 1 }]),
+    touch('touchStart', [{ x: cx - 60, y: cy, id: 1 }, { x: cx + 40, y: cy, id: 2 }]),
+  ]);
   for (let i = 1; i <= 8; i++) await touch('touchMove', [{ x: cx - 60 - i * 10, y: cy, id: 1 }, { x: cx + 40 + i * 10, y: cy, id: 2 }]);
   await touch('touchEnd', []);
   await client.waitForTimeout(200);

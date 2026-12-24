@@ -1496,10 +1496,12 @@ impl Media {
             self.error("the host resolution is still changing; try again in a moment".into());
             return;
         }
-        // Until it is back, another display would be changed in its place.
+        // Until the chosen display is back, another would be changed in its place; with none chosen,
+        // the wait decides which one it is.
         if self.waking.is_some()
-            && !block_in_place(ws_capture::list_displays)
-                .is_ok_and(|d| wake::listed(&d, &[self.display]))
+            && (self.display.is_none()
+                || !block_in_place(ws_capture::list_displays)
+                    .is_ok_and(|d| wake::listed(&d, &[self.display])))
         {
             self.error("the monitors are still waking; try again in a moment".into());
             return;

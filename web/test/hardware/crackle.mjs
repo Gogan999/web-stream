@@ -51,10 +51,11 @@
 //                    capture the player stops its stream in each, as when a game goes quiet
 //   --seconds N      how much audio is scored in each run; default 60
 //   --runs N         default 3
-//   --buffer LIST    ms of the browser's jitterBufferTarget; default unset, what the client leaves it
-//                    at. Named twice, a value runs twice: how much do equal runs differ?
+//   --buffer LIST    ms of the browser's jitterBufferTarget, or unset; default what the client sets.
+//                    Named twice, a value runs twice: how much do equal runs differ?
 //   --seed N         which packets the first run loses and holds up, the next ones by N + 1, ...;
-//                    default 1
+//                    default 1. Builds that start with a packet of silence lose the sound one packet
+//                    earlier than those that do not
 //   --bin-dir DIR    where the three examples are; default target/release/examples
 //   --out FILE       default target/crackle/<time>.jsonl
 import { execFile } from 'node:child_process';
@@ -66,6 +67,7 @@ import { parseArgs, promisify } from 'node:util';
 import { playThroughBrowser } from '../lib/audio.js';
 import { RATE, cardClock, estimates, lateness, limiterGain, linkTimes, pausePattern, problems, redundancy, score, scoreBlocks, scoreWire, softClip, statsDelta, stretches, testSignal, trace } from '../lib/crackle.js';
 import { parseRate, rateAt } from '../lib/impair.js';
+import { AUDIO_BUFFER_MS } from '../../js/session.js';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const exe = process.platform === 'win32' ? '.exe' : '';
@@ -94,7 +96,7 @@ const { values: opts } = parseArgs({
     pauses: { type: 'boolean', default: false },
     seconds: { type: 'string', default: '60' },
     runs: { type: 'string', default: '3' },
-    buffer: { type: 'string', default: 'unset' },
+    buffer: { type: 'string', default: String(AUDIO_BUFFER_MS) },
     seed: { type: 'string', default: '1' },
     'bin-dir': { type: 'string', default: join(repo, 'target/release/examples') },
     out: { type: 'string', default: join(repo, 'target/crackle', `${new Date().toISOString().replace(/[:.]/g, '-')}.jsonl`) },
@@ -222,8 +224,11 @@ async function measure(arm, run) {
     const last = r.log.match(/STATS .*/g)?.at(-1) ?? '';
     const bandwidth = estimates(r.log);
     const rows = trace(samples, r.wire, r.startedAt);
+    // The silence the host starts a session with, in builds that do.
+    const silent = r.wire.length - skip - r.sent.packets;
+    const onWire = skip + Math.max(0, silent);
     const card = captured || arm.ppm ? { frameMs: arm.frameMs / (1 + arm.ppm / 1e6), clockAt: cardClock(pauses, arm.ppm) } : { frameMs: arm.frameMs };
-    const late = (time) => lateness(r.wire, r.resends, { skip, ...card, startedAt: r.startedAt, time });
+    const late = (time) => lateness(r.wire, r.resends, { skip: onWire, ...card, startedAt: r.startedAt, time });
     const browser = score(heard, r.recording, scoring);
     const red = redundancy(r.wire, browser.clicks, r.startedAt);
     const result = {
@@ -236,9 +241,10 @@ async function measure(arm, run) {
       videoKbps: arm.video ? Number(last.match(/video_kbps=(\d+)/)?.[1]) : 0,
       underruns: captured ? Number(r.log.match(/UNDERRUNS (\d+)/)[1]) : 0,
       encoder: await encoderStep(packetsFile, { frameMs: arm.frameMs, skip, signal, scoring }),
-      wire: scoreWire(r.wire, { skip, samples: (RATE / 1000) * arm.frameMs }),
+      wire: scoreWire(r.wire, { skip: onWire, samples: (RATE / 1000) * arm.frameMs }),
       browser,
       red,
+      silent,
       redNever: /^(on|toggle)/.test(arm.red) && !red.changes.length,
       recorder: scoreBlocks(r.blocks),
       stats: statsDelta(r.atLead, r.stats),

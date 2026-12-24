@@ -170,7 +170,9 @@ test('a block lost by the recorder makes the run invalid, bunching at the start 
 test('a player that ran dry makes the run invalid, and so does redundancy that never came', () => {
   const fine = { encoder: { complete: true }, browser: { complete: true }, recorder: scoreBlocks([]) };
   assert.deepEqual(problems(fine), []);
-  assert.deepEqual(problems({ ...fine, underruns: 2, redNever: true }), ['the player ran dry 2 times', 'audio never went out twice']);
+  assert.deepEqual(problems({ ...fine, silent: 1 }), []);
+  assert.deepEqual(problems({ ...fine, silent: -1 }), ['-1 packets more than were encoded']);
+  assert.deepEqual(problems({ ...fine, underruns: 2, redNever: true, silent: 2 }), ['the player ran dry 2 times', 'audio never went out twice', '2 packets more than were encoded']);
 });
 
 test('a concealment is shown beside the late packet', () => {

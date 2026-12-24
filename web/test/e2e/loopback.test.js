@@ -47,7 +47,7 @@ test('client streams from mock host, sends input and switches display', { timeou
 
   const hostLog = () => host.evaluate(() => window.mockLog);
 
-  // Low-latency playout on every receiver; audio is answered sendrecv.
+  // Video plays at once, audio keeps a little in hand; audio is answered sendrecv.
   const pcInfo = await client.evaluate(() => {
     const pc = window.__pcs.at(-1);
     return {
@@ -57,7 +57,7 @@ test('client streams from mock host, sends input and switches display', { timeou
     };
   });
   assert.equal(pcInfo.jbt.video, 0);
-  assert.equal(pcInfo.jbt.audio, null);
+  assert.equal(pcInfo.jbt.audio, 25);
   assert.ok(pcInfo.stereo);
   assert.equal(pcInfo.audioDir, 'sendrecv');
 

@@ -241,6 +241,19 @@ mod tests {
     }
 
     #[test]
+    fn the_silent_packet_is_10_ms_of_silence() {
+        let mut decoder = opus::Decoder::new(SAMPLE_RATE, Channels::Stereo).unwrap();
+        let mut out = [1f32; 4 * FRAME_SAMPLES * CHANNELS];
+        let n = decoder
+            .decode_float(&ws_proto::SILENT_OPUS, &mut out, false)
+            .unwrap();
+        assert_eq!(n, FRAME_SAMPLES);
+        assert_eq!(n as u64 * 1_000 / 48, ws_proto::SILENT_OPUS_MICROS);
+        let peak = out[..n * CHANNELS].iter().fold(0f32, |p, s| p.max(s.abs()));
+        assert!(peak < 1e-6, "{peak}");
+    }
+
+    #[test]
     fn timestamps_follow_samples_not_read_jitter() {
         let mut enc = OpusFrameEncoder::new(DEFAULT_BITRATE).unwrap();
         let start = Instant::now();

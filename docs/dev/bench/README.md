@@ -45,7 +45,7 @@ screens; count frames from the touch to the phone screen going white.
 
 ## Decomposing WebRTC delay
 
-web-stream already minimises the browser jitter buffer (`jitterBufferTarget = 0`). The remaining places WebRTC can
+web-stream already minimises the browser's video jitter buffer (`jitterBufferTarget = 0`). The remaining places WebRTC can
 add delay: jitter buffer if the browser ignores the hint (check `jitter buf` in stats), decoder queue (hardware vs
 software), render path (`recv->display`), host pacer/BWE headroom, and large keyframes. A custom protocol
 (WebTransport + WebCodecs) only changes the playout/jitter-buffer portion; measure that portion first.

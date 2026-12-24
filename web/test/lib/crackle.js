@@ -367,7 +367,7 @@ export function scoreBlocks(blocks) {
 
 // Why a run's numbers cannot be used; empty when they can. `underruns` is how often the player that a
 // capture listened to had nothing to play, and `redNever` that audio was to go out twice and did not.
-export function problems({ encoder, browser, recorder, underruns = 0, redNever = false }) {
+export function problems({ encoder, browser, recorder, underruns = 0, redNever = false, silent = 0 }) {
   const out = [];
   for (const [name, s] of Object.entries({ encoder, browser })) {
     if (!s.complete) out.push(`${name} audio ends at ${s.reached} s`);
@@ -376,6 +376,9 @@ export function problems({ encoder, browser, recorder, underruns = 0, redNever =
   if (recorder.otherRate) out.push('recorded at another sample rate');
   if (underruns) out.push(`the player ran dry ${underruns} times`);
   if (redNever) out.push('audio never went out twice');
+  // One is the silence a session starts with. Otherwise it is not known where on the wire the scored
+  // part begins.
+  if (silent < 0 || silent > 1) out.push(`${silent} packets more than were encoded`);
   return out;
 }
 

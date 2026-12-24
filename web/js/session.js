@@ -19,10 +19,17 @@ const BYE_TEXT = {
   revoked: 'Disconnected: this browser was unpaired',
 };
 
-// Play video frames as soon as they decode instead of smoothing with a jitter buffer.
-export function minimizePlayout(receiver) {
-  if (receiver.track?.kind !== 'video') return;
-  try { receiver.jitterBufferTarget = 0; } catch { /* unsupported */ }
+// How much game audio the browser tries to have in hand, in ms. By itself it wants 20 on a good link,
+// and lets that run down to a single packet as the two clocks drift apart; then the next packet to be
+// a moment late is heard. On a worse link it wants more than this anyway.
+export const AUDIO_BUFFER_MS = 25;
+
+// Play video frames as soon as they decode instead of smoothing with a jitter buffer. Safari has the
+// setting from version 27 on.
+export function setPlayoutBuffer(receiver) {
+  const ms = { video: 0, audio: AUDIO_BUFFER_MS }[receiver.track?.kind];
+  if (ms === undefined) return;
+  try { receiver.jitterBufferTarget = ms; } catch { /* unsupported */ }
 }
 
 // Marks the answer's Opus as stereo.
@@ -118,7 +125,7 @@ export class Session extends EventTarget {
     const stream = new MediaStream();
     const stream2 = new MediaStream();
     pc.ontrack = (e) => {
-      minimizePlayout(e.receiver);
+      setPlayoutBuffer(e.receiver);
       const lane = e.track.kind === 'video'
         ? pc.getTransceivers().filter((t) => t.receiver.track.kind === 'video').indexOf(e.transceiver)
         : 0;
@@ -155,7 +162,7 @@ export class Session extends EventTarget {
 
     await pc.setRemoteDescription({ type: 'offer', sdp });
     for (const t of pc.getTransceivers()) {
-      minimizePlayout(t.receiver);
+      setPlayoutBuffer(t.receiver);
       // Audio is always answered sendrecv.
       if (t.receiver.track.kind === 'audio') {
         t.direction = 'sendrecv';

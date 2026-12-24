@@ -287,7 +287,7 @@ async function receive({ bufferMs, recorder }) {
 // 128 kb/s in 10 ms frames; the rest at `kbps` and `frameMs`. Resolves to the recording (same
 // layout, starting when the page connected), the inbound-rtp statistics when the lead ended
 // (`atLead`) and at the end (`stats`), and what the sender says it sent. A null `bufferMs` leaves
-// the jitter buffer as the client does.
+// the jitter buffer to the browser.
 //
 // `mode` is how the sender treats redundancy (audio_path.rs). With `loss` ({ rate, burst, seed })
 // the media goes through a relay that drops audio packets after the lead (`lossPattern`, its seconds

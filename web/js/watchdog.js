@@ -12,15 +12,21 @@
 // - One complete frame came and is still not decoded BROKEN_MS later. That is the still desktop
 //   whose decoder is stuck; the limit leaves room for the next repeat to be decoded.
 // - Packets are missing (`packetsLost`, `nackCount`) and nothing has decoded for BROKEN_MS since:
-//   the stream is broken by loss. A resend that arrives ends it, and even at 3% loss and 200 ms of
-//   round trip one packet has to be lost five times over to take that long. Losing the last packet
-//   of a still picture starts nothing until the next repeat shows the gap. It takes a second look
-//   to be sure of a loss that was counted together with a decoded frame, since that frame may be
-//   the very one the resend completed: either the count grows again (the browser repeats its NACKs)
-//   or original packets keep coming with nothing decoded, which a still desktop's don't.
+//   the stream is broken by loss. A resend that arrives ends it, and one that can still come does
+//   so well within that time: the host forgets a packet as soon as it sends another one 250 ms or
+//   more later (`max_resend_age`). At 200 ms of round trip only the first request of a stream in
+//   motion is in time, so a packet lost twice in a row is gone for good, which at 3% loss happens
+//   about once a second at 1000 packets/s. Then only a keyframe helps, and asking is right; the
+//   host doesn't take such asks for one long stall, since frames decode between them. Losing the
+//   last packet of a still picture starts nothing until the next repeat shows the gap, and by then
+//   the host has forgotten it. It takes a second look to be sure of a loss that was counted
+//   together with a decoded frame, since that frame may be the very one the resend completed:
+//   either the count grows again (the browser repeats its NACKs) or original packets keep coming
+//   with nothing decoded, which a still desktop's don't.
 // - Only bytes keep coming, with nothing missing. That is padding, or a large keyframe still
 //   crossing a slow link, where asking for another would start it over. Two whole repeats of a
-//   still picture can also be lost before a third shows it. So this waits SLOW_STALL_MS, as does
+//   still picture can also be lost before a third shows it, and until then nothing is known to be
+//   missing. So this waits SLOW_STALL_MS, as does
 //   loss before the first picture: that one is the large keyframe, and the browser asks for another
 //   by itself (PLI) while it has none. Browsers without the counters above only have this way.
 //
@@ -38,8 +44,8 @@ export const POLL_MS = 250;
 export const STALL_MS = 1000;
 // A little under five polls, so that a poll that comes a few ms early doesn't cost one more.
 export const BROKEN_MS = 1200;
-// Room for a still desktop to lose two repeats in a row and have them resent once the third shows
-// the gap: over 3 s without a frame, and nothing wrong.
+// Room for a large keyframe to cross a slow link, and for a still desktop to lose two repeats in a
+// row before the third shows the gap: over 3 s without a frame.
 export const SLOW_STALL_MS = 3500;
 export const RETRY_MS = 2000;
 
@@ -94,6 +100,9 @@ export class StallWatchdog {
 
   reset() {
     this.last = null;
+    // When bytes last came. Kept when a frame is decoded, unlike the rest: an outage can begin right
+    // after one.
+    this.heardAt = null;
     this.clear();
   }
 
@@ -126,6 +135,10 @@ export class StallWatchdog {
     };
     const prev = this.last;
     this.last = cur;
+    // Bytes after a silence this long follow an outage. A first look, or one at a new connection,
+    // has nothing to compare with and counts as hearing something.
+    const outage = this.heardAt != null && now - this.heardAt > QUIET_MS;
+    if (!prev || cur.bytes !== prev.bytes) this.heardAt = now;
     if (!prev) return false;
     if (cur.bytes < prev.bytes) { // the counts are those of a new connection
       this.clear();
@@ -140,8 +153,8 @@ export class StallWatchdog {
     let slow = false;
     let stuck = false;
     if (cur.bytes !== prev.bytes) {
-      // An outage: what was missing before it may only be on its way.
-      if (this.bytes.latest != null && now - this.bytes.latest > QUIET_MS) {
+      // What was missing before an outage may only be on its way.
+      if (outage) {
         this.undecodedAt = null;
         this.lostAt = null;
       }
@@ -161,7 +174,7 @@ export class StallWatchdog {
 
   // Whether a frame, or a missing packet, has been waited for too long on a link that is alive.
   isBroken(now) {
-    if (this.bytes.latest == null || now - this.bytes.latest > LIVE_MS) return false;
+    if (now - this.heardAt > LIVE_MS) return false;
     const since = (at) => (at == null ? 0 : now - at);
     // The time original packets kept coming, not the time since the first: one repeat of a still
     // picture is not a stream that goes on without being decoded.

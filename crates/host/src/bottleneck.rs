@@ -19,6 +19,13 @@
 //!
 //! A step up that the other controller masks is not passed on: that size was not tried.
 //!
+//! `Bottleneck` counts a step up it was only told of for [`TOLD_FLAP_WINDOW`], not for the whole
+//! [`FLAP_WINDOW`]. A decoder too slow for a size shows it within seconds, while a link that dips
+//! every minute and a half often has a step up of `AutoScale` in the last minute. A dip the host
+//! doesn't see reads as a slow decoder, so with the long window each one doubled the wait of a
+//! viewer whose decoder is fast, until the wait was longer than the time between two dips and the
+//! picture stayed at the smallest size.
+//!
 //! **Measurement switch:** `WS_G50_FLAP=old` (read once) keeps the two histories apart, as before.
 
 use std::collections::VecDeque;
@@ -41,6 +48,9 @@ const RELIEF_AFTER: Duration = Duration::from_secs(25);
 const MAX_RELIEF_AFTER: Duration = Duration::from_secs(200);
 /// A limiter back this soon after a step up means the size didn't hold.
 const FLAP_WINDOW: Duration = Duration::from_secs(60);
+/// The same for a step up that [`AutoScale`] made (see the module docs): the [`NEEDED`] seconds, and
+/// room for the pipeline to restart at the new size and for the browser's report to arrive.
+const TOLD_FLAP_WINDOW: Duration = Duration::from_secs(8);
 /// Browser reports older than this are ignored.
 pub(crate) const CLIENT_STATS_TTL: Duration = Duration::from_secs(3);
 /// Encode (capture to encoded) over this many frame times is too slow.
@@ -123,8 +133,10 @@ pub(crate) struct Bottleneck {
     last_decode_ms: f32,
     last_step_change: Option<Instant>,
     quiet_since: Option<Instant>,
-    /// The last step up, its own or one it was told of ([`Self::picture_grew`]).
+    /// Its own last step up.
     last_relief: Option<Instant>,
+    /// When the picture last grew, whichever controller let it ([`Self::picture_grew`]).
+    last_growth: Option<Instant>,
     relief_after: Option<Duration>,
     current: Limiter,
     /// What the last step down was for.
@@ -180,10 +192,18 @@ impl Bottleneck {
         self.step
     }
 
-    /// The picture grew, whichever controller let it: a limiter back soon after means the larger
-    /// size didn't hold (see [`share_step_up`]).
+    /// The picture grew, whichever controller let it: a limiter back within [`TOLD_FLAP_WINDOW`]
+    /// means the larger size didn't hold (see [`share_step_up`]).
     fn picture_grew(&mut self, now: Instant) {
-        self.last_relief = Some(now);
+        self.last_growth = Some(now);
+    }
+
+    /// Whether a limiter at `now` comes so soon after a step up that the larger size didn't hold.
+    fn flapped(&self, now: Instant) -> bool {
+        let within = |at: Option<Instant>, window: Duration| {
+            at.is_some_and(|t| now.saturating_duration_since(t) < window)
+        };
+        within(self.last_relief, FLAP_WINDOW) || within(self.last_growth, TOLD_FLAP_WINDOW)
     }
 
     pub(crate) fn reset(&mut self) {
@@ -243,10 +263,7 @@ impl Bottleneck {
                 self.quiet_since = None;
                 let at = self.step.max(auto_step);
                 if cooled && at < last {
-                    if self
-                        .last_relief
-                        .is_some_and(|t| now.saturating_duration_since(t) < FLAP_WINDOW)
-                    {
+                    if self.flapped(now) {
                         let wait = self.relief_after.unwrap_or(RELIEF_AFTER) * 2;
                         self.relief_after = Some(wait.min(MAX_RELIEF_AFTER));
                     }
@@ -700,14 +717,43 @@ mod tests {
     }
 
     #[test]
+    fn a_fast_viewer_gets_the_full_size_back_after_every_dip() {
+        // Each dip reads as a slow decoder and comes 40 s after `AutoScale`'s last step up: soon
+        // enough for `FLAP_WINDOW`, though the size held until then.
+        let viewer = Viewer {
+            falls_unseen: true,
+            ..FAST
+        };
+        let link = |i: u64| if i % 100 < 30 { 2 } else { 20 };
+        let steps = simulate(true, (W, H), 1500, viewer, link);
+        assert_eq!(steps, simulate(false, (W, H), 1500, viewer, link));
+        let full: Vec<u64> = steps.iter().filter(|s| s.1 == 0).map(|s| s.0).collect();
+        let wanted: Vec<u64> = (0..15).map(|dip| dip * 100 + 62).collect();
+        assert_eq!(full, wanted, "{steps:?}");
+    }
+
+    #[test]
+    fn a_step_up_it_was_told_of_counts_only_for_a_few_seconds() {
+        for (quiet, wait) in [(0, Some(RELIEF_AFTER * 2)), (6, None)] {
+            let mut r = Run::new();
+            r.b.picture_grew(r.t);
+            r.seconds(quiet, host(8.0), Some(client(4.0)));
+            // Three slow seconds make a step down.
+            let o = r.seconds(3, host(8.0), Some(client(15.0)));
+            assert_eq!(steps(&o), vec![1]);
+            assert_eq!(r.b.relief_after, wait, "after {quiet} quiet seconds");
+        }
+    }
+
+    #[test]
     fn a_step_up_that_changes_nothing_on_screen_is_not_shared() {
         let now = Instant::now();
         let (mut auto, mut b) = (AutoScale::default(), Bottleneck::default());
         share_step_up(now, 2, 2, &mut auto, &mut b);
         share_step_up(now, 1, 2, &mut auto, &mut b);
-        assert_eq!(b.last_relief, None);
+        assert_eq!(b.last_growth, None);
         share_step_up(now, 2, 1, &mut auto, &mut b);
-        assert_eq!(b.last_relief, Some(now));
+        assert_eq!(b.last_growth, Some(now));
     }
 
     #[test]

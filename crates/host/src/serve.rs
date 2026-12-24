@@ -103,6 +103,10 @@ pub async fn serve_with(
     let mut net = Network::start(&opts, extension).await?;
     let (media_stop, media_stop_rx) = oneshot::channel();
     let (files, files_rx) = mpsc::channel(8);
+    #[expect(
+        clippy::expect_used,
+        reason = "a new Network has them, and this is the only take"
+    )]
     let transport_events = net.transport_events.take().expect("events not taken yet");
     let media_task = tokio::spawn(media::run(
         net.transport.clone(),
@@ -116,6 +120,10 @@ pub async fn serve_with(
         events.clone(),
         media_stop_rx,
     ));
+    #[expect(
+        clippy::expect_used,
+        reason = "a new Network has them, and this is the only take"
+    )]
     let notices = net.notices.take().expect("notices not taken yet");
     tokio::spawn(forward_notices(notices, events.clone()));
 

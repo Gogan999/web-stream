@@ -265,6 +265,7 @@ impl Converter {
         if stale {
             self.input = Some(self.make_input(desc)?);
         }
+        #[expect(clippy::expect_used, reason = "set above when there was none")]
         let input = self.input.as_mut().expect("input just created");
         let out_view = input.out_view(&self.video_device, target.unwrap_or(&self.output))?;
 

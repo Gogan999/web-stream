@@ -4,6 +4,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, RichText};
+use ws_proto::lock::IgnorePoison;
 
 use crate::portcheck::{self, Input, Report, Verdict};
 use crate::repaint::repaint;
@@ -35,7 +36,7 @@ impl FirstRun {
     pub fn start_check(&self, input: Input, ctx: egui::Context) {
         let check = self.check.clone();
         {
-            let mut c = check.lock().unwrap();
+            let mut c = check.lock().ignore_poison();
             if c.running {
                 return;
             }
@@ -45,19 +46,19 @@ impl FirstRun {
             .name("ws-port-test".into())
             .spawn(move || {
                 let report = portcheck::run(&input);
-                let mut c = check.lock().unwrap();
+                let mut c = check.lock().ignore_poison();
                 c.running = false;
                 c.report = Some(report);
                 repaint(&ctx);
             });
         if spawned.is_err() {
-            self.check.lock().unwrap().running = false;
+            self.check.lock().ignore_poison().running = false;
         }
     }
 
     /// Whether the test is running, and its last report.
     pub fn report(&self) -> (bool, Option<Report>) {
-        let c = self.check.lock().unwrap();
+        let c = self.check.lock().ignore_poison();
         (c.running, c.report.clone())
     }
 }

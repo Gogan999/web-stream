@@ -66,7 +66,7 @@ import { execSync, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { percentile, summarize } from '../lib/metrics.js';
+import { percentile, pictureSign, summarize } from '../lib/metrics.js';
 import { armOrder, parseArms, queryFor } from './soak.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -165,6 +165,34 @@ async function openOn(x, y, file, query = '', { fullscreen = true } = {}) {
   return page;
 }
 
+// The browser's own video figures between two readings of probe.js's stats(), `secs` apart: all over that
+// time only. jitterBufferMs and decodeMsPerFrame are null when no frame came out in it.
+export function videoFigures(v0, v1, secs) {
+  const grew = (k) => v1[k] - v0[k];
+  const meanMs = (sum, count, digits) => (grew(count) > 0 && Number.isFinite(grew(sum)) ? +((grew(sum) / grew(count)) * 1000).toFixed(digits) : null);
+  return {
+    receivedFps: +(grew('framesDecoded') / secs).toFixed(1),
+    receivedMbps: +((grew('bytesReceived') * 8) / secs / 1e6).toFixed(2),
+    framesDecoded: grew('framesDecoded'),
+    framesDropped: grew('framesDropped'),
+    freezeCount: grew('freezeCount'),
+    packetsLost: grew('packetsLost'),
+    keyFrames: grew('keyFramesDecoded'),
+    decoder: v1.decoderImplementation,
+    codec: v1.codec ?? null,
+    decodeMsPerFrame: meanMs('totalDecodeTime', 'framesDecoded', 2),
+    jitterBufferMs: meanMs('jitterBufferDelay', 'jitterBufferEmittedCount', 1),
+  };
+}
+
+// Which of --displays is streamed, from 0: what the stamps say, or where none can be read, the display the
+// host last said it streams. Its ids start at 1, and --displays is in its order.
+export function streamedDisplay(steady, hostOut, count) {
+  const said = [...hostOut.matchAll(/streaming display=(\d+) config=/g)].at(-1)?.[1];
+  const at = steady.displays[0] ?? (said ? said - 1 : 0);
+  return at < count ? at : 0;
+}
+
 // Steady measurement of the client's stream: the stamps (latency, freezes, which display) and the
 // browser's own counters (what it decoded, dropped, lost), over `ms`.
 async function measure(client, ms) {
@@ -174,20 +202,15 @@ async function measure(client, ms) {
   const to = await now(client);
   const after = await client.evaluate(() => window.__probe.stats());
   const s = summarize(await collect(client), from, to);
-  const v0 = before.video, v1 = after.video, secs = (to - from) / 1000;
+  const video = videoFigures(before.video, after.video, (to - from) / 1000);
   return {
     ...s,
+    // What showed that there was a picture. With 'decoded' none of the stamp figures above are real.
+    picture: pictureSign({ stamped: s.frames, decoded: video.framesDecoded, codec: video.codec }),
     // Wall-clock span measured (ms since the epoch, this PC's clock), so host logs can be cut to it.
     window: [Math.round(from), Math.round(to)],
-    receivedFps: v1 && v0 ? +((v1.framesDecoded - v0.framesDecoded) / secs).toFixed(1) : null,
-    receivedMbps: v1 && v0 ? +(((v1.bytesReceived - v0.bytesReceived) * 8) / secs / 1e6).toFixed(2) : null,
-    framesDropped: v1.framesDropped - v0.framesDropped,
-    freezeCount: v1.freezeCount - v0.freezeCount,
-    packetsLost: v1.packetsLost - v0.packetsLost,
-    keyFrames: v1.keyFramesDecoded - v0.keyFramesDecoded,
+    ...video,
     rttMs: after.rttMs,
-    decoder: v1.decoderImplementation,
-    jitterBufferMs: v1.jitterBufferEmittedCount ? +((v1.jitterBufferDelay / v1.jitterBufferEmittedCount) * 1000).toFixed(1) : null,
   };
 }
 
@@ -350,7 +373,7 @@ async function run() {
     ? await launch(['--use-fake-device-for-media-stream', `--window-position=${x0},${y0 + 900}`, '--window-size=640,400'])
     : await launch(['--use-fake-device-for-media-stream'], { headless: true });
   const settings = { resolution: String(opts.height), fps: opts.fps, bitrate: String(opts.kbps), mouseMode: 'absolute', mic: false, ...opts.settings };
-  const { page: client, errors } = await connect(clientBrowser, host, { settings, query: opts.query });
+  const { page: client, errors } = await connect(clientBrowser, host, { settings, query: opts.query, ready: 'picture' });
   const [, config] = host.out.match(/streaming display=\d+ config=(.*)/) ?? [];
   report.streamingConfig = config ?? null;
   say(`connected; host says: ${config ?? '(no streaming line yet)'}`);
@@ -360,8 +383,12 @@ async function run() {
   say(`measuring ${opts.seconds} s of steady stream...`);
   const steady = await measure(client, opts.seconds * 1000);
   report.phases.steady = steady;
-  say(`  ${steady.receivedFps} fps received, ${steady.receivedMbps} Mb/s, latency p50 ${steady.latencyMs.p50} / p95 ${steady.latencyMs.p95} ms, ${steady.freezes} freezes, size ${steady.size}`);
-  if (!steady.frames) problem('no readable frames: is the source page on the streamed display, fullscreen?');
+  say(`  ${steady.receivedFps} fps received, ${steady.receivedMbps} Mb/s, latency p50 ${steady.latencyMs.p50} / p95 ${steady.latencyMs.p95} ms, ${steady.freezes} freezes, size ${steady.size}, decode ${steady.decodeMsPerFrame} ms a frame`);
+  if (!steady.picture) problem('no readable frames: is the source page on the streamed display, fullscreen?');
+  else if (steady.picture === 'decoded') say(`  no stamp could be read in the HEVC picture: only the browser's own figures count (${steady.freezeCount} freezes)`);
+  // The streamed display here, and again after the switching below.
+  const ids = Array.from({ length: synthetic ? opts.synthetic : opts.positions.length }, (_, i) => i);
+  const start = streamedDisplay(steady, host.out, ids.length);
   if (!opts.skip.includes('audio') && !synthetic) {
     if (steady.beeps < 3) problem(`heard ${steady.beeps} beeps in ${opts.seconds} s of game audio (is there a default output device?)`);
     else say(`  audio: ${steady.beeps} beeps, ${steady.audioLatencyMs.p50} ms late, sound ${steady.avOffsetMs} ms behind the picture`);
@@ -369,11 +396,9 @@ async function run() {
 
   // 4. Display switching.
   let switchOrder = [1, 0, 1, 0];
-  const ids = Array.from({ length: synthetic ? opts.synthetic : opts.positions.length }, (_, i) => i);
   if (!opts.skip.includes('switch') && ids.length > 1) {
     // Away from the display the stream started on and back, twice, so the later phases measure
     // the same display as the steady one (--host-arg --display picks it).
-    const start = steady.displays[0] ?? 0;
     const other = ids.find((i) => i !== start);
     switchOrder = [other, start, other, start];
     report.phases.switch = await switching(client, switchOrder);
@@ -382,12 +407,11 @@ async function run() {
     say('display switching skipped: only one display in --displays');
   }
 
-  // 5. Input: mouse and keys from the client, as the page on display 0 sees them.
+  // 5. Input: mouse and keys from the client, as the page on the streamed display sees them.
   if (!opts.skip.includes('input') && !synthetic) {
-    // The stream is on display 0 here: it starts on the primary one and the switching above ends there.
-    // (The display dropdown is in the collapsed settings panel, so selectOption could not click it.)
+    const target = sources[start];
     await sleep(1500);
-    await sources[0].evaluate(() => { window.__events.length = 0; });
+    await target.evaluate(() => { window.__events.length = 0; });
     const sentBefore = await client.evaluate(() => window.__probe.sends.length);
     const box = await client.locator('#video').boundingBox();
     await client.mouse.move(box.x + box.width * 0.2, box.y + box.height * 0.5);
@@ -396,12 +420,12 @@ async function run() {
     await client.keyboard.press('q'); await client.keyboard.press('w');
     await client.mouse.wheel(0, 120);
     await sleep(1500);
-    const events = await sources[0].evaluate(() => ({ events: window.__events, last: window.__lastMove }));
+    const events = await target.evaluate(() => ({ events: window.__events, last: window.__lastMove }));
     const count = (type) => events.events.filter((e) => e.type === type).length;
     const keys = new Set(events.events.filter((e) => e.type === 'keydown').map((e) => e.code));
     report.phases.input = { mousemoves: events.last?.moves ?? 0, mousedown: count('mousedown'), mouseup: count('mouseup'), wheel: count('wheel'), keys: [...keys], lastMove: events.last };
     say(`input: ${report.phases.input.mousemoves} mouse moves, ${report.phases.input.mousedown} clicks, keys ${[...keys].join(',') || 'none'}, ${report.phases.input.wheel} wheel`);
-    if (!report.phases.input.mousemoves) problem('no mouse movement reached the page on display 0 (is it under another window?)');
+    if (!report.phases.input.mousemoves) problem(`no mouse movement reached the page on display ${start} (is it under another window?)`);
     if (!report.phases.input.mousedown) problem('no mouse click reached the page');
     if (!keys.has('KeyQ') || !keys.has('KeyW')) problem(`keys did not reach the page (got ${[...keys].join(',') || 'none'})`);
     else {
@@ -413,7 +437,7 @@ async function run() {
       }
       if (opts.latencyKeys) await sleep(500);
       const sends = await client.evaluate((n) => window.__probe.sends.slice(n), sentBefore);
-      const latency = report.phases.input.latency = inputLatency(sends, await sources[0].evaluate(() => window.__events));
+      const latency = report.phases.input.latency = inputLatency(sends, await target.evaluate(() => window.__events));
       say(`  input latency p50 ${latency.totalMs.p50} / p95 ${latency.totalMs.p95} ms over ${latency.totalMs.n} clicks and keys (${latency.hostMs.p50} ms of it after the send)`);
       for (const [type, c] of Object.entries(latency.unmatched)) say(`  ${type} left out: ${c.sent} sent, ${c.arrived} arrived`);
     }

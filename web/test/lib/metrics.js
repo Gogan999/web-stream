@@ -10,6 +10,14 @@ export function percentile(values, p) {
 // A presentation gap at least this long counts as a freeze.
 export const FREEZE_MS = 200;
 
+// What shows that a picture came: readable stamps, or, with HEVC, whose stamps a browser sometimes gives
+// none of, frames decoded (which don't say that the picture is the right one). Null for neither: with any
+// other codec, no stamp means that the source page is not what is streamed.
+export function pictureSign({ stamped, decoded, codec }) {
+  if (stamped > 0) return 'stamps';
+  return /h265|hevc/i.test(codec ?? '') && decoded > 0 ? 'decoded' : null;
+}
+
 // Figures for the frames presented, and beeps heard, between `from` and `to` (Unix ms).
 export function summarize({ frames, beeps = [] }, from = -Infinity, to = Infinity) {
   const inWindow = frames.filter((f) => f.shown >= from && f.shown < to);

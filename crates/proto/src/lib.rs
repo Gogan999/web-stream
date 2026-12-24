@@ -6,6 +6,7 @@ pub mod control;
 pub mod cursor;
 pub mod display;
 pub mod input;
+pub mod lock;
 pub mod names;
 pub mod orientation;
 pub mod signaling;

@@ -133,6 +133,7 @@ async fn run_once(
         )
     })?;
     let _job = job::contain(&child);
+    #[expect(clippy::expect_used, reason = "piped where the command is built")]
     let stderr = child.stderr.take().expect("stderr is piped");
     let mut lines = BufReader::new(stderr).lines();
     let mut announced = false;

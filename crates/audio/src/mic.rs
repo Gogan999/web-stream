@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use opus::{Channels, Decoder};
 use tracing::debug;
+use ws_proto::lock::IgnorePoison;
 
 use crate::AudioError;
 use crate::convert::CHANNELS;
@@ -184,11 +185,11 @@ pub struct MicReceiver {
 impl MicReceiver {
     pub fn push(&self, rtp_seq: u16, opus_payload: &[u8]) {
         let payload = opus_payload.to_vec();
-        self.jitter.lock().unwrap().push(rtp_seq, payload);
+        self.jitter.lock().ignore_poison().push(rtp_seq, payload);
     }
 
     pub fn stats(&self) -> JitterStats {
-        self.jitter.lock().unwrap().stats()
+        self.jitter.lock().ignore_poison().stats()
     }
 }
 
@@ -223,7 +224,7 @@ impl MicSource {
     /// Fills `out` (interleaved stereo); plays silence where no audio is ready.
     pub fn fill(&mut self, out: &mut [f32]) {
         while self.pcm.len() < out.len() {
-            let pull = self.jitter.lock().unwrap().pull();
+            let pull = self.jitter.lock().ignore_poison().pull();
             let decoded = match &pull {
                 Pull::Packet(p) => self.decoder.decode_float(p, &mut self.scratch, false),
                 Pull::Skip(p) if p.is_empty() => continue,

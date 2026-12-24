@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use ws_audio::session::{self, Session};
 use ws_capture::{CaptureError, ModeChange};
 use ws_proto::DisplayId;
+use ws_proto::lock::IgnorePoison;
 
 use crate::session_helper::{self, read_frame, write_frame};
 
@@ -174,7 +175,7 @@ pub fn set_display_mode(
     let connector = ws_capture::connector(display)?;
     let session =
         session::active().ok_or_else(|| platform("nobody is signed in to a graphical session"))?;
-    let mut helper = HELPER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut helper = HELPER.lock().ignore_poison();
     if helper.as_ref().is_some_and(|h| h.session != session) {
         *helper = None;
     }
@@ -227,7 +228,7 @@ pub fn set_display_mode(
 
 /// Puts `display` back to the mode it had before [`set_display_mode`] changed it.
 pub fn restore_display_mode(display: DisplayId) -> ws_capture::Result<()> {
-    let mut helper = HELPER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut helper = HELPER.lock().ignore_poison();
     let Some(running) = helper.as_mut() else {
         return Ok(());
     };

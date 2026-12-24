@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { percentile, summarize } from '../lib/metrics.js';
+import { percentile, pictureSign, summarize } from '../lib/metrics.js';
 
 const frame = (frame, shown, latency = 40, display = 0) => ({ frame, display, shown, latency, network: latency / 2, width: 1280, height: 720 });
 
@@ -8,6 +8,14 @@ test('percentile', () => {
   assert.equal(percentile([], 50), null);
   assert.equal(percentile([5, 1, 3], 50), 3);
   assert.equal(percentile([1, 2, 3, 4], 100), 4);
+});
+
+test('the sign of a picture: stamps, or frames decoded only with HEVC', () => {
+  assert.equal(pictureSign({ stamped: 1, decoded: 0, codec: 'video/H265' }), 'stamps');
+  assert.equal(pictureSign({ stamped: 0, decoded: 60, codec: 'video/H265' }), 'decoded');
+  assert.equal(pictureSign({ stamped: 0, decoded: 0, codec: 'video/H265' }), null);
+  assert.equal(pictureSign({ stamped: 0, decoded: 60, codec: 'video/H264' }), null);
+  assert.equal(pictureSign({ stamped: 0, decoded: null, codec: null }), null);
 });
 
 test('counts lost frames, repeats, freezes and a restart', () => {

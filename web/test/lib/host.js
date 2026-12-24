@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
+import { pictureSign } from './metrics.js';
 
 export const bin = process.env.WS_HOST_BIN;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -56,9 +57,10 @@ export async function launchBrowser(t) {
 
 // Opens the client in a new context with the probe loaded, pairs it and waits for the stream.
 // `proxyPort` sends the media through an impairment proxy (impair.js) in front of the host.
-// `ready` is what counts as the stream being there: 'stamps' (30 readable stamps) or 'decoded'
+// `ready` is what counts as the stream being there: 'stamps' (30 readable stamps), 'decoded'
 // (30 decoded frames), for a link so slow that the host may shrink the stream, and with it the
-// stamps, below what can be read before 30 of them arrive.
+// stamps, below what can be read before 30 of them arrive, or 'picture' (30 stamps, or with HEVC 30
+// decoded frames: pictureSign in metrics.js).
 // `query` is added to the page's address: 'diag' (the page's diagnostic log, see saveDiag), or a
 // switch the page reads there, such as 'WS_G50_WATCHDOG=old'; several are joined with &.
 // `onPage(page)` is called before the page opens, so a caller can add scripts of its own, and can
@@ -86,6 +88,15 @@ export async function connect(browser, host, { proxyPort, settings, ready = 'sta
   await page.click('#pair-confirm');
   if (ready === 'decoded') {
     await page.waitForFunction(async () => ((await window.__probe.stats())?.video?.framesDecoded ?? 0) > 30, null, { timeout: 30000, polling: 250 });
+  } else if (ready === 'picture') {
+    const seen = () => page.evaluate(async () => {
+      const v = (await window.__probe.stats())?.video;
+      return { stamped: window.__probe.frames.filter((f) => !f.bad).length, decoded: v?.framesDecoded, codec: v?.codec };
+    });
+    const enough = ({ stamped, decoded, codec }) => pictureSign({ stamped: stamped > 30 ? stamped : 0, decoded: decoded > 30 ? decoded : 0, codec });
+    for (const end = Date.now() + 30000; !enough(await seen()); await sleep(100)) {
+      if (Date.now() > end) throw new Error('no picture in 30 s: too few readable stamps, and no HEVC decoded instead');
+    }
   } else {
     await page.waitForFunction(() => window.__probe.frames.filter((f) => !f.bad).length > 30, null, { timeout: 30000 });
   }

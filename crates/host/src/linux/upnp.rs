@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use igd_next::{PortMappingProtocol, SearchOptions};
+use ws_proto::lock::IgnorePoison;
 
 /// How the mappings are marked on the router.
 const DESCRIPTION: &str = "web-stream host";
@@ -27,12 +28,12 @@ pub fn start(ports: Vec<(bool, u16)>) -> Arc<Mutex<String>> {
                     Err(e) => (format!("{e:#}"), RETRY),
                 };
                 tracing::info!("UPnP: {text}");
-                *shown.lock().unwrap() = text;
+                *shown.lock().ignore_poison() = text;
                 std::thread::sleep(wait);
             }
         });
     if let Err(e) = spawned {
-        *status.lock().unwrap() = format!("{e}");
+        *status.lock().ignore_poison() = format!("{e}");
     }
     status
 }

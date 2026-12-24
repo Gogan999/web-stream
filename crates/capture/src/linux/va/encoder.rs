@@ -9,6 +9,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
+use ws_proto::lock::IgnorePoison;
 use ws_proto::{VideoCodec, VideoConfig};
 
 use super::av1::Av1;
@@ -322,7 +323,7 @@ impl<M: Send + 'static> VaEncoder<M> {
 
     /// Queues the newest image for encoding; it comes out on the output thread with `meta`.
     pub(crate) fn submit(&mut self, force_idr: bool, kbps: Option<u32>, meta: M) -> Result<()> {
-        if let Some(e) = self.failed.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(e) = self.failed.lock().ignore_poison().take() {
             return Err(CaptureError::Platform(e));
         }
         let surface_index = self
@@ -466,7 +467,7 @@ impl<M: Send + 'static> VaEncoder<M> {
 
     fn give_back(&mut self, r: Returned) -> Result<()> {
         let Some((slot, surface)) = r else {
-            let e = self.failed.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let e = self.failed.lock().ignore_poison().take();
             return Err(CaptureError::Platform(
                 e.unwrap_or_else(|| "a frame failed in the encoder".into()),
             ));
@@ -556,7 +557,7 @@ fn output_loop<M: Send>(
                 }));
             }
             Err(e) => {
-                *failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+                *failed.lock().ignore_poison() = Some(e.to_string());
                 if !broken {
                     let _ = returned.send(None);
                 }

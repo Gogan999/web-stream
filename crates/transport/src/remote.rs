@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
+use ws_proto::lock::IgnorePoison;
 use ws_proto::{AudioPacket, EncodedFrame, channels};
 
 use crate::{Cmd, Ends, Error, Events, LANES, Shared, Transport, TransportEvent, VideoSignal};
@@ -88,7 +89,7 @@ impl Remote {
                 Some(packet) = self.audio.recv() => return Some(RemoteCmd::Audio(packet)),
                 _ = self.shared.notify.notified() => {
                     for lane in &self.shared.lanes {
-                        self.frames.extend(std::mem::take(&mut *lane.frames.lock().expect("video queue lock")));
+                        self.frames.extend(std::mem::take(&mut *lane.frames.lock().ignore_poison()));
                     }
                 }
             }

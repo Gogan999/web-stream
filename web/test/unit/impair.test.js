@@ -66,6 +66,30 @@ test('a rate limit queues, then drops what would wait too long', () => {
   assert.deepEqual(sh.decide('up', 1000, 0), { at: 5 });
 });
 
+test('the bottleneck\'s queue: the wait and the packet\'s own time on the link, without the delay', () => {
+  const sh = createShaper();
+  sh.set({ rateKbps: 800, queueMs: 100, delayMs: 5 });
+  assert.deepEqual([0, 0, 4].map((now) => sh.decide('down', 1000, now).queuedMs), [10, 20, 26]);
+  assert.equal(sh.decide('down', 1000, 1000).queuedMs, 10);
+  sh.set({ delayMs: 5 });
+  assert.equal(sh.decide('down', 1000, 2000).queuedMs, 0);
+});
+
+test('the proxy notes its queue only while asked, one figure for each packet sent on', async (t) => {
+  const { net, send, got } = await setup(t);
+  net.set({ rateKbps: 800, queueMs: 1000 });
+  send(1, 1000);
+  await settle(got);
+  const stop = net.recordQueue();
+  send(2, 1000);
+  await settle(got);
+  const waits = stop();
+  send(3, 1000);
+  await settle(got);
+  assert.equal(got.length, 3);
+  assert.deepEqual(waits.map(Math.round), [10]);
+});
+
 test('a capacity script: kbps@seconds, in order', () => {
   assert.deepEqual(parseCapacity('2000@20, 8000@50.5,0@60'), [{ atS: 20, rateKbps: 2000 }, { atS: 50.5, rateKbps: 8000 }, { atS: 60, rateKbps: 0 }]);
   for (const bad of ['2000', '2000@', '@5', '-1@5', '2000@-5', '2000@5s', '2000:5']) assert.throws(() => parseCapacity(bad), /not kbps@seconds/, bad);

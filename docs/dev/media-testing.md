@@ -72,7 +72,7 @@ node test/hardware/run.mjs --displays "0,0;2560,0" --gpu-load
 
 It opens a full-screen Chrome on each display (`source.html`: the stamp, moving noise, and a beep at
 the top of every Unix second), streams them with the host, and measures from a headless Chrome
-client: fps, latency, freezes, bitrate, audio latency and A/V offset, then display switching, then
+client: fps, latency, freezes, bitrate, decode time per frame, audio latency and A/V offset, then display switching, then
 input (mouse and keys sent from the client must reach the page on the streamed display), then the
 mic (the client's fake microphone must come out of the virtual cable; needs VB-CABLE), and with
 `--gpu-load` all of it again while `load.html` keeps the GPU busy. It writes a JSON report and
@@ -84,6 +84,12 @@ and an audio output device. The first run may raise a Windows Firewall prompt fo
 Cancel is fine, and answering it before the input phase matters, because the prompt would swallow
 the injected input. The host is bound to every LAN address, as in real use: a host bound to
 loopback only can't answer the LAN addresses Chrome offers once it has media permission.
+
+The browser's own figures (`receivedFps`, `freezeCount`, `decodeMsPerFrame`, `jitterBufferMs` and so on)
+are changes over the measured window. With HEVC a browser sometimes shows no readable stamp. Decoded frames
+then count as the picture: the phase says `picture: "decoded"` instead of `"stamps"`, and its stamp figures
+(latency, lost frames, `freezes`) mean nothing. Decoded frames don't show that the picture is the right one.
+With any other codec, no readable stamp is still a problem.
 
 The input phase also reports input latency (`phases.input.latency` in the report): from the browser's
 event in the client to the event in the page on the streamed display, split at the moment the message
@@ -119,6 +125,20 @@ node test/hardware/resources.mjs --arms "new=;old=|WS_G50_PARK=old" --out ../par
 `resources.mjs --browser` also samples the client's Chrome while it streams: CPU, memory and threads,
 summed over that Chrome's own processes and for each one. The figures are in `summary.json` under
 `browserByState`. That client is headless, so they are not those of a visible window.
+
+### A bad network, through the real host
+
+`soak.mjs` streams through the proxy above, one run per link profile and arm, and keeps the window's figures
+from the browser, the stamps, the proxy and the host's log in `run.json` and `soak.jsonl`:
+
+- `proxy.queueMs` (`p50`, `p95`, `p99`, `max`) is the queue of the limited link: how long each packet to the
+  browser waited there and took to go out. It leaves out the profile's round trip, and packets that the full
+  queue dropped (`proxy.window.down.queueDrops`). It is 0 on an unlimited link.
+- A run is kept but marked `valid: false`, with its `reasons`, when it measured nothing or when capture broke
+  in the window, because the freezes that causes are not the link's. That includes an outage that began in a
+  resize, which has no `dxgi_lost` line in the host's log, and one that began before the window and ended in it.
+- An HEVC run without readable stamps stays valid if frames were decoded. It has a warning and no stamp
+  latency.
 
 ### Connecting, many times
 

@@ -14,8 +14,9 @@
 //! both calls return at once.
 
 use std::collections::VecDeque;
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 
+use ws_proto::lock::IgnorePoison;
 use ws_proto::{MicrosMono, mono_now};
 
 /// Packets remembered between the two ends. Those dropped on the way, or captured while no browser
@@ -56,7 +57,7 @@ pub fn handed(capture_time: MicrosMono, to: &str) {
 }
 
 fn lock() -> std::sync::MutexGuard<'static, Latency> {
-    LATENCY.lock().unwrap_or_else(PoisonError::into_inner)
+    LATENCY.lock().ignore_poison()
 }
 
 /// Latencies in microseconds. Signed, so that a time of capture in the future shows as such.

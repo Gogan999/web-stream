@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use ws_host::options::ServeOptions;
 use ws_host::serve::{self, Command, Event, FileEvent, FileId, Notice, PAIRING_WINDOW};
+use ws_proto::lock::IgnorePoison;
 
 const LOG_LINES: usize = 200;
 /// What a pairing window lasts when the host doesn't say how much is left.
@@ -300,7 +301,7 @@ impl Host {
     }
 
     pub fn state(&self) -> MutexGuard<'_, State> {
-        self.shared.state.lock().expect("host state lock")
+        self.shared.state.lock().ignore_poison()
     }
 
     pub fn log(&self, line: impl Into<String>) {
@@ -309,7 +310,7 @@ impl Host {
 
     /// True while a host thread exists.
     pub fn is_active(&self) -> bool {
-        let mut thread = self.shared.thread.lock().expect("host thread lock");
+        let mut thread = self.shared.thread.lock().ignore_poison();
         match thread.as_ref() {
             Some(t) if t.is_finished() => {
                 if let Some(t) = thread.take() {
@@ -325,8 +326,7 @@ impl Host {
     /// Makes [`Host::is_active`] true without a host.
     #[cfg(all(test, windows))]
     pub fn fake_thread(&self) {
-        *self.shared.thread.lock().expect("host thread lock") =
-            Some(std::thread::spawn(std::thread::park));
+        *self.shared.thread.lock().ignore_poison() = Some(std::thread::spawn(std::thread::park));
     }
 
     /// Starts the host unless one is still running.
@@ -355,14 +355,14 @@ impl Host {
             return;
         }
         let (commands, commands_rx) = mpsc::channel(8);
-        *self.shared.commands.lock().expect("host commands lock") = Some(commands);
+        *self.shared.commands.lock().ignore_poison() = Some(commands);
         {
             let mut state = self.state();
             state.status = Status::Starting;
             state.service = service;
         }
         let host = self.clone();
-        let thread = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("ws-host".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -371,9 +371,15 @@ impl Host {
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("the host crashed (see the log)")));
                 host.state().stopped(result);
                 (host.on_change)(None);
-            })
-            .expect("spawn host thread");
-        *self.shared.thread.lock().expect("host thread lock") = Some(thread);
+            });
+        match spawned {
+            Ok(thread) => *self.shared.thread.lock().ignore_poison() = Some(thread),
+            Err(e) => {
+                let e = anyhow::anyhow!("could not start the host's thread: {e}");
+                self.state().stopped(Err(e));
+                (self.on_change)(None);
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -416,13 +422,7 @@ impl Host {
     }
 
     pub fn command(&self, cmd: Command) {
-        if let Some(c) = self
-            .shared
-            .commands
-            .lock()
-            .expect("host commands lock")
-            .as_ref()
-        {
+        if let Some(c) = self.shared.commands.lock().ignore_poison().as_ref() {
             if let Err(e) = c.try_send(cmd) {
                 tracing::warn!(cmd = ?e.into_inner(), "host is not taking commands");
             }
@@ -436,11 +436,7 @@ impl Host {
         }
         self.state().status = Status::Stopping;
         self.command(Command::Quit);
-        self.shared
-            .commands
-            .lock()
-            .expect("host commands lock")
-            .take();
+        self.shared.commands.lock().ignore_poison().take();
     }
 
     /// Stops the host and waits for it.

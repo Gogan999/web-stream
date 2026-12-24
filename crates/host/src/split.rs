@@ -493,7 +493,15 @@ pub async fn serve_network_with(
 
     let mut net = Network::start(&opts, extension).await?;
     let transport = net.transport.clone();
+    #[expect(
+        clippy::expect_used,
+        reason = "a new Network has them, and this is the only take"
+    )]
     let mut events = net.transport_events.take().expect("events not taken yet");
+    #[expect(
+        clippy::expect_used,
+        reason = "a new Network has them, and this is the only take"
+    )]
     let mut notices = net.notices.take().expect("notices not taken yet");
     let mut codecs = net.codecs.clone();
     let mut peers = net.peers.clone();

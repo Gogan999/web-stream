@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use ws_proto::lock::IgnorePoison;
 
 /// Where the newest non-pre-release's manifest is.
 pub const MANIFEST_URL: &str =
@@ -448,7 +449,7 @@ impl Updater {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().expect("updater lock")
+        self.inner.lock().ignore_poison()
     }
 
     pub fn state(&self) -> State {

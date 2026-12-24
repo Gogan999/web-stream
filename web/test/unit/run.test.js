@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import vm from 'node:vm';
 import * as P from '../../js/protocol.js';
-import { armRuns, inputLatency, parseArgs, runArms } from '../hardware/run.mjs';
+import { armRuns, inputLatency, parseArgs, runArms, streamedDisplay, videoFigures } from '../hardware/run.mjs';
 
 test('options: a run of --arms gets everything but the options of the call itself', () => {
   const o = parseArgs(['--displays', '0,0;2560,0', '--arms=new=;old=|WS_X=1', '--out', 'x', '--host-arg', '--runs', '--gpu-load', '--runs', '3', '--gap=0', '--skip=mic,input']);
@@ -70,6 +70,51 @@ test('--arms: a line per run, also for one that failed or left no report', async
   assert.deepEqual(ended, ['1-good', '1-bad', '1-dead']);
   // A second call must not add to the first one's runs.
   await assert.rejects(runArms(o, how), /pick a new --out/);
+});
+
+test('the browser\'s video figures are those of the window, not since the connection began', () => {
+  // Before the window 100 frames that took 50 ms each to decode and 200 ms in the jitter buffer.
+  const v0 = {
+    framesDecoded: 100, framesDropped: 3, freezeCount: 1, packetsLost: 5, keyFramesDecoded: 1, bytesReceived: 1000,
+    totalDecodeTime: 5, jitterBufferDelay: 20, jitterBufferEmittedCount: 100,
+  };
+  const v1 = {
+    framesDecoded: 700, framesDropped: 4, freezeCount: 1, packetsLost: 5, keyFramesDecoded: 2, bytesReceived: 2_501_000,
+    totalDecodeTime: 6.5, jitterBufferDelay: 26, jitterBufferEmittedCount: 700, decoderImplementation: 'D3D11', codec: 'video/H265',
+  };
+  assert.deepEqual(videoFigures(v0, v1, 10), {
+    receivedFps: 60, receivedMbps: 2, framesDecoded: 600, framesDropped: 1, freezeCount: 0, packetsLost: 0, keyFrames: 1,
+    decoder: 'D3D11', codec: 'video/H265', decodeMsPerFrame: 2.5, jitterBufferMs: 10,
+  });
+  // No frame in the window, and a browser that doesn't count the decode time.
+  const still = videoFigures(v1, v1, 10);
+  assert.deepEqual([still.decodeMsPerFrame, still.jitterBufferMs], [null, null]);
+  const { totalDecodeTime, ...uncounted } = v1;
+  assert.equal(videoFigures(v0, uncounted, 10).decodeMsPerFrame, null);
+});
+
+test('the probe reports the busiest video, with its decode time and codec', async () => {
+  const window = { RTCPeerConnection: class { addEventListener() {} } };
+  vm.runInNewContext(await readFile(new URL('../lib/probe.js', import.meta.url), 'utf8'), {
+    window, RTCDataChannel: class {}, performance, document: { readyState: 'loading', addEventListener() {} },
+  });
+  const pc = new window.RTCPeerConnection();
+  const video = (id, bytesReceived, more) => [id, { type: 'inbound-rtp', kind: 'video', bytesReceived, ...more }];
+  pc.getStats = async () => new Map([
+    video('v', 5000, { codecId: 'c', totalDecodeTime: 1.5 }), video('idle', 0, {}), ['c', { type: 'codec', mimeType: 'video/H265' }],
+  ]);
+  const { video: v } = await window.__probe.stats();
+  assert.deepEqual([v.bytesReceived, v.totalDecodeTime, v.codec], [5000, 1.5, 'video/H265']);
+});
+
+test('the streamed display: from the stamps, or what the host said last where none can be read', () => {
+  const said = 'INFO streaming display=1 config=VideoConfig { .. }\nINFO streaming display=2 config=VideoConfig { .. }\n';
+  assert.equal(streamedDisplay({ displays: [1] }, '', 2), 1);
+  assert.equal(streamedDisplay({ displays: [0] }, said, 2), 0);
+  assert.equal(streamedDisplay({ displays: [] }, said, 2), 1);
+  assert.equal(streamedDisplay({ displays: [] }, '', 2), 0);
+  // A display that --displays doesn't have has no source page.
+  assert.equal(streamedDisplay({ displays: [] }, said, 1), 0);
 });
 
 test('input latency: each message paired with its event by order, or left out', () => {

@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ws_proto::lock::IgnorePoison;
+
 /// Most bytes of UTF-8 text synced either way (see [`ws_proto::CLIPBOARD_MAX`]).
 pub const MAX_BYTES: usize = ws_proto::CLIPBOARD_MAX;
 
@@ -91,17 +93,13 @@ impl Clipboard {
     pub fn set_active(&self, active: bool) {
         self.active.store(active, Ordering::Relaxed);
         if !active {
-            self.state.lock().expect("clipboard state lock").reset();
+            self.state.lock().ignore_poison().reset();
         }
     }
 
     /// Writes the browser's text to the clipboard, then calls `done` with whether it worked.
     pub fn set(&self, text: String, done: impl FnOnce(bool) + Send + 'static) {
-        let allowed = self
-            .state
-            .lock()
-            .expect("clipboard state lock")
-            .remote_set(&text);
+        let allowed = self.state.lock().ignore_poison().remote_set(&text);
         if !allowed {
             return done(false);
         }
@@ -161,10 +159,7 @@ mod imp {
         }
 
         fn push(&self, job: Job) {
-            self.jobs
-                .lock()
-                .expect("clipboard jobs lock")
-                .push_back(job);
+            self.jobs.lock().ignore_poison().push_back(job);
             // SAFETY: posting to a window that may be gone just fails.
             let _ =
                 unsafe { PostMessageW(Some(HWND(self.hwnd as _)), WM_WORK, WPARAM(0), LPARAM(0)) };
@@ -322,10 +317,7 @@ mod imp {
         let Some(state) = state else { return };
         // SAFETY: on the window's thread.
         let change = match unsafe { read(hwnd) } {
-            Ok(Read::Text(text)) => state
-                .lock()
-                .expect("clipboard state lock")
-                .local_changed(text),
+            Ok(Read::Text(text)) => state.lock().ignore_poison().local_changed(text),
             Ok(Read::TooLarge) => Local::TooLarge,
             Ok(Read::NoText) => return,
             Err(e) => return tracing::debug!("clipboard read: {e}"),
@@ -346,7 +338,7 @@ mod imp {
             let job = WORKER.with(|w| {
                 w.borrow()
                     .as_ref()
-                    .and_then(|w| w.jobs.lock().expect("clipboard jobs lock").pop_front())
+                    .and_then(|w| w.jobs.lock().ignore_poison().pop_front())
             });
             match job {
                 Some(Job::Set(text, done)) => {

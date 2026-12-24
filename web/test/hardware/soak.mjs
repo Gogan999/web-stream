@@ -41,16 +41,21 @@
 // NetEq's target for it: the mean over the window, and the p95 of the per-second means (ajbP95,
 // ajbTargetP95), which a short spell of high delay moves and the mean hides); each second's frame
 // size, video rate and audio figures, so resolution steps show; the stamp figures (lib/metrics.js);
-// the proxy's counts; and the host's own counts from its diag log inside the window (diaglog.mjs), plus
-// the pacer's queue age over the connection's first 15 s (pacerAgeOpeningMs) apart from the window's.
+// the proxy's counts, and the queue of its bottleneck (proxy.queueMs, the R6 guardrail "relay qP95": how
+// long each packet to the browser waited and took on the link, 0 on an unlimited one; one the full queue
+// dropped is in the counts only); and the host's own counts from its diag log inside the window
+// (diaglog.mjs), plus the pacer's queue age over the connection's first 15 s (pacerAgeOpeningMs) apart
+// from the window's.
 // A run that measured nothing (video under 100 kb/s, no stamped frame, an error, no media through
 // the proxy) is kept and marked valid: false with its reasons, never dropped. So is a run whose
-// capture broke in the window (the host's diag log has a dxgi_lost or capture_error line in it, or
-// the host exited): a display that powers off (a panel's own power saving, which keepDisplaysAwake
+// capture broke in the window (the host's diag log has a dxgi_lost or capture_error line in it, a resize
+// that lost the capture or a capture that only came back then (diaglog.mjs captureBreaks), or the host
+// exited): a display that powers off (a panel's own power saving, which keepDisplaysAwake
 // can't stop, or one that was already off), a desktop switch or UAC prompt, or an encoder rebuild
 // stalls the stream for a while but usually still leaves 100 kb/s and some stamps. Its freezes,
 // PLIs and recovery IDRs would then be pooled as if the link profile had caused them, and those
-// rare-event counts are what the R5 tests run on.
+// rare-event counts are what the R5 tests run on. With HEVC, whose stamps can all be unreadable, frames
+// decoded are enough: such a run is valid, without stamp figures, and has a warning.
 //
 // It steals the displays for the whole soak (every run opens full-screen windows) and keeps them
 // from blanking (common.mjs keepDisplaysAwake), so leave the machine alone. Windows Firewall may
@@ -108,7 +113,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseCapacity, playCapacity, startImpairment } from '../lib/impair.js';
-import { percentile, summarize } from '../lib/metrics.js';
+import { percentile, pictureSign, summarize } from '../lib/metrics.js';
 import { hostCounters, parseLog } from './diaglog.mjs';
 
 const DEFAULT_PROFILES = '4000:3:20,2000:0:20,8000:0:20,4000:1:20,0:3:20';
@@ -427,6 +432,40 @@ export function upStepDelays(capacity, steps, to) {
   });
 }
 
+// Percentiles of what recordQueue (lib/impair.js) noted in a window.
+export function queueFigures(waits) {
+  const p = (q) => round(percentile(waits, q), 2);
+  return { n: waits.length, p50: p(50), p95: p(95), p99: p(99), max: p(100) };
+}
+
+// Why a run measured nothing, or measured something other than the link: `reasons` make it invalid,
+// `warnings` don't. `rec` is the run's record, complete but for these.
+export function judge(rec) {
+  const reasons = [];
+  const warnings = [];
+  if (rec.error) reasons.push(`error: ${rec.error.split('\n')[0]}`);
+  if (rec.client?.videoKbps == null || rec.client.videoKbps < 100) reasons.push(`videoKbps ${rec.client?.videoKbps ?? 'none'} < 100`);
+  // The stamp blocks are only readable at full height: a stream the host has scaled down (the
+  // default minScale lets it) measures everything else, so it stays valid, without stamp latency.
+  const video = rec.client?.video;
+  if (!rec.stamps?.frames) {
+    const seen = scaledDown(rec) || pictureSign({ stamped: 0, decoded: video?.framesDecoded, codec: video?.codec });
+    (seen ? warnings : reasons).push('no stamped frames in the window');
+  }
+  if (rec.proxy && !rec.proxy.window.down.sent) reasons.push('no media went through the proxy in the window (the impairment did not apply)');
+  // Capture broke in the window: the stalls it causes are not the link's (see the header).
+  if (rec.hostExit != null) reasons.push(`host exited (${rec.hostExit}) during the run`);
+  if (rec.host?.dxgiLost) reasons.push(`capture lost ${rec.host.dxgiLost}x in the window (display off or desktop switch)`);
+  if (rec.host?.captureErrors) reasons.push(`encoder rebuilt ${rec.host.captureErrors}x in the window`);
+  const { inResize = 0, recoveries = [] } = rec.host?.captureBreaks ?? {};
+  if (inResize) reasons.push(`capture lost in a resize ${inResize}x in the window`);
+  // Its beginning is not in the window, or was never logged.
+  if (recoveries.length && !rec.host.dxgiLost && !rec.host.captureErrors && !inResize) {
+    reasons.push(`capture was out for ${recoveries.map((r) => `${r.ms ?? '?'} ms (${r.why})`).join(', ')} until it recovered in the window`);
+  }
+  return { reasons, warnings };
+}
+
 const proxyDelta = (a, b) => Object.fromEntries(['down', 'up'].map((dir) => [dir, Object.fromEntries(Object.keys(b[dir]).map((k) => [k, b[dir][k] - a[dir][k]]))]));
 
 // One run, start to finish. Never throws: a failure is recorded in the run and the soak goes on.
@@ -498,6 +537,7 @@ async function oneRun(o, item, ctx) {
     net.set(o.shapedLead ? shape : {});
     await sleep(o.lead * 1000);
     const p0 = net.stats();
+    const queued = net.recordQueue();
     if (profile.capacity) {
       rec.capacity = [];
       t.after(playCapacity(net, shape, profile.capacity, (step) => rec.capacity.push(step)));
@@ -506,6 +546,7 @@ async function oneRun(o, item, ctx) {
     }
     const m = await measure(session.page, o.seconds);
     const p1 = net.stats();
+    const queueMs = queueFigures(queued());
     rec.window = [Math.round(m.from), Math.round(m.to)];
     rec.client = clientDeltas(m.first, m.last);
     if (rec.client.audio) Object.assign(rec.client.audio, audioP95(m.perSecond));
@@ -513,7 +554,7 @@ async function oneRun(o, item, ctx) {
     rec.heights = [...new Set(m.perSecond.map((s) => s.h).filter((h) => h != null))];
     rec.resolutionSteps = m.perSecond.reduce((n, s, i) => n + (i > 0 && s.h != null && m.perSecond[i - 1].h != null && s.h !== m.perSecond[i - 1].h ? 1 : 0), 0);
     rec.stamps = summarize(await collect(session.page), m.from, m.to);
-    rec.proxy = { window: proxyDelta(p0, p1), total: p1 };
+    rec.proxy = { window: proxyDelta(p0, p1), total: p1, queueMs };
     if (wantsDiag(query)) await saveDiag(session.page, join(dir, 'client-diag.log')).catch((e) => rec.warnings.push(`no client diag log: ${e.message}`));
     // Still running here unless it died on its own (the teardown below is what stops it).
     if (host.proc.exitCode != null) rec.hostExit = host.proc.exitCode;
@@ -543,16 +584,9 @@ async function oneRun(o, item, ctx) {
   }
 
   // Validity: kept either way, but a run that measured nothing must not pass for a clean one.
-  if (rec.error) rec.reasons.push(`error: ${rec.error.split('\n')[0]}`);
-  if (rec.client?.videoKbps == null || rec.client.videoKbps < 100) rec.reasons.push(`videoKbps ${rec.client?.videoKbps ?? 'none'} < 100`);
-  // The stamp blocks are only readable at full height: a stream the host has scaled down (the
-  // default minScale lets it) measures everything else, so it stays valid, without stamp latency.
-  if (!rec.stamps?.frames) (scaledDown(rec) ? rec.warnings : rec.reasons).push('no stamped frames in the window');
-  if (rec.proxy && !rec.proxy.window.down.sent) rec.reasons.push('no media went through the proxy in the window (the impairment did not apply)');
-  // Capture broke in the window: the stalls it causes are not the link's (see the header).
-  if (rec.hostExit != null) rec.reasons.push(`host exited (${rec.hostExit}) during the run`);
-  if (rec.host?.dxgiLost) rec.reasons.push(`capture lost ${rec.host.dxgiLost}x in the window (display off or desktop switch)`);
-  if (rec.host?.captureErrors) rec.reasons.push(`encoder rebuilt ${rec.host.captureErrors}x in the window`);
+  const { reasons, warnings } = judge(rec);
+  rec.reasons.push(...reasons);
+  rec.warnings.push(...warnings);
   rec.valid = rec.reasons.length === 0;
 
   await writeFile(join(dir, 'run.json'), JSON.stringify(rec, null, 2));
@@ -571,7 +605,7 @@ function runLine(r, k, n) {
   if (!v) return head;
   return `${head} | ${v.fps} fps ${r.client.videoKbps} kb/s h ${r.heights?.join('/') || '?'} | vjb ${v.vjbMs} ajb ${a?.ajbMs ?? '?'} (p95 ${a?.ajbP95 ?? '?'}) concealed ${a?.concealedMs ?? '?'} ms`
     + ` | freezes ${v.freezeCount} pli+fir ${pliFir(r)} dropped ${v.framesDropped}`
-    + (h ? ` | late ${h.lateDrops} idr ${h.frames.idrRecovery}+${h.frames.idrRestart} holds ${h.holds.starts} bwe p50 ${h.bweKbps.p50} size steps -${h.sizeSteps.down}+${h.sizeSteps.up} flaps ${h.sizeSteps.flaps} dxgi lost ${h.dxgiLost}` : ' | no host counts')
+    + (h ? ` | late ${h.lateDrops} idr ${h.frames.idrRecovery}+${h.frames.idrRestart} holds ${h.holds.starts} bwe p50 ${h.bweKbps.p50} relay queue p95 ${r.proxy?.queueMs?.p95 ?? '?'} size steps -${h.sizeSteps.down}+${h.sizeSteps.up} flaps ${h.sizeSteps.flaps} dxgi lost ${h.dxgiLost}` : ' | no host counts')
     + ` | stamp p50 ${r.stamps?.latencyMs?.p50 ?? '?'} ms${r.warnings.length ? ` | ${r.warnings.length} warning(s)` : ''}`;
 }
 
@@ -634,7 +668,8 @@ export function summaryLines(rows) {
       ['fps', col((r) => r.client?.video?.fps)],
       // Only where a run has them, so a soak from before they were kept prints as it did.
       ...[['picture gap mean ms', 'interFrameMeanMs'], ['picture gap sd ms', 'interFrameSdMs']]
-        .map(([name, k]) => [name, col((r) => r.client?.video?.[k])]).filter(([, xs]) => xs.some((x) => x != null)),
+        .map(([name, k]) => [name, col((r) => r.client?.video?.[k])]).concat([['relay queue p95 ms', col((r) => r.proxy?.queueMs?.p95)]])
+        .filter(([, xs]) => xs.some((x) => x != null)),
       ['stamp latency p50 ms', col((r) => (scaledDown(r) ? null : r.stamps?.latencyMs?.p50))],
       ['holds/run', col((r) => r.host?.holds.starts)],
       ['bwe p50 kb/s', col((r) => r.host?.bweKbps.p50)],

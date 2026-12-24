@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { counterDelta, cursorLatency, cutWindow, gpuTimes, hostCounters, num, parseFields, openingOf, parseLine, parseLog, parseStruct, restartIdrs, sizeSteps } from '../hardware/diaglog.mjs';
+import { captureBreaks, counterDelta, cursorLatency, cutWindow, gpuTimes, hostCounters, num, parseFields, openingOf, parseLine, parseLog, parseStruct, restartIdrs, sizeSteps } from '../hardware/diaglog.mjs';
 
 // A few seconds of a host's WS_DIAG log, in the formats crates/ writes. The window under test is
 // [2000, 4000): the lines at 1000 and 4000 are outside it.
@@ -186,6 +186,28 @@ test('capture breaks are counted inside the window only', () => {
   const c = hostCounters(parseLog(log), 2000, 4000);
   assert.equal(c.dxgiLost, 2);
   assert.equal(c.captureErrors, 1);
+});
+
+test('a capture outage without a dxgi_lost or capture_error line: from a resize, or begun before the window', () => {
+  const breaks = (lines) => captureBreaks(parseLog(lines.join('\n')), 2000, 4000);
+  const none = { inResize: 0, recoveries: [] };
+  // A resize whose duplication didn't open again, and one put off because the GPU was gone.
+  const lost = breaks([
+    '2100 1.000 capture_resize size=1440x808 in_place=true ms=3.10',
+    '2101 1.001 capture_resize dup_failed=DXGI: access denied',
+    '3750 2.650 capture_recovered why=lost ms=1650.00 reopen_ms=1640.00 tries=9',
+  ]);
+  assert.deepEqual(lost, { inResize: 1, recoveries: [{ why: 'lost', ms: 1650 }] });
+  assert.equal(breaks(['2100 1.000 capture_resize size=1440x808 in_place=false later=true']).inResize, 1);
+  // Resizes that worked, in place or with a new encoder.
+  assert.deepEqual(breaks(['2100 1.000 capture_resize size=1440x808 in_place=true ms=3.10', '2200 1.100 capture_resize size=960x536 in_place=false ms=2.00']), none);
+  // Out from before the window into it, and from inside it to past its end.
+  const recovered = (at, ms) => `${at} 1.000 capture_recovered why=fault ms=${ms} reopen_ms=1.00 tries=1`;
+  assert.equal(breaks([recovered(2500, '900.00')]).recoveries.length, 1);
+  assert.equal(breaks([recovered(4500, '900.00')]).recoveries.length, 1);
+  // Over before the window, and begun after it.
+  assert.deepEqual(breaks(['1000 0.100 capture_resize dup_failed=x', recovered(1999, '900.00'), recovered(4500, '400.00')]), none);
+  assert.deepEqual(hostCounters(parseLog(LOG), 2000, 4000).captureBreaks, none);
 });
 
 test('present to acquire and the cursor send, without images that carry no time or old readings', () => {

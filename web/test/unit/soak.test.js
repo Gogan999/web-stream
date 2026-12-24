@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { armOrder, audioP95, audioSecond, interFrame, parseArgs, parseArms, queryFor, summaryLines, upStepDelays } from '../hardware/soak.mjs';
+import { armOrder, audioP95, audioSecond, interFrame, judge, parseArgs, parseArms, queryFor, queueFigures, summaryLines, upStepDelays } from '../hardware/soak.mjs';
 
 // getStats' running sums after `played` samples, each held `ms` in the jitter buffer.
 const audio = (played, ms, more = {}) => ({
@@ -84,6 +84,40 @@ test('the summary reads old records, alone and beside new ones', () => {
   assert.equal(line(old, 'first size step up'), undefined);
   // A run whose diag log could not be read has no host figures at all.
   assert.equal(line(summaryLines([{ ...oldRecord, host: null }]), 'pacer p99 ms, window'), 'n/a');
+});
+
+test('a run is judged by what its window held', () => {
+  const good = {
+    settings: { resolution: '1080' }, heights: [1080], stamps: { frames: 2900 }, proxy: { window: { down: { sent: 9000 } } },
+    client: { videoKbps: 2482, video: { framesDecoded: 2900, codec: 'video/H264' } },
+    host: { dxgiLost: 0, captureErrors: 0, captureBreaks: { inResize: 0, recoveries: [] } },
+  };
+  const reasons = (change) => judge({ ...good, ...change }).reasons;
+  const host = (change) => ({ host: { ...good.host, ...change } });
+  assert.deepEqual(judge(good), { reasons: [], warnings: [] });
+  assert.deepEqual(judge({ error: 'Error: no\n at x' }).reasons, ['error: Error: no', 'videoKbps none < 100', 'no stamped frames in the window']);
+  assert.match(reasons(host({ dxgiLost: 2 }))[0], /^capture lost 2x/);
+  // An outage from a resize has no dxgi_lost, and one from before the window nothing but its end.
+  const recoveries = [{ why: 'lost', ms: 1650 }];
+  assert.deepEqual(reasons(host({ captureBreaks: { inResize: 1, recoveries } })), ['capture lost in a resize 1x in the window']);
+  assert.deepEqual(reasons(host({ captureBreaks: { inResize: 0, recoveries } })), ['capture was out for 1650 ms (lost) until it recovered in the window']);
+  assert.equal(reasons(host({ captureErrors: 1, captureBreaks: { inResize: 0, recoveries } })).length, 1, 'one outage, one reason');
+
+  // Without a readable stamp: nothing was measured, unless the picture was shrunk or is HEVC and decodes.
+  const unread = (video, heights = [1080]) => judge({ ...good, heights, stamps: { frames: 0 }, client: { videoKbps: 2482, video } });
+  const none = ['no stamped frames in the window'];
+  assert.deepEqual(unread({ framesDecoded: 2900, codec: 'video/H264' }), { reasons: none, warnings: [] });
+  assert.deepEqual(unread({ framesDecoded: 2900, codec: 'video/H264' }, [1080, 536]), { reasons: [], warnings: none });
+  assert.deepEqual(unread({ framesDecoded: 2900, codec: 'video/H265' }), { reasons: [], warnings: none });
+  assert.deepEqual(unread({ framesDecoded: 0, codec: 'video/H265' }), { reasons: none, warnings: [] });
+});
+
+test('the relay\'s queue: its figures, and in the summary only where a run has them', () => {
+  assert.deepEqual(queueFigures(Array.from({ length: 100 }, (_, i) => i + 1.001)), { n: 100, p50: 50, p95: 95, p99: 99, max: 100 });
+  assert.deepEqual(queueFigures([]), { n: 0, p50: null, p95: null, p99: null, max: null });
+  assert.equal(line(summaryLines([oldRecord]), 'relay queue p95 ms'), undefined);
+  const current = { ...structuredClone(oldRecord), proxy: { queueMs: { n: 9, p50: 1, p95: 31.5, p99: 40, max: 44 } } };
+  assert.equal(line(summaryLines([oldRecord, current]), 'relay queue p95 ms'), '31.5 [31.5-31.5]');
 });
 
 test('options still parse without the browser harness loaded', () => {

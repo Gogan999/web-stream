@@ -930,8 +930,16 @@ mod tests {
     }
 
     #[test]
+    fn by_default_audio_loss_while_the_session_settles_leaves_it_off() {
+        let mut session = session_with_red();
+        session.translate(audio_stats(session.audio, Some(5)));
+        assert!(!session.redundant_audio());
+    }
+
+    #[test]
     fn the_receivers_audio_loss_count_reaches_the_gate() {
         let mut session = session_with_red();
+        session.redundancy = Redundancy::early();
         let audio = session.audio;
         assert!(session.translate(audio_stats(audio, None)).is_none());
         assert!(session.translate(audio_stats(audio, Some(0))).is_none());
@@ -950,6 +958,8 @@ mod tests {
     #[test]
     fn the_packets_sent_since_the_last_report_reach_the_gate() {
         let mut session = session_with_red();
+        // Only the early gate looks at them.
+        session.redundancy = Redundancy::early();
         session.translate(audio_stats(session.audio, Some(1)));
         let mut report = |sent: u64| {
             session.rtp_sent = sent;

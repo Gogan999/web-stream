@@ -6750,6 +6750,7 @@ dependencies = [
  "ws-capture",
  "ws-host",
  "ws-input",
+ "ws-proto",
  "ws-signaling",
 ]
 
@@ -6778,6 +6779,7 @@ dependencies = [
  "bytes",
  "serde",
  "serde_json",
+ "tracing",
 ]
 
 [[package]]

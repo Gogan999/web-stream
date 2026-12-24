@@ -22,6 +22,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
+use ws_proto::lock::IgnorePoison;
 use ws_signaling::{SignalingHandle, SignalingServer};
 
 use super::settings::Settings;
@@ -238,7 +239,7 @@ impl Extension for Admin {
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             while let Some(n) = notices.recv().await {
-                state.live.lock().unwrap().observe(&n);
+                state.live.lock().ignore_poison().observe(&n);
                 if tx.send(n).is_err() {
                     break;
                 }
@@ -466,7 +467,7 @@ impl AdminState {
                 out.push(s);
             }
         };
-        if let Some(url) = &self.live.lock().unwrap().tunnel_url {
+        if let Some(url) = &self.live.lock().ignore_poison().tunnel_url {
             add(url.trim_end_matches('/').to_string());
         }
         for ip in self.ips.iter().filter(|ip| !ip.is_loopback()) {
@@ -587,7 +588,7 @@ async fn status(State(s): State<Arc<AdminState>>, headers: HeaderMap, ext: Exten
     let this_device = s.signaling.paired_device(&headers).await.map(|d| d.id);
     let now = Instant::now();
     let left = |until: Instant| until.checked_duration_since(now).map(|d| d.as_secs());
-    let live = s.live.lock().unwrap();
+    let live = s.live.lock().ignore_poison();
     let pairing = live.link.as_ref().and_then(|(_, until)| left(*until));
     let code = live
         .code
@@ -604,7 +605,7 @@ async fn status(State(s): State<Arc<AdminState>>, headers: HeaderMap, ext: Exten
         "pairing_secs": pairing,
         "code": code.map(|(c, d, secs)| json!({"code": c, "device": d, "secs": secs})),
         "locked": live.locked,
-        "upnp": s.upnp.as_ref().map(|u| u.lock().unwrap().clone()),
+        "upnp": s.upnp.as_ref().map(|u| u.lock().ignore_poison().clone()),
         "devices": devices,
         "this_device": this_device,
     });
@@ -621,7 +622,7 @@ async fn pair(State(s): State<Arc<AdminState>>, headers: HeaderMap, ext: Extensi
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
     {
-        let mut live = s.live.lock().unwrap();
+        let mut live = s.live.lock().ignore_poison();
         live.link = Some((link.clone(), Instant::now() + PAIRING_WINDOW));
         live.locked = false;
     }

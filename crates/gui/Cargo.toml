@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 ws-host = { path = "../host" }
 ws-capture.workspace = true
+ws-proto.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

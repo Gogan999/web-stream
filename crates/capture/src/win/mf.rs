@@ -25,6 +25,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{BOOL, GUID, HRESULT, Interface, s, w};
+use ws_proto::lock::IgnorePoison;
 use ws_proto::{VideoCodec, VideoConfig};
 
 use super::Gpu;
@@ -675,7 +676,7 @@ struct State {
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock().ignore_poison()
     }
 
     fn want(&self, n: u32) {
@@ -710,11 +711,7 @@ impl Shared {
                     "the encoder stopped asking for frames".into(),
                 ));
             }
-            state = self
-                .changed
-                .wait_timeout(state, left)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
+            state = self.changed.wait_timeout(state, left).ignore_poison().0;
         }
     }
 }

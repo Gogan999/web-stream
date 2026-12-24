@@ -22,6 +22,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::core::Interface;
 use ws_diag::diag;
+use ws_proto::lock::IgnorePoison;
 use ws_proto::{MicrosMono, mono_now};
 
 use super::{Gpu, win_err};
@@ -106,7 +107,7 @@ impl GpuTimer {
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.0.lock().ignore_poison()
     }
 
     /// The desktop copy comes next. From the time a frame is due to be timed every image is, until

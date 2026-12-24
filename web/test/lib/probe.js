@@ -133,7 +133,8 @@
     const pc = P.pcs.findLast((p) => p.connectionState === 'connected') || P.pcs.at(-1);
     if (!pc) return null;
     const out = {};
-    (await pc.getStats()).forEach((r) => {
+    const report = await pc.getStats();
+    report.forEach((r) => {
       // The session can hold more than one inbound stream of a kind (an idle lane): report the busiest.
       if (r.type === 'inbound-rtp' && (r.bytesReceived ?? 0) >= (out[r.kind]?.bytesReceived ?? -1)) {
         out[r.kind] = {
@@ -143,6 +144,7 @@
           nackCount: r.nackCount, jitterBufferDelay: r.jitterBufferDelay, jitterBufferEmittedCount: r.jitterBufferEmittedCount,
           concealedSamples: r.concealedSamples, totalSamplesReceived: r.totalSamplesReceived, audioLevel: r.audioLevel,
           decoderImplementation: r.decoderImplementation, frameWidth: r.frameWidth, frameHeight: r.frameHeight,
+          totalDecodeTime: r.totalDecodeTime, codec: report.get(r.codecId)?.mimeType,
         };
       } else if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') {
         out.rttMs = r.currentRoundTripTime != null ? r.currentRoundTripTime * 1000 : null;

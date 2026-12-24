@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ws_nvenc_sys as nv;
+use ws_proto::lock::IgnorePoison;
 use ws_proto::{VideoCodec, VideoConfig};
 
 pub(crate) use crate::encode::{EncodeTiming, Encoded, Finished};
@@ -743,7 +744,7 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
 
     /// Why the output thread gave up.
     fn failure(&self) -> CaptureError {
-        let e = self.failed.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let e = self.failed.lock().ignore_poison().take();
         CaptureError::Platform(e.unwrap_or_else(|| "a frame failed in the encoder".into()))
     }
 
@@ -808,7 +809,7 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
         kbps: Option<u32>,
         meta: M,
     ) -> Result<()> {
-        if let Some(e) = self.failed.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(e) = self.failed.lock().ignore_poison().take() {
             return Err(CaptureError::Platform(e));
         }
         let before_slot = Instant::now();
@@ -1093,7 +1094,7 @@ fn output_loop<D: Device, M: Send>(
                 }));
             }
             Err(e) => {
-                *failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+                *failed.lock().ignore_poison() = Some(e.to_string());
                 if !broken {
                     let _ = returned.send(FAILED_SLOT);
                 }

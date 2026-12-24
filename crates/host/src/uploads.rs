@@ -239,12 +239,12 @@ impl Receiver {
             self.fail("more bytes than the file's size");
             return;
         }
-        let written = block_in_place(|| {
-            cur.file
-                .as_mut()
-                .expect("open while receiving")
-                .write_all(bytes)
-        });
+        #[expect(
+            clippy::expect_used,
+            reason = "only `finish` takes the file, along with the upload itself"
+        )]
+        let file = cur.file.as_mut().expect("open while receiving");
+        let written = block_in_place(|| file.write_all(bytes));
         if let Err(e) = written {
             self.fail(&format!("the host can't write it: {e}"));
             return;
@@ -263,6 +263,10 @@ impl Receiver {
         let Some(mut cur) = self.current.take() else {
             return;
         };
+        #[expect(
+            clippy::expect_used,
+            reason = "only this takes the file, along with the upload itself"
+        )]
         let file = cur.file.take().expect("open while receiving");
         let saved = block_in_place(|| -> std::io::Result<()> {
             file.sync_all()?;

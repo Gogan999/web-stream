@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use igd_next::{AddPortError, Gateway, PortMappingProtocol, SearchOptions};
+use ws_proto::lock::IgnorePoison;
 
 /// How the mappings are marked on the router.
 pub const DESCRIPTION: &str = "web-stream host";
@@ -185,7 +186,7 @@ pub fn mapper(changed: impl Fn() + Send + 'static) -> &'static Mapper {
             .name("ws-upnp".into())
             .spawn(move || run(rx, shown, changed));
         if let Err(e) = spawned {
-            *status.lock().unwrap() = Status::Failed(format!("{e}"));
+            *status.lock().ignore_poison() = Status::Failed(format!("{e}"));
         }
         Mapper { tx, status }
     })
@@ -208,13 +209,13 @@ impl Mapper {
     }
 
     pub fn status(&self) -> Status {
-        self.status.lock().unwrap().clone()
+        self.status.lock().ignore_poison().clone()
     }
 }
 
 fn run(rx: mpsc::Receiver<Msg>, status: Arc<Mutex<Status>>, changed: impl Fn()) {
     let set = |s: Status| {
-        *status.lock().unwrap() = s;
+        *status.lock().ignore_poison() = s;
         changed();
     };
     let mut want: Option<Vec<Port>> = None;

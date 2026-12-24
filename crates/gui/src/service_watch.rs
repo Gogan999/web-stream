@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ws_host::serve::Command;
+use ws_proto::lock::IgnorePoison;
 
 use crate::host::{Host, Status};
 
@@ -49,7 +50,7 @@ impl Watcher {
                 loop {
                     let now = query();
                     let changed = {
-                        let mut installed = w.installed.lock().expect("service lock");
+                        let mut installed = w.installed.lock().ignore_poison();
                         std::mem::replace(&mut *installed, now) != now
                     };
                     w.act(&host, now);
@@ -79,7 +80,7 @@ impl Watcher {
 
     /// The service: installed (`Some`), and running.
     pub fn installed(&self) -> Option<bool> {
-        *self.installed.lock().expect("service lock")
+        *self.installed.lock().ignore_poison()
     }
 
     /// Asks about the service again now.

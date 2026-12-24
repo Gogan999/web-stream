@@ -64,6 +64,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use sha2::{Digest, Sha256};
 use ws_diag::diag;
+use ws_proto::lock::IgnorePoison;
 
 /// The measurement switch's environment variable.
 const SWITCH: &str = "WS_G50_GZIP";
@@ -364,7 +365,7 @@ impl RootAssets {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, (Stamp, Arc<Packed>)>> {
         // The map holds finished entries only, so one left by a panic is still sound.
-        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+        self.cache.lock().ignore_poison()
     }
 }
 

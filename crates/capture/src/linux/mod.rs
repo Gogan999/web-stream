@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use ws_proto::lock::IgnorePoison;
 use ws_proto::{DisplayId, DisplayInfo};
 
 pub(crate) use pipeline::start;
@@ -52,13 +53,13 @@ pub(crate) fn device_encoders(output: &display::Output) -> Vec<EncoderInfo> {
 fn card_encoders(card: &Path) -> Vec<EncoderInfo> {
     static PROBED: OnceLock<Mutex<HashMap<PathBuf, Vec<EncoderInfo>>>> = OnceLock::new();
     let cache = PROBED.get_or_init(Mutex::default);
-    if let Some(found) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(card) {
+    if let Some(found) = cache.lock().ignore_poison().get(card) {
         return found.clone();
     }
     let found = probe_card(card);
     cache
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .ignore_poison()
         .insert(card.to_owned(), found.clone());
     found
 }

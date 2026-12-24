@@ -143,13 +143,13 @@ pub(crate) fn find_render_device(name: Option<&str>) -> Result<IMMDevice> {
         // SAFETY: COM call on a valid enumerator.
         return Ok(unsafe { enumerator()?.GetDefaultAudioEndpoint(eRender, eConsole)? });
     };
-    let devices = render_devices()?;
+    let mut devices = render_devices()?;
     let wanted = name.to_lowercase();
     if let Some(i) = devices
         .iter()
         .position(|(_, n)| n.to_lowercase().contains(&wanted))
     {
-        return Ok(devices.into_iter().nth(i).unwrap().0);
+        return Ok(devices.swap_remove(i).0);
     }
     let names: Vec<_> = devices.into_iter().map(|(_, n)| n).collect();
     Err(AudioError::DeviceNotFound(format!(
@@ -164,14 +164,14 @@ pub(crate) fn find_mic_device(name: &str) -> Result<IMMDevice> {
     if !name.eq_ignore_ascii_case(AUTO_MIC_DEVICE) {
         return find_render_device(Some(name));
     }
-    let devices = render_devices()?;
+    let mut devices = render_devices()?;
     for cable in MIC_CABLES {
         let wanted = cable.to_lowercase();
         if let Some(i) = devices
             .iter()
             .position(|(_, n)| n.to_lowercase().contains(&wanted))
         {
-            return Ok(devices.into_iter().nth(i).unwrap().0);
+            return Ok(devices.swap_remove(i).0);
         }
     }
     let names: Vec<_> = devices.into_iter().map(|(_, n)| n).collect();

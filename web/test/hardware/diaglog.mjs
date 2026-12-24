@@ -149,6 +149,17 @@ export function openingOf(entries, from) {
   return connected ? [connected.wall, Math.min(connected.wall + OPENING_MS, from)] : null;
 }
 
+// Breaks of the capture that dxgi_lost and capture_error don't show, in the window [from, to). A resize
+// that finds the GPU or display gone, or whose duplication doesn't open again, writes only a
+// capture_resize line saying so (`inResize`). `recoveries` are the capture_recovered lines of outages
+// that touch the window, so one that began before it, or without any line, is seen too; its `ms` says
+// when it began.
+export function captureBreaks(entries, from, to) {
+  const inResize = cutWindow(entries, from, to).filter((e) => e.kind === 'capture_resize' && (e.f.later === 'true' || 'dup_failed' in e.f));
+  const recoveries = entries.filter((e) => e.kind === 'capture_recovered' && e.wall >= from && e.wall - (num(e.f.ms) ?? 0) < to);
+  return { inResize: inResize.length, recoveries: recoveries.map((e) => ({ why: e.f.why ?? '?', ms: num(e.f.ms) })) };
+}
+
 // A size step undone within this long is a reversal (C7).
 export const FLAP_MS = 60000;
 
@@ -324,7 +335,7 @@ export function cursorLatency(host, browser, from, to) {
 // The host-side figures for the window [from, to): what the encoder made, what the transport dropped
 // or held back, what the browser asked for, and what the bandwidth estimate did. Kinds and fields:
 // crates/capture/src/session.rs (frame), win/pipeline.rs (hold, dxgi, dxgi_lost, capture_resize,
-// capture_error, cap_cmd), win/gputime.rs (gpu_time), crates/host/src/cursor.rs (cursor_send), crates/transport/src/session.rs (late_drop, broken_drop, bwe,
+// capture_error, capture_recovered, cap_cmd), win/gputime.rs (gpu_time), crates/host/src/cursor.rs (cursor_send), crates/transport/src/session.rs (late_drop, broken_drop, bwe,
 // video_egress, browser_keyframe_request), crates/transport/src/lib.rs (send, transport_stats,
 // keyframe_needed, frames_lost, video_queue_drop, send_drop, loop_timer_late), crates/host/src/
 // media.rs (media_event, autoscale, bottleneck, encoder_bitrate, media_slow_event).
@@ -427,6 +438,7 @@ export function hostCounters(entries, from, to) {
     gpu: gpuTimes(entries, from, to),
     dxgiLost: of('dxgi_lost').length,
     captureErrors: of('capture_error').length,
+    captureBreaks: captureBreaks(entries, from, to),
     loopTimerLate: { n: timerLate.length, max: timerLate.length ? Math.max(...timerLate) : null },
     mediaSlowEvents: { n: slowEvents.length, max: slowEvents.length ? Math.max(...slowEvents) : null },
   };

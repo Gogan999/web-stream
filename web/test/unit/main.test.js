@@ -443,6 +443,29 @@ test('auto-tune keeps the best that streams cleanly, for good only when asked', 
   await page.click('reset-settings');
 });
 
+test('auto-tune also fails a step on what the browser alone saw: a freeze, or lost packets', async () => {
+  const track = page.peer.transceivers[0].receiver.track.id;
+  for (const [counter, perSecond, why] of [['freezeCount', 1, 'the picture froze'], ['packetsLost', 100, '10\\.0% packet loss']]) {
+    // Earlier trouble, which must not count, and 1000 packets a second.
+    const video = { type: 'inbound-rtp', kind: 'video', id: 'v', trackIdentifier: track, freezeCount: 7, packetsLost: 5000, packetsReceived: 0 };
+    const report = () => { page.peer.stats = new Map([['v', { ...video }]]); };
+    report();
+    await page.click('autotune');
+    for (let s = 0; s < 60 && page.text('autotune') === 'Stop auto-tune'; s++) {
+      // Above 20 Mb/s, and nothing in what the host says.
+      const bad = config().bitrateKbps > 20000 ? perSecond : 0;
+      video[counter] += bad;
+      video.packetsReceived += counter === 'packetsLost' ? 1000 - bad : 1000;
+      report();
+      await page.host({ type: 'videoStats', fps: 60, encodeMs: 2, loss: 0 });
+      await page.clock.advance(1000);
+    }
+    assert.match(page.text('status'), new RegExp(`^Auto-tune: 17 Mb/s, clarity \\(30 Mb/s failed: ${why}\\)`));
+    await page.click('reset-settings');
+  }
+  page.peer.stats = new Map();
+});
+
 test('auto-tune can be stopped', async () => {
   await page.click('autotune');
   await page.click('autotune');

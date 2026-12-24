@@ -72,6 +72,7 @@ use tokio::task::block_in_place;
 use ws_audio::{LoopbackConfig, MicConfig, MicReceiver};
 use ws_capture::VideoPipeline;
 use ws_input::DisplayRect;
+use ws_proto::lock::IgnorePoison;
 use ws_proto::{
     ClientAudio, ClientControl, ClientStats, DecoderSupport, DisplayId, DisplayInfo, EncodedFrame,
     HostControl, UpdateState, VideoCodec, VideoConfig, VideoStats, channels,
@@ -835,7 +836,7 @@ impl Media {
             }
             TransportEvent::Stats(s) => {
                 tracing::debug!(?s, "transport stats");
-                let sent = std::mem::take(&mut *self.sent.lock().expect("sent stats lock"));
+                let sent = std::mem::take(&mut *self.sent.lock().ignore_poison());
                 self.check_scale(&s, &sent);
                 self.check_bottleneck(&s, &sent);
                 follow_redundancy(&self.audio_redundant, &s);
@@ -991,6 +992,10 @@ impl Media {
                 self.attach_video(0, &video.pipeline);
                 video.pipeline.request_keyframe();
                 self.keyframe_covered = !old;
+                #[expect(
+                    clippy::expect_used,
+                    reason = "set a few lines up, and nothing in between clears it"
+                )]
                 let live = self.live.as_mut().expect("just set");
                 live.bitrate_kbps = bitrate_kbps;
                 live.video = Some(video);
@@ -1475,7 +1480,7 @@ impl Media {
         self.mic_enabled = false;
         self.audio = (self.opts.audio_kbps, self.opts.audio_frame_ms);
         self.audio_redundant.store(false, Ordering::Relaxed);
-        *self.sent.lock().expect("sent stats lock") = SentFrames::default();
+        *self.sent.lock().ignore_poison() = SentFrames::default();
         self.transport.clear_input_sink();
         if let Some(old) = self.parked.take() {
             drop_blocking(old);
@@ -3023,7 +3028,7 @@ async fn forward_video(
             ws_proto::mono_now().saturating_sub(frame.encode_done_time) as f64 / 1000.0
         );
         if let Some(sent) = &sent {
-            let mut sent = sent.lock().expect("sent stats lock");
+            let mut sent = sent.lock().ignore_poison();
             sent.add(&frame);
         }
         frame.lane = lane;

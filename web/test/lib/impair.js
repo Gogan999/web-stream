@@ -11,7 +11,7 @@
 //
 // Delay, jitter, loss and outage apply both ways; the rate limit only from the host to the browser
 // (the stream's direction), as a bottleneck with a queue: a packet that would wait longer than
-// queueMs behind it is dropped, like a router's buffer filling.
+// queueMs behind it is dropped, like a router's buffer filling. recordQueue() tells how long that queue was.
 import dgram from 'node:dgram';
 
 // A link whose capacity changes on a script, "kbps@seconds,...": from that many seconds after the
@@ -57,7 +57,8 @@ function rng(seed) {
 
 // The impairment itself, without sockets: when (or whether) a packet of `size` bytes arriving at
 // `now` (ms) going `dir` ('down' to the browser, 'up' to the host) leaves.
-// Returns { at } or { drop: 'loss' | 'queue' }.
+// Returns { at } or { drop: 'loss' | 'queue' }; to the browser also `queuedMs`, what the bottleneck took:
+// the wait behind the packets before it and its own time on the link, 0 without a rate limit.
 export function createShaper(seed = 1) {
   const random = rng(seed);
   let profile = {};
@@ -72,16 +73,18 @@ export function createShaper(seed = 1) {
       if (p.outage || (p.loss && random() < p.loss)) return { drop: 'loss' };
       const l = lane[dir];
       let at = now;
+      let queuedMs = 0;
       if (dir === 'down' && p.rateKbps) {
         const start = Math.max(now, l.freeAt);
         if (start - now > (p.queueMs ?? 200)) return { drop: 'queue' };
         l.freeAt = start + (size * 8) / p.rateKbps;
         at = l.freeAt;
+        queuedMs = at - now;
       }
       at += (p.delayMs || 0) + (p.jitterMs ? (random() * 2 - 1) * p.jitterMs : 0);
       at = Math.max(at, l.last);
       l.last = at;
-      return { at };
+      return dir === 'down' ? { at, queuedMs } : { at };
     },
   };
 }
@@ -106,6 +109,7 @@ export async function startImpairment({ port, host = '127.0.0.1', seed = 1 }) {
   await new Promise((r) => front.bind(0, '127.0.0.1', r));
   const clients = new Map(); // browser address -> socket towards the host
   const timers = new Set();
+  let queued = null; // what recordQueue() notes, while it does
 
   function forward(dir, msg, send) {
     const st = stats[dir];
@@ -116,6 +120,7 @@ export async function startImpairment({ port, host = '127.0.0.1', seed = 1 }) {
       return;
     }
     st.sent++;
+    if (dir === 'down') queued?.push(d.queuedMs);
     const wait = d.at - now;
     if (wait <= 0.5) return send(msg);
     const t = setTimeout(() => {
@@ -148,6 +153,15 @@ export async function startImpairment({ port, host = '127.0.0.1', seed = 1 }) {
     port: front.address().port,
     set: (p) => shaper.set(p),
     stats: () => structuredClone(stats),
+    // Notes from now on the queuedMs of each packet sent on to the browser. Returns a function that stops
+    // and gives them. A packet the full queue dropped is only in stats().
+    recordQueue() {
+      const record = queued = [];
+      return () => {
+        queued = null;
+        return record;
+      };
+    },
     close() {
       for (const t of timers) clearTimeout(t);
       for (const c of clients.values()) c.socket.close();

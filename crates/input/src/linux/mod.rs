@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use libc::input_event;
 use tracing::{debug, info, warn};
+use ws_proto::lock::IgnorePoison;
 use ws_proto::{GamepadState, HostControl, MAX_GAMEPADS, MouseButton};
 
 use crate::handler::{GamepadKind, InputSink, SinkError};
@@ -35,7 +36,7 @@ static LAST_ABSOLUTE: Mutex<Option<((i32, i32), Instant)>> = Mutex::new(None);
 
 /// Where and when the absolute pointer was last moved.
 pub(crate) fn last_absolute() -> Option<((i32, i32), Instant)> {
-    *LAST_ABSOLUTE.lock().unwrap_or_else(|e| e.into_inner())
+    *LAST_ABSOLUTE.lock().ignore_poison()
 }
 
 /// The desktop pixel `x`, `y` (0..=65535 across `display`) lands on.
@@ -403,7 +404,7 @@ impl InputSink for LinuxInput {
         self.buf.push(syn());
         self.flush(|d| &d.pointer)?;
         if self.display != UNKNOWN {
-            *LAST_ABSOLUTE.lock().unwrap_or_else(|e| e.into_inner()) =
+            *LAST_ABSOLUTE.lock().ignore_poison() =
                 Some((desktop_pixel(x, y, self.display), Instant::now()));
         }
         Ok(())

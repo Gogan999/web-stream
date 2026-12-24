@@ -15,6 +15,7 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{broadcast, mpsc};
+use ws_proto::lock::IgnorePoison;
 
 use super::admin::{self, AdminReply, AdminRequest};
 use super::settings::Settings;
@@ -96,7 +97,7 @@ async fn supervise(paths: &Paths, exe: &Path, uid: u32, gid: u32) -> anyhow::Res
             if let Some(text) = describe(e.clone()) {
                 tracing::info!("{text}");
             }
-            snapshot.lock().unwrap().update(&e);
+            snapshot.lock().ignore_poison().update(&e);
             let _ = sent.send(e);
         }
     });
@@ -236,7 +237,7 @@ async fn accept(
             }
         };
         let (greeting, events) = {
-            let snapshot = snapshot.lock().unwrap();
+            let snapshot = snapshot.lock().ignore_poison();
             (snapshot.events(), sent.subscribe())
         };
         tokio::spawn(console::session(stream, commands.clone(), events, greeting));

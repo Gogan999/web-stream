@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use str0m::net::Protocol;
 use tokio::sync::{Notify, mpsc, oneshot};
 use ws_diag::diag;
+use ws_proto::lock::IgnorePoison;
 use ws_proto::{AudioPacket, EncodedFrame, SendBacklog, channels, mono_now};
 
 use crate::net::{Net, Packet, SharedFilter};
@@ -406,10 +407,7 @@ impl Shared {
     /// Hands a keyframe request or repair to the encoder: straight to the video sink if one is set,
     /// else as an event.
     fn signal_video(&self, lane: usize, signal: VideoSignal) {
-        let video = self.lanes[lane]
-            .video
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let video = self.lanes[lane].video.lock().ignore_poison();
         match &*video {
             Some(sink) => sink(signal),
             None => {
@@ -423,23 +421,16 @@ impl Shared {
     }
 
     fn has_sink(&self, lane: usize) -> bool {
-        self.lanes[lane]
-            .video
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+        self.lanes[lane].video.lock().ignore_poison().is_some()
     }
 
     fn input_route(&self) -> std::sync::MutexGuard<'_, InputRoute> {
-        self.input.lock().unwrap_or_else(|e| e.into_inner())
+        self.input.lock().ignore_poison()
     }
 
     fn keyframe_needed(&self, lane: usize, cause: &str) {
         let now = Instant::now();
-        let mut asked = self.lanes[lane]
-            .keyframe_asked
-            .lock()
-            .expect("keyframe lock");
+        let mut asked = self.lanes[lane].keyframe_asked.lock().ignore_poison();
         if asked.is_some_and(|t| now.duration_since(t) < KEYFRAME_RETRY) {
             diag!(
                 "keyframe_needed",
@@ -457,10 +448,7 @@ impl Shared {
     }
 
     fn keyframe_sent(&self, lane: usize) {
-        *self.lanes[lane]
-            .keyframe_asked
-            .lock()
-            .expect("keyframe lock") = None;
+        *self.lanes[lane].keyframe_asked.lock().ignore_poison() = None;
         self.recovered(lane);
     }
 
@@ -470,7 +458,7 @@ impl Shared {
             return self.keyframe_needed(lane, "drop_before_first_keyframe");
         };
         let now = Instant::now();
-        let mut recovering = self.lanes[lane].recovering.lock().expect("recovery lock");
+        let mut recovering = self.lanes[lane].recovering.lock().ignore_poison();
         match *recovering {
             Some((f, since)) if f == from => {
                 if now.duration_since(since) >= RECOVERY_WAIT {
@@ -498,7 +486,7 @@ impl Shared {
 
     /// A frame skipping the gap was discarded before it reached the send loop: ask for another.
     fn repair_lost(&self, lane: usize) {
-        let recovering = *self.lanes[lane].recovering.lock().expect("recovery lock");
+        let recovering = *self.lanes[lane].recovering.lock().ignore_poison();
         if let Some((from, _)) = recovering {
             diag!(
                 "frames_lost",
@@ -510,11 +498,7 @@ impl Shared {
 
     /// A frame went out after a gap without a keyframe, or a keyframe did.
     fn recovered(&self, lane: usize) {
-        self.lanes[lane]
-            .recovering
-            .lock()
-            .expect("recovery lock")
-            .take();
+        self.lanes[lane].recovering.lock().ignore_poison().take();
     }
 
     /// The keyframe answering a request never went out: ask again now rather than after
@@ -702,12 +686,7 @@ impl Transport {
     /// End the current peer connection.
     pub async fn shutdown(&self) {
         let _ = self.cmds.send(Cmd::Shutdown).await;
-        let exited = self
-            .shared
-            .exited
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let exited = self.shared.exited.lock().ignore_poison().take();
         if let Some(exited) = exited {
             let _ = exited.await;
         }
@@ -735,10 +714,7 @@ impl Transport {
         }
         let keyframe = frame.keyframe;
         let dropped = {
-            let mut frames = self.shared.lanes[lane]
-                .frames
-                .lock()
-                .expect("video queue lock");
+            let mut frames = self.shared.lanes[lane].frames.lock().ignore_poison();
             if keyframe {
                 frames.clear();
             }
@@ -793,9 +769,9 @@ impl Transport {
         let Some(state) = self.shared.lanes.get(usize::from(lane)) else {
             return;
         };
-        let mut video = state.video.lock().unwrap_or_else(|e| e.into_inner());
-        state.frames.lock().expect("video queue lock").clear();
-        state.recovering.lock().expect("recovery lock").take();
+        let mut video = state.video.lock().ignore_poison();
+        state.frames.lock().ignore_poison().clear();
+        state.recovering.lock().ignore_poison().take();
         *video = Some(sink);
         drop(video);
         self.send_cmd(Cmd::VideoSink(lane, true));
@@ -813,7 +789,7 @@ impl Transport {
         let Some(state) = self.shared.lanes.get(usize::from(lane)) else {
             return;
         };
-        state.video.lock().unwrap_or_else(|e| e.into_inner()).take();
+        state.video.lock().ignore_poison().take();
         self.send_cmd(Cmd::VideoSink(lane, false));
     }
 
@@ -961,7 +937,7 @@ impl Driver {
                 }
                 _ = shared.notify.notified() => {
                     for lane in 0..LANES {
-                    let frames = std::mem::take(&mut *shared.lanes[lane].frames.lock().expect("video queue lock"));
+                    let frames = std::mem::take(&mut *shared.lanes[lane].frames.lock().ignore_poison());
                     let batch = frames.len();
                     for frame in frames {
                         let Some(s) = &mut self.session else { break };
@@ -1056,7 +1032,7 @@ impl Driver {
                 if proto == Protocol::Udp && self.confirmed.insert(destination) {
                     self.filter
                         .lock()
-                        .expect("filter lock")
+                        .ignore_poison()
                         .confirm(destination);
                 }
                 if !self.net.send(proto, source, destination, data) {
@@ -1169,7 +1145,7 @@ impl Driver {
             self.shared.set_backlog(lane, Duration::ZERO);
         }
         self.shared.input_route().reset();
-        self.filter.lock().expect("filter lock").reset(None);
+        self.filter.lock().ignore_poison().reset(None);
         self.confirmed.clear();
     }
 
@@ -1189,7 +1165,7 @@ impl Driver {
                 let result = Session::offer(&config, &candidates, now).map(|(mut s, sdp)| {
                     s.force_redundancy = self.force_redundancy;
                     let ufrag = s.local_ufrag();
-                    self.filter.lock().expect("filter lock").reset(Some(&ufrag));
+                    self.filter.lock().ignore_poison().reset(Some(&ufrag));
                     self.session = Some(s);
                     sdp
                 });

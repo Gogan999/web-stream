@@ -16,6 +16,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 use tower_http::add_extension::AddExtension;
+use ws_proto::lock::IgnorePoison;
 
 use crate::Error;
 
@@ -96,7 +97,7 @@ struct IpGuard {
 
 impl IpGuard {
     fn acquire(map: &Arc<Mutex<HashMap<IpAddr, usize>>>, ip: IpAddr) -> Option<IpGuard> {
-        let mut m = map.lock().expect("per-ip lock");
+        let mut m = map.lock().ignore_poison();
         let n = m.entry(ip).or_insert(0);
         if *n >= MAX_CONNECTIONS_PER_IP {
             return None;
@@ -111,7 +112,7 @@ impl IpGuard {
 
 impl Drop for IpGuard {
     fn drop(&mut self) {
-        let mut m = self.map.lock().expect("per-ip lock");
+        let mut m = self.map.lock().ignore_poison();
         if let Some(n) = m.get_mut(&self.ip) {
             *n -= 1;
             if *n == 0 {

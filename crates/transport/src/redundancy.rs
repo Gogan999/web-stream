@@ -6,17 +6,27 @@
 //! frame too large to double is sent once. Time is counted in stats reports, one a second.
 //!
 //! The loss in those reports is str0m's transport-wide figure (TWCC feedback over the last second),
-//! which mixes video and audio; while the session settles it is mostly the video's start-up loss, so
-//! it does not count then (see [`SETTLING`]). That left a link lossy from the start unprotected for
-//! the whole settling time and the three-report run after it, about 11 s. So while the session
-//! settles, audio loss counts on its own: the receiver's RTCP reports for the audio stream carry a
-//! cumulative count of audio packets lost ([`Redundancy::audio_lost`]), and any loss in it turns
-//! redundancy on. It is the one audio-only figure the reports allow. The per-stream loss fraction
-//! str0m derives from the same reports needs two of them in its window, and a browser reports on
-//! audio less often than once a second (libwebrtc's default is every 5 s or so, not yet measured
-//! here: the session's `audio_egress` diagnostic line shows when each report lands), so that
-//! fraction would come about when settling ends. A clean link loses no audio and stays off. A link
-//! too slow for the video drops audio too once its queue fills, so it may now carry the second copy
+//! which mixes video and audio. While the session settles it is mostly the video's start-up loss, so
+//! it does not count then (see [`SETTLING`]), and a link lossy from the start goes unprotected for
+//! the settling time and the three-report run after it, about 11 s. A report can also come without
+//! that figure: str0m gives none when no packet sent in the last second has had its TWCC feedback,
+//! which is what a link that loses all the feedback, or a browser that never sends it, looks like.
+//! Such a report changes nothing.
+//!
+//! # The early gate
+//!
+//! `WS_G50_RED=early` closes those 11 s. It is a switch and not the default (G-D30): the second copy
+//! that early costs 32 to 37 ms of audio delay on a 4 Mb/s link losing 1%, and which of the two is
+//! worse is not settled. It differs from the default in three ways.
+//!
+//! While the session settles, audio loss counts on its own: the receiver's RTCP reports for the
+//! audio stream carry a cumulative count of audio packets lost ([`Redundancy::audio_lost`]), and any
+//! loss in it turns redundancy on. It is the one audio-only figure the reports allow. The per-stream
+//! loss fraction str0m derives from the same reports needs two of them in its window, and a browser
+//! reports on audio less often than once a second (libwebrtc's default is every 5 s or so, not yet
+//! measured here: the session's `audio_egress` diagnostic line shows when each report lands), so
+//! that fraction would come about when settling ends. A clean link loses no audio and stays off. A
+//! link too slow for the video drops audio too once its queue fills, so it may carry the second copy
 //! from the start. From settling on, audio loss has no say.
 //!
 //! What settling-time audio loss turned on goes off sooner than the rest (G-D23). One lost packet is
@@ -30,25 +40,22 @@
 //! count. A run of lossy reports in the meantime hands over to the ordinary gate and its longer
 //! quiet spell.
 //!
-//! A stats report can come without the mixed figure: str0m gives none when no packet sent in the
-//! last second has had its TWCC feedback, which is what a link that loses all the feedback, or a
-//! browser that never sends it, looks like. The old gate let such a report change nothing, which was
-//! safe while only a figure could turn redundancy on. Now audio loss can, so under the new gate a
-//! report without a figure still counts: toward the settling count, so settling ends after
+//! And a report without a figure counts: toward the settling count, so settling ends after
 //! [`SETTLING`] reports whatever they carry, and after that toward the quiet spell, since it shows
-//! no loss. Otherwise one lost audio packet on a link with no feedback would leave the second copy
-//! on for good. It does not break a run of lossy reports: it shows no loss, but no lack of it
-//! either.
+//! no loss. Letting it change nothing is safe only while a figure is all that can turn redundancy
+//! on; here one lost audio packet on a link with no feedback would leave the second copy on for
+//! good. It does not break a run of lossy reports: it shows no loss, but no lack of it either.
 //!
-//! Measurement switches, read once per process so one binary can run both arms of a paired
-//! comparison: `WS_G50_RED=old` restores the gate without the settling path exactly (reports
-//! without a figure change nothing there, as before); `WS_G50_RED_ON_LOSS` (a fraction, 0 to 1),
-//! `WS_G50_RED_ON_RUN` and `WS_G50_RED_SETTLING` (reports, at least 1) replace [`ON_LOSS`],
-//! [`ON_RUN`] and [`SETTLING`] under either gate; `WS_G50_RED_CLEAR` (reports, at least 1) replaces
-//! [`CLEAR_REPORTS`], which only the new gate uses (from 30 on it never beats the usual quiet spell,
-//! so 30 gives the new gate without the early off). A value that does not parse or is out of range
-//! is ignored with a warning and the shipped one is kept. The gate in use goes to the `red_gate`
-//! diagnostic line.
+//! # Switches
+//!
+//! For measurements, read once per process so one binary can run both arms of a paired comparison:
+//! `WS_G50_RED` is `early` for the gate above, or `old`, another name for the default;
+//! `WS_G50_RED_ON_LOSS` (a fraction, 0 to 1), `WS_G50_RED_ON_RUN` and `WS_G50_RED_SETTLING`
+//! (reports, at least 1) replace [`ON_LOSS`], [`ON_RUN`] and [`SETTLING`] under either gate;
+//! `WS_G50_RED_CLEAR` (reports, at least 1) replaces [`CLEAR_REPORTS`], which only the early gate
+//! uses (from 30 on it never beats the usual quiet spell, so 30 gives the early gate without the
+//! early off). Any other value is ignored with a warning and the shipped one is kept. The gate in
+//! use goes to the `red_gate` diagnostic line, where `settling_audio` tells the two apart.
 
 use std::sync::OnceLock;
 
@@ -59,15 +66,15 @@ const ON_LOSS: f32 = 0.02;
 /// would only add to that. A clean link reports loss now and then as well.
 const ON_RUN: u32 = 3;
 /// A session's first reports do not count: the video starts at a guess, and on a slow link loses
-/// heavily for five of them while the estimate finds the link. Audio loss does, unless the old gate
-/// is selected (see the module docs).
+/// heavily for five of them while the estimate finds the link. Under the early gate audio loss does
+/// (see the module docs).
 const SETTLING: u32 = 8;
 /// It goes off after this many reports in a row below [`QUIET_LOSS`]: loss on a weak link comes in
 /// bursts with gaps between them.
 const QUIET_REPORTS: u32 = 30;
 const QUIET_LOSS: f32 = 0.01;
-/// Turned on by audio loss while the session settled, it goes off after this many reports in a row
-/// without any loss, counted from settling on (see the module docs).
+/// Turned on by audio loss while the session settled (the early gate only), it goes off after this
+/// many reports in a row without any loss, counted from settling on (see the module docs).
 const CLEAR_REPORTS: u32 = 5;
 /// Only reports with at least this many packets sent since the one before count toward that.
 const CLEAR_MIN_SENT: u64 = 100;
@@ -81,7 +88,7 @@ pub struct Gate {
     on_loss: f32,
     on_run: u32,
     settling: u32,
-    /// Audio loss while the session settles turns redundancy on. Off under `WS_G50_RED=old`.
+    /// Audio loss while the session settles turns redundancy on: the early gate, `WS_G50_RED=early`.
     settling_audio: bool,
     /// Loss-free reports that turn off what settling-time audio loss turned on.
     clear: u32,
@@ -92,8 +99,14 @@ impl Gate {
         on_loss: ON_LOSS,
         on_run: ON_RUN,
         settling: SETTLING,
-        settling_audio: true,
+        settling_audio: false,
         clear: CLEAR_REPORTS,
+    };
+
+    /// `WS_G50_RED=early`.
+    const EARLY: Gate = Gate {
+        settling_audio: true,
+        ..Gate::SHIPPED
     };
 
     /// The process's gate, from the environment the first time it is asked for.
@@ -145,12 +158,14 @@ impl Gate {
                 }
             }
         }
-        let mut gate = Gate::SHIPPED;
-        match var("WS_G50_RED").as_deref().map(str::trim) {
-            None => {}
-            Some("old") => gate.settling_audio = false,
-            Some(value) => tracing::warn!(value, "WS_G50_RED takes only `old`; ignored"),
-        }
+        let mut gate = match var("WS_G50_RED").as_deref().map(str::trim) {
+            None | Some("old") => Gate::SHIPPED,
+            Some("early") => Gate::EARLY,
+            Some(value) => {
+                tracing::warn!(value, "WS_G50_RED takes only `early` or `old`; ignored");
+                Gate::SHIPPED
+            }
+        };
         // `contains` is false for NaN, and the infinities are outside the range.
         gate.on_loss = number(&var, "WS_G50_RED_ON_LOSS", gate.on_loss, |n: f32| {
             (0.0..=1.0).contains(&n)
@@ -202,6 +217,12 @@ impl Redundancy {
     #[cfg(test)]
     pub fn shipped() -> Self {
         Self::new(Gate::SHIPPED)
+    }
+
+    /// The early gate, likewise.
+    #[cfg(test)]
+    pub fn early() -> Self {
+        Self::new(Gate::EARLY)
     }
 
     pub fn on(&self) -> bool {
@@ -259,7 +280,7 @@ impl Redundancy {
         self.clear_run = 0;
     }
 
-    /// A report without the mixed figure, under the new gate: it counts toward settling, and after
+    /// A report without the mixed figure, under the early gate: it counts toward settling, and after
     /// that toward the quiet spell but not against a lossy run.
     fn no_figure(&mut self) {
         if self.seen < self.gate.settling {
@@ -275,9 +296,9 @@ impl Redundancy {
     }
 
     /// Takes the receiver's cumulative count of audio packets lost, from its latest RTCP report for
-    /// the audio stream (`None` before the first); returns whether redundancy is on. Any loss while
-    /// the session settles turns it on; after that the count has no say, but what it turned on goes
-    /// off sooner (see the module docs).
+    /// the audio stream (`None` before the first); returns whether redundancy is on. Only the early
+    /// gate heeds it: any loss while the session settles turns it on; after that the count has no
+    /// say, but what it turned on goes off sooner (see the module docs).
     pub fn audio_lost(&mut self, lost: Option<u64>) -> bool {
         let settling = self.seen < self.gate.settling;
         if self.gate.settling_audio && settling && lost.is_some_and(|n| n > 0 && n < NEGATIVE_LOSS)
@@ -314,20 +335,13 @@ mod tests {
         r
     }
 
-    fn settled() -> Redundancy {
-        settled_with(Gate::SHIPPED)
-    }
-
-    fn old() -> Gate {
-        Gate {
-            settling_audio: false,
-            ..Gate::SHIPPED
-        }
+    fn settled_early() -> Redundancy {
+        settled_with(Gate::EARLY)
     }
 
     #[test]
     fn a_run_of_loss_turns_it_on_and_only_a_quiet_spell_turns_it_off() {
-        for gate in [Gate::SHIPPED, old()] {
+        for gate in [Gate::SHIPPED, Gate::EARLY] {
             let mut r = settled_with(gate);
             assert!(!feed(&mut r, 0.019, 100), "not enough to count");
             assert!(!feed(&mut r, ON_LOSS, ON_RUN - 1));
@@ -343,22 +357,24 @@ mod tests {
 
     #[test]
     fn single_lossy_reports_between_clean_ones_leave_it_off() {
-        let mut r = settled();
-        for _ in 0..50 {
-            assert!(!feed(&mut r, 0.2, ON_RUN - 1));
-            assert!(!feed(&mut r, 0.0, 1));
+        for gate in [Gate::SHIPPED, Gate::EARLY] {
+            let mut r = settled_with(gate);
+            for _ in 0..50 {
+                assert!(!feed(&mut r, 0.2, ON_RUN - 1));
+                assert!(!feed(&mut r, 0.0, 1));
+            }
+            assert!(
+                !r.update(None, BUSY),
+                "a report without a figure turns nothing on"
+            );
         }
-        assert!(
-            !r.update(None, BUSY),
-            "a report without a figure turns nothing on"
-        );
     }
 
     #[test]
     fn without_feedback_settling_ends_and_a_quiet_spell_turns_it_off() {
         // The browser never sends TWCC feedback, so no report carries the mixed figure, and one
         // audio packet is lost while the session settles.
-        let mut r = Redundancy::new(Gate::SHIPPED);
+        let mut r = Redundancy::new(Gate::EARLY);
         assert!(!r.update(None, BUSY));
         assert!(r.audio_lost(Some(1)));
         for _ in 1..SETTLING {
@@ -378,7 +394,7 @@ mod tests {
 
     #[test]
     fn a_report_without_a_figure_keeps_a_lossy_run_and_counts_as_quiet() {
-        let mut r = settled();
+        let mut r = settled_early();
         assert!(!feed(&mut r, ON_LOSS, ON_RUN - 1));
         assert!(!r.update(None, BUSY));
         assert!(feed(&mut r, ON_LOSS, 1), "the run goes on across it");
@@ -393,13 +409,13 @@ mod tests {
     }
 
     #[test]
-    fn the_old_gate_lets_a_report_without_a_figure_change_nothing() {
-        let mut r = Redundancy::new(old());
+    fn by_default_a_report_without_a_figure_changes_nothing() {
+        let mut r = Redundancy::new(Gate::SHIPPED);
         for _ in 0..100 {
             assert!(!r.update(None, BUSY));
         }
         assert_eq!(r.reports(), 0, "settling has not started");
-        let mut r = settled_with(old());
+        let mut r = settled_with(Gate::SHIPPED);
         assert!(feed(&mut r, ON_LOSS, ON_RUN));
         for _ in 0..100 {
             assert!(r.update(None, BUSY));
@@ -408,7 +424,7 @@ mod tests {
 
     #[test]
     fn loss_while_the_session_settles_does_not_count() {
-        for gate in [Gate::SHIPPED, old()] {
+        for gate in [Gate::SHIPPED, Gate::EARLY] {
             let mut r = Redundancy::new(gate);
             // The mixed loss is the video's start-up loss: it does not count, and without audio
             // loss nothing turns redundancy on.
@@ -423,21 +439,23 @@ mod tests {
 
     #[test]
     fn a_clean_link_never_turns_it_on() {
-        let mut r = Redundancy::new(Gate::SHIPPED);
-        assert!(!r.audio_lost(None), "no audio report yet");
-        for _ in 0..200 {
-            assert!(!r.update(Some(0.0), BUSY));
-            assert!(!r.audio_lost(Some(0)));
+        for gate in [Gate::SHIPPED, Gate::EARLY] {
+            let mut r = Redundancy::new(gate);
+            assert!(!r.audio_lost(None), "no audio report yet");
+            for _ in 0..200 {
+                assert!(!r.update(Some(0.0), BUSY));
+                assert!(!r.audio_lost(Some(0)));
+            }
         }
         // A report with more duplicates than losses carries a negative count.
-        let mut r = Redundancy::new(Gate::SHIPPED);
+        let mut r = Redundancy::new(Gate::EARLY);
         assert!(!r.audio_lost(Some(0xFF_FFFF)));
         assert!(!r.audio_lost(Some(NEGATIVE_LOSS)));
     }
 
     #[test]
     fn audio_loss_while_the_session_settles_turns_it_on_at_once() {
-        let mut r = Redundancy::new(Gate::SHIPPED);
+        let mut r = Redundancy::new(Gate::EARLY);
         r.update(Some(0.03), BUSY);
         assert!(!r.audio_lost(Some(0)));
         r.update(Some(0.03), BUSY);
@@ -457,7 +475,7 @@ mod tests {
 
     #[test]
     fn any_loss_restarts_the_loss_free_run() {
-        let mut r = settled_on_audio_loss(Gate::SHIPPED);
+        let mut r = settled_on_audio_loss(Gate::EARLY);
         assert!(feed(&mut r, 0.0, CLEAR_REPORTS - 1));
         assert!(feed(&mut r, 0.001, 1), "little loss is still loss");
         assert!(feed(&mut r, 0.0, CLEAR_REPORTS - 1));
@@ -466,7 +484,7 @@ mod tests {
 
     #[test]
     fn a_report_with_few_packets_or_no_figure_leaves_the_loss_free_run_alone() {
-        let mut r = settled_on_audio_loss(Gate::SHIPPED);
+        let mut r = settled_on_audio_loss(Gate::EARLY);
         assert!(feed(&mut r, 0.0, CLEAR_REPORTS - 1));
         let few = CLEAR_MIN_SENT - 1;
         for _ in 0..5 {
@@ -483,7 +501,7 @@ mod tests {
     #[test]
     fn with_few_packets_the_quiet_spell_still_turns_it_off() {
         // A still picture in silence: too few packets for a report to count toward the short run.
-        let mut r = settled_on_audio_loss(Gate::SHIPPED);
+        let mut r = settled_on_audio_loss(Gate::EARLY);
         for _ in 0..QUIET_REPORTS - 1 {
             assert!(r.update(Some(0.0), 20));
         }
@@ -492,7 +510,7 @@ mod tests {
 
     #[test]
     fn lossy_reports_after_settling_hand_over_to_the_ordinary_gate() {
-        let mut r = settled_on_audio_loss(Gate::SHIPPED);
+        let mut r = settled_on_audio_loss(Gate::EARLY);
         assert!(feed(&mut r, 0.0, CLEAR_REPORTS - 1));
         // The link does lose packets: now only the long quiet spell turns it off.
         assert!(feed(&mut r, ON_LOSS, ON_RUN));
@@ -504,7 +522,7 @@ mod tests {
     fn a_clear_run_of_thirty_leaves_the_quiet_spell_to_decide() {
         let mut r = settled_on_audio_loss(Gate {
             clear: QUIET_REPORTS,
-            ..Gate::SHIPPED
+            ..Gate::EARLY
         });
         assert!(feed(&mut r, 0.0, QUIET_REPORTS - 1));
         assert!(!feed(&mut r, 0.0, 1));
@@ -512,15 +530,15 @@ mod tests {
 
     #[test]
     fn audio_loss_after_settling_has_no_say() {
-        let mut r = settled();
+        let mut r = settled_early();
         assert!(!r.audio_lost(Some(50)));
         assert!(!feed(&mut r, 0.0, 100));
         assert!(!r.audio_lost(Some(500)));
     }
 
     #[test]
-    fn the_old_gate_ignores_audio_loss_while_settling() {
-        let mut r = Redundancy::new(old());
+    fn by_default_audio_loss_while_settling_does_not_count() {
+        let mut r = Redundancy::new(Gate::SHIPPED);
         for _ in 0..SETTLING {
             r.update(Some(0.03), BUSY);
             assert!(!r.audio_lost(Some(10)));
@@ -540,14 +558,28 @@ mod tests {
             }
         };
         assert_eq!(Gate::from_vars(env(&[])), Gate::SHIPPED);
-        assert_eq!(Gate::from_vars(env(&[("WS_G50_RED", "old")])), old());
+        for (value, gate) in [
+            ("early", Gate::EARLY),
+            (" early ", Gate::EARLY),
+            ("old", Gate::SHIPPED),
+        ] {
+            assert_eq!(Gate::from_vars(env_one("WS_G50_RED", value)), gate);
+        }
+        for value in ["new", "", "1", "Early"] {
+            assert_eq!(
+                Gate::from_vars(env_one("WS_G50_RED", value)),
+                Gate::SHIPPED,
+                "WS_G50_RED={value} is ignored"
+            );
+        }
         assert_eq!(
-            Gate::from_vars(env(&[("WS_G50_RED", "new"), ("WS_G50_RED_ON_RUN", "x")])),
-            Gate::SHIPPED,
+            Gate::from_vars(env(&[("WS_G50_RED", "early"), ("WS_G50_RED_ON_RUN", "x")])),
+            Gate::EARLY,
             "values that do not parse are ignored"
         );
         assert_eq!(
             Gate::from_vars(env(&[
+                ("WS_G50_RED", "early"),
                 ("WS_G50_RED_ON_LOSS", "0.008"),
                 ("WS_G50_RED_ON_RUN", " 2 "),
                 ("WS_G50_RED_SETTLING", "1"),
@@ -606,7 +638,6 @@ mod tests {
             on_loss: 0.008,
             on_run: 1,
             settling: 2,
-            settling_audio: false,
             ..Gate::SHIPPED
         };
         let mut r = Redundancy::new(gate);

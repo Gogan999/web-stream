@@ -186,6 +186,7 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use ws_audio::synthetic::{BeepSource, MicMeter};
+    use ws_proto::lock::IgnorePoison;
 
     pub type Sink = ws_input::LinuxInput;
 
@@ -223,7 +224,7 @@ mod imp {
     /// The box around every display and `rect`.
     fn desktop_around(rect: DisplayRect) -> DisplayRect {
         static CACHE: Mutex<Option<(Instant, DisplayRect)>> = Mutex::new(None);
-        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = CACHE.lock().ignore_poison();
         if let Some((at, desktop)) = *cache {
             if at.elapsed() < DESKTOP_TTL && union(desktop, rect) == desktop {
                 return desktop;

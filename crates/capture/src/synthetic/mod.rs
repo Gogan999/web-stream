@@ -28,6 +28,7 @@ use openh264::encoder::{
 use openh264::formats::YUVSlices;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use ws_diag::diag;
+use ws_proto::lock::IgnorePoison;
 use ws_proto::{
     DisplayId, DisplayInfo, EncodedFrame, SendBacklog, VideoCodec, VideoConfig, mono_micros,
     mono_now,
@@ -131,7 +132,7 @@ fn displays() -> std::sync::MutexGuard<'static, Displays> {
         .get()
         .expect("synthetic capture not enabled")
         .lock()
-        .expect("synthetic displays lock")
+        .ignore_poison()
 }
 
 pub(crate) fn list_displays() -> Result<Vec<DisplayInfo>> {

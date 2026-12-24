@@ -65,6 +65,7 @@ use win as platform;
 
 use thiserror::Error;
 use tokio::sync::mpsc;
+use ws_proto::lock::IgnorePoison;
 use ws_proto::{DisplayId, DisplayInfo, EncodedFrame, SendBacklog, VideoCodec, VideoConfig};
 
 /// SDP `a=fmtp` parameters describing what the encoder produces, for the transport's offer.
@@ -198,7 +199,7 @@ impl EncoderCache {
         stale: impl FnOnce(&Probed) -> Option<Stale>,
         probe: impl FnOnce() -> ProbeResult,
     ) -> &'static [caps::EncoderInfo] {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.0.lock().ignore_poison();
         if let Some(probed) = state.probed.as_ref() {
             match stale(probed).filter(|_| !old) {
                 None => return probed.found,
@@ -249,7 +250,7 @@ impl EncoderCache {
             return;
         }
         let why = Stale::OpenFailed;
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.0.lock().ignore_poison();
         if state.open_failed.contains(&adapter) {
             tracing::debug!(
                 "encoder did not open again on a GPU probed since its last failed open; \
@@ -270,7 +271,7 @@ impl EncoderCache {
     /// An encoder started on the GPU with LUID `adapter`: a later failed open there may drop the
     /// cached result again.
     fn opened(&self, adapter: u64) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.0.lock().ignore_poison();
         state.open_failed.retain(|&a| a != adapter);
     }
 }

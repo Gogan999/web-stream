@@ -228,11 +228,7 @@ impl Manager {
             TOO_LARGE => tracing::info!("clipboard text over the size limit, not synced"),
             CHANGED if self.active.load(Ordering::Relaxed) => {
                 let text = String::from_utf8_lossy(&payload).into_owned();
-                let change = self
-                    .state
-                    .lock()
-                    .expect("clipboard state lock")
-                    .local_changed(text);
+                let change = self.state.lock().ignore_poison().local_changed(text);
                 match change {
                     Local::Forward(text) => (self.on_change)(text),
                     Local::TooLarge => {

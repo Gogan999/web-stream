@@ -21,6 +21,7 @@ use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
 use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows::core::PCWSTR;
+use ws_proto::lock::IgnorePoison;
 
 use super::launch::wide;
 use crate::console::{self, EVENTS_JSON, command_lines, describe};
@@ -51,7 +52,7 @@ pub async fn serve(pipe: String, link: usize, opts: ServeOptions) -> anyhow::Res
             if let Some(text) = describe(e.clone()) {
                 tracing::info!("{text}");
             }
-            let mut snapshot = snapshot.lock().unwrap();
+            let mut snapshot = snapshot.lock().ignore_poison();
             snapshot.update(&e);
             let _ = sent.send(e);
         }
@@ -120,7 +121,7 @@ async fn accept(
             continue;
         }
         let (greeting, events) = {
-            let snapshot = snapshot.lock().unwrap();
+            let snapshot = snapshot.lock().ignore_poison();
             (snapshot.events(), sent.subscribe())
         };
         tokio::spawn(console::session(client, commands.clone(), events, greeting));

@@ -11,6 +11,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc, watch};
 
 use str0m::net::Protocol;
+use ws_proto::lock::IgnorePoison;
 
 /// Most ICE-TCP connections a browser will reasonably open at once.
 const MAX_TCP_CONNS: usize = 8;
@@ -65,6 +66,8 @@ impl Default for Filter {
     }
 }
 
+/// Taken whatever state a panic left it in: it only keeps noise away from str0m, which checks each
+/// packet itself, and the next reset clears it.
 pub type SharedFilter = Arc<Mutex<Filter>>;
 
 impl Filter {
@@ -263,7 +266,7 @@ impl Net {
                 }
             }
             Protocol::Tcp => {
-                let writers = self.tcp_writers.lock().expect("tcp writers lock");
+                let writers = self.tcp_writers.lock().ignore_poison();
                 match writers.get(&(source, destination)) {
                     Some(tx) => tx.try_send(data.to_vec()).is_ok(),
                     None => true,
@@ -297,14 +300,14 @@ async fn udp_reader(
         };
         let data = &buf[..n];
         let now = Instant::now();
-        let admitted = filter.lock().expect("filter lock").admit(source, data, || {
+        let admitted = filter.lock().ignore_poison().admit(source, data, || {
             unknown.take(UNKNOWN_STUN_PPS, UNKNOWN_STUN_BURST, now)
         });
         if !admitted {
             continue;
         }
         if peers.len() > MAX_PEERS {
-            peers.retain(|a, _| filter.lock().expect("filter lock").peers.contains_key(a));
+            peers.retain(|a, _| filter.lock().ignore_poison().peers.contains_key(a));
         }
         let bucket = peers
             .entry(source)
@@ -369,7 +372,7 @@ struct IpSlot(PerIp, IpAddr);
 
 impl IpSlot {
     fn take(per_ip: &PerIp, ip: IpAddr) -> Option<Self> {
-        let mut map = per_ip.lock().expect("per-ip lock");
+        let mut map = per_ip.lock().ignore_poison();
         let n = map.entry(ip).or_default();
         if *n >= MAX_TCP_PER_IP {
             return None;
@@ -381,7 +384,7 @@ impl IpSlot {
 
 impl Drop for IpSlot {
     fn drop(&mut self) {
-        let mut map = self.0.lock().expect("per-ip lock");
+        let mut map = self.0.lock().ignore_poison();
         if let Some(n) = map.get_mut(&self.1) {
             *n -= 1;
             if *n == 0 {
@@ -415,7 +418,7 @@ async fn tcp_conn(
 
     let checked = match tokio::time::timeout(TCP_FIRST_STUN, read_frame(&mut rd, &mut buf)).await {
         Ok(Ok(f)) => {
-            let filter = filter.lock().expect("filter lock");
+            let filter = filter.lock().ignore_poison();
             filter
                 .is_valid_check(f)
                 .then(|| (f.to_vec(), filter.epoch.subscribe()))
@@ -428,10 +431,7 @@ async fn tcp_conn(
     };
 
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(TCP_WRITE_QUEUE);
-    writers
-        .lock()
-        .expect("tcp writers lock")
-        .insert((local, peer), tx);
+    writers.lock().ignore_poison().insert((local, peer), tx);
 
     let writer = tokio::spawn(async move {
         while let Some(data) = rx.recv().await {
@@ -474,10 +474,7 @@ async fn tcp_conn(
             Err(mpsc::error::TrySendError::Closed(_)) => break,
         }
     }
-    writers
-        .lock()
-        .expect("tcp writers lock")
-        .remove(&(local, peer));
+    writers.lock().ignore_poison().remove(&(local, peer));
     writer.abort();
 }
 

@@ -321,11 +321,10 @@ impl Video {
 /// A card has a clock of its own. The capture sees it only in when buffers come: `ppm` too fast and
 /// 480 samples are there every 10 ms less a little. The time it gives a buffer is the PC's (now, less
 /// what is waiting), and the encoder uses that for the first packet alone. From there on
-/// `capture_time`, and with it the RTP timestamp, counts samples, so it runs as the card does. It
-/// comes back to the PC's clock in two ways: [`Pace`] leaves out or adds silence in a pause, and the
-/// encoder jumps once a slow card has fallen 80 ms behind. Here only the times of the buffers are
-/// made up; everything after them is the host's own code. A card that is not off gives exactly one
-/// block every 10 ms, and then `Pace` has nothing to do.
+/// `capture_time`, and with it the RTP timestamp, counts samples, so it runs as the card does: a slow
+/// one falls behind for good, and [`Pace`] leaves out silence in a pause after a fast one. Here only
+/// the times of the buffers are made up; everything after them is the host's own code. A card that is
+/// not off gives exactly one block every 10 ms, and then `Pace` has nothing to do.
 pub fn send(transport: &Transport, args: &Args, redundant: Arc<AtomicBool>) -> Result<(), Error> {
     let mut encoder = OpusFrameEncoder::new(128_000)?;
     encoder.follow_redundancy(redundant.clone());

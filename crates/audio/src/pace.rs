@@ -115,15 +115,19 @@ impl Pace {
             .checked_sub(FRAME_DURATION * frames as u32)
             .unwrap_or(until);
         let samples = &self.zeros[..frames as usize * FRAME_SAMPLES * CHANNELS];
-        encoder.push(samples, from, emit)
+        let drift = encoder.drift();
+        encoder.push(samples, from, emit)?;
+        encoder.set_drift(drift);
+        Ok(())
     }
 
-    /// Microseconds from the end of what `encoder` was given to `at`.
+    /// Microseconds from the end of what `encoder` was given to `at`, without what a card slower than
+    /// the PC's clock made of it.
     fn behind(&self, encoder: &OpusFrameEncoder, at: Instant) -> i64 {
         let end = encoder
             .clock_end()
             .unwrap_or_else(|| micros_mono(self.started));
-        micros_mono(at) as i64 - end as i64
+        micros_mono(at) as i64 - end as i64 - encoder.drift() as i64
     }
 }
 
@@ -191,9 +195,13 @@ mod tests {
         }
 
         fn wait(&mut self, d: Duration) {
+            self.wait_polling(d, POLL);
+        }
+
+        fn wait_polling(&mut self, d: Duration, poll: Duration) {
             let end = self.now + d;
-            while self.now + POLL <= end {
-                self.now += POLL;
+            while self.now + poll <= end {
+                self.now += poll;
                 let mut emit = keep(&mut self.sent, self.now);
                 self.pace
                     .idle(&mut self.encoder, self.start + self.now, &mut emit)
@@ -392,27 +400,110 @@ mod tests {
     }
 
     #[test]
-    fn a_card_off_the_pcs_clock_is_corrected_in_the_pauses() {
+    fn a_fast_card_is_corrected_in_the_pauses() {
         // 0.1% off, far more than a real one, with 200 ms of digital silence every 5 s.
-        for period in [Duration::from_micros(10_010), Duration::from_micros(9_990)] {
+        let mut rig = Rig::new();
+        while rig.now < Duration::from_secs(120) {
+            rig.run(ms(5_000), Duration::from_micros(9_990), 0.1);
+            rig.run(ms(200), Duration::from_micros(9_990), 0.0);
+        }
+        assert_eq!(rig.steps(), []);
+        let (low, high) = rig.worst_lead();
+        assert!(low >= -16_000 && high <= 16_000, "{low} to {high} us");
+    }
+
+    #[test]
+    fn a_slow_card_neither_jumps_nor_brings_extra_silence() {
+        for seconds in [100, 300] {
             let mut rig = Rig::new();
-            while rig.now < Duration::from_secs(120) {
-                rig.run(ms(5_000), period, 0.1);
-                rig.run(ms(200), period, 0.0);
+            rig.run(
+                Duration::from_secs(seconds),
+                Duration::from_micros(10_010),
+                0.1,
+            );
+            assert_eq!(rig.sent.len(), rig.sound);
+            let behind = rig.lead.last().unwrap().1;
+            assert!(behind <= -(seconds as i64) * 990, "{behind}");
+            // What the receiver gets in a pause is as long as the pause, whether the card runs through
+            // it or stops.
+            for stops in [false, true] {
+                let (at, sent) = (rig.now, rig.sent.len());
+                if stops {
+                    rig.wait(ms(1_000));
+                } else {
+                    rig.run(ms(1_000), PACKET, 0.0);
+                }
+                rig.run(ms(100), PACKET, 0.1);
+                let real = (rig.now - at).as_millis() as i64 / 10;
+                let extra = (rig.sent.len() - sent) as i64 - real;
+                assert!((-1..=1).contains(&extra), "{extra} packets, stops {stops}");
             }
             assert_eq!(rig.steps(), []);
+            // The lag is no reason to miss sound that is really lost.
+            rig.now += ms(400);
+            rig.read(10, 0.1);
+            rig.run(ms(1_000), PACKET, 0.1);
+            let steps = rig.steps();
+            assert_eq!(steps.len(), 1, "{steps:?}");
+            assert!((steps[0].1 - 310_000).abs() <= 11_000, "{steps:?}");
+        }
+    }
+
+    /// Packets sent for each pause less those its time has room for, on a card that has fallen 150 ms
+    /// behind. `pause` goes from sound to sound.
+    fn surplus_after_drift(pauses: usize, pause: impl Fn(&mut Rig)) -> Vec<i64> {
+        let mut rig = Rig::new();
+        rig.run(Duration::from_secs(150), Duration::from_micros(10_010), 0.1);
+        let (at, sent) = (rig.now, rig.sent.len());
+        let surplus = (0..pauses)
+            .map(|_| {
+                pause(&mut rig);
+                rig.run(ms(1_000), PACKET, 0.1);
+                (rig.sent.len() - sent) as i64 - ((rig.now - at).as_millis() / 10) as i64
+            })
+            .collect();
+        assert_eq!(rig.steps(), []);
+        surplus
+    }
+
+    #[test]
+    fn surplus_silence_is_taken_back_after_drift_too() {
+        // Sound returns with three packets at once, two more than the silence left room for.
+        let wakes = surplus_after_drift(20, |rig| {
+            rig.wait(ms(500));
+            rig.read(3, 0.1);
+        });
+        assert!(wakes.iter().all(|s| (-2..=3).contains(s)), "{wakes:?}");
+        // The engine is so late that silence is sent for it, and then hands over all of it.
+        let late = surplus_after_drift(20, |rig| {
+            rig.wait(ms(90));
+            rig.read(9, 0.1);
+            rig.run(ms(1_000), PACKET, 0.1);
+            rig.wait(ms(500));
+            rig.read(1, 0.1);
+        });
+        assert!(late.iter().all(|s| (-2..=3).contains(s)), "{late:?}");
+    }
+
+    #[test]
+    fn a_long_silence_is_as_long_for_the_receiver() {
+        // Polls that do not divide a frame leave a remainder, which is not drift.
+        for poll in [POLL, ms(7)] {
+            let mut rig = Rig::new();
+            rig.run(ms(1_000), PACKET, 0.1);
+            rig.wait_polling(Duration::from_secs(300), poll);
+            rig.run(ms(1_000), PACKET, 0.1);
+            assert_eq!(rig.steps(), []);
             let (low, high) = rig.worst_lead();
-            assert!(low >= -16_000 && high <= 16_000, "{low} to {high} us");
+            assert!(
+                low >= -12_000 && high <= 12_000,
+                "{poll:?}: {low} to {high} us"
+            );
         }
     }
 
     #[test]
-    fn without_a_pause_a_slow_card_jumps_and_a_fast_one_runs_ahead() {
-        let mut slow = Rig::new();
-        slow.run(Duration::from_secs(100), Duration::from_micros(10_010), 0.1);
-        assert_eq!(slow.steps().len(), 1);
-        assert_eq!(slow.sent.len(), slow.sound);
-
+    fn a_fast_card_runs_ahead_until_a_pause() {
         let mut fast = Rig::new();
         fast.run(Duration::from_secs(100), Duration::from_micros(9_990), 0.1);
         assert_eq!(fast.steps(), []);

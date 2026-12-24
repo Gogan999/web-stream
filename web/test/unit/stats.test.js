@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { snapshot, compute, format, formatHost, assess, render, Alerts } from '../../js/stats.js';
+import { snapshot, compute, audioDelta, format, formatHost, assess, render, Alerts } from '../../js/stats.js';
 
 const report = (video, rtt = 0.012) => new Map([
   ['v', { type: 'inbound-rtp', kind: 'video', codecId: 'c', ...video }],
@@ -119,4 +119,50 @@ test('snapshot spots ICE-TCP and loss is a share of packets', () => {
   const s = compute(a, snapshot(r2, 500));
   assert.equal(s.tcp, true);
   assert.equal(s.lossPct, 2);
+});
+
+const sound = (t, counters, id = 'a') => snapshot(new Map([['a', { type: 'inbound-rtp', kind: 'audio', id, ...counters }]]), t);
+const quiet = {
+  concealedSamples: 4800, silentConcealedSamples: 4800, concealmentEvents: 1, packetsDiscarded: 2, packetsLost: 5,
+  insertedSamplesForDeceleration: 480, removedSamplesForAcceleration: 960, jitterBufferDelay: 100, jitterBufferEmittedCount: 48000,
+};
+
+test('audioDelta says how sound played over the interval', () => {
+  const later = {
+    concealedSamples: 6720, silentConcealedSamples: 5280, concealmentEvents: 3, packetsDiscarded: 6, packetsLost: 6,
+    insertedSamplesForDeceleration: 1200, removedSamplesForAcceleration: 1440, jitterBufferDelay: 2980, jitterBufferEmittedCount: 96000,
+  };
+  assert.deepEqual(audioDelta(sound(1000, quiet), sound(2000, later)), {
+    intervalMs: 1000, concealedMs: 40, silentMs: 10, events: 2, discarded: 4, lost: 1, insertedMs: 15, removedMs: 10, bufferMs: 60,
+  });
+});
+
+test('audioDelta goes by the rate the receiver works at', () => {
+  const totals = { totalSamplesReceived: 160100, totalSamplesDuration: 10 };
+  const a = sound(0, { concealedSamples: 0, ...totals });
+  assert.equal(audioDelta(a, sound(1000, { concealedSamples: 1600, ...totals })).concealedMs, 100);
+  // Totals that make no sense don't count.
+  const odd = { totalSamplesReceived: 160000, totalSamplesDuration: 0 };
+  assert.equal(audioDelta(a, sound(1000, { concealedSamples: 4800, ...odd })).concealedMs, 100);
+});
+
+test('audioDelta leaves out counters the browser lacks', () => {
+  const { packetsDiscarded, concealmentEvents, jitterBufferEmittedCount, ...some } = quiet;
+  assert.deepEqual(audioDelta(sound(0, some), sound(1000, some)), {
+    intervalMs: 1000, concealedMs: 0, silentMs: 0, lost: 0, insertedMs: 0, removedMs: 0,
+  });
+  assert.equal('events' in audioDelta(sound(0, some), sound(1000, quiet)), false, 'nothing to compare it with');
+});
+
+test('audioDelta has nothing to say without two readings of one stream', () => {
+  const a = sound(1000, quiet);
+  assert.equal(audioDelta(null, a), null);
+  assert.equal(audioDelta(snapshot(new Map(), 0), a), null);
+  assert.equal(audioDelta(a, snapshot(new Map(), 2000)), null);
+  assert.equal(audioDelta(a, sound(2000, quiet, 'b')), null);
+  assert.equal(audioDelta(a, a), null);
+  assert.equal(audioDelta(a, sound(2000, { ...quiet, concealedSamples: 0 })), null);
+  assert.equal(audioDelta(a, sound(2000, { ...quiet, jitterBufferDelay: 0 })), null);
+  // A packet that came late after all.
+  assert.equal(audioDelta(a, sound(2000, { ...quiet, packetsLost: 4 })).lost, 0);
 });

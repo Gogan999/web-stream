@@ -13,17 +13,28 @@ const VIDEO_FIELDS = [
   'jitterBufferDelay', 'jitterBufferEmittedCount', 'frameWidth', 'frameHeight',
 ];
 
+// The same for sound: what the host is told once a second (see audioDelta), and the two totals that
+// give the sample rate.
+const AUDIO_FIELDS = [
+  'concealedSamples', 'silentConcealedSamples', 'concealmentEvents', 'packetsReceived',
+  'packetsDiscarded', 'packetsLost', 'insertedSamplesForDeceleration', 'removedSamplesForAcceleration',
+  'jitterBufferDelay', 'jitterBufferEmittedCount', 'totalSamplesReceived', 'totalSamplesDuration',
+];
+
 export function diagEnabled(params, storage) {
   if (params.has('diag')) return params.get('diag') !== '0';
   try { return storage?.getItem('ws-diag') === '1'; } catch { return false; }
 }
 
-// The fields above from an inbound-rtp video stats object, plus the decoder.
-export function videoSample(s) {
+function sample(s, fields) {
   const out = {};
-  for (const k of VIDEO_FIELDS) if (s[k] != null) out[k] = typeof s[k] === 'number' ? +s[k].toFixed(4) : s[k];
+  for (const k of fields) if (s[k] != null) out[k] = typeof s[k] === 'number' ? +s[k].toFixed(4) : s[k];
   return out;
 }
+
+// The fields above from an inbound-rtp stats object.
+export const videoSample = (s) => sample(s, VIDEO_FIELDS);
+export const audioSample = (s) => sample(s, AUDIO_FIELDS);
 
 export class DiagLog {
   constructor() {
@@ -52,6 +63,8 @@ export class DiagLog {
             this.decoder = s.decoderImplementation;
             this.add('decoder', { decoder: this.decoder, powerEfficient: s.powerEfficientDecoder ?? null });
           }
+        } else if (s.type === 'inbound-rtp' && s.kind === 'audio') {
+          this.add('audio', audioSample(s));
         } else if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') {
           this.add('pair', { rttMs: s.currentRoundTripTime != null ? +(s.currentRoundTripTime * 1000).toFixed(1) : null, bytesReceived: s.bytesReceived });
         }

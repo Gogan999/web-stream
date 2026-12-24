@@ -5,10 +5,16 @@
 //!
 //! Windows takes desktop duplication away whenever the desktop changes under it: the lock screen,
 //! a UAC prompt, a mode change. That is no fault, and it can last as long as the PC stays locked,
-//! so the capture thread keeps asking for it back for as long as Windows lists a display to
-//! capture. A GPU or encoder error is a fault: the device and encoder are rebuilt, but only
-//! [`MAX_FAULTS`] times in [`FAULT_WINDOW`], so a broken device ends the pipeline instead of
-//! looping.
+//! so the capture thread keeps asking for it back until it gets it. A GPU or encoder error is a
+//! fault: the device and encoder are rebuilt, but only [`MAX_FAULTS`] times in [`FAULT_WINDOW`],
+//! so a broken device ends the pipeline instead of looping.
+//!
+//! A display that Windows no longer lists is a lost desktop too, also when a fault came first: a
+//! driver reset hides it for seconds, and there is nothing to rebuild for until it is back. Once
+//! it has been missing for [`MISSING_FOR`], capture moves to the primary display. If there is none
+//! either (the PC locked and its only monitor dropped off), it waits for one, and the browser keeps
+//! the last picture: ending the pipeline would leave the video dead after the monitor returned,
+//! since the host opens a new one only once. [`Reopen`] and [`after_failed_rebuild`] decide this.
 //!
 //! Until GOAL-50 a rebuild began by sleeping 250 ms, was tried once, and ended the pipeline if the
 //! desktop could not be duplicated at that moment, which a lock screen is enough for; the host then
@@ -21,7 +27,7 @@
 //! the desktop is waited for as if only it had been lost.
 //!
 //! **Measurement switch:** `WS_G50_RECOVER=old` (read once, see [`old`]) restores the previous
-//! waits and order.
+//! waits and order, and ends the pipeline when no display is listed.
 //!
 //! # Forcing one
 //!
@@ -39,6 +45,10 @@
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use ws_proto::DisplayId;
+
+use crate::CaptureError;
+
 /// The first wait between tries, doubled for each later one.
 const FIRST_WAIT: Duration = Duration::from_millis(5);
 /// The longest wait between tries: what a desktop that stays locked costs is one try this often.
@@ -48,9 +58,14 @@ const MAX_WAIT: Duration = Duration::from_millis(100);
 /// enough that whoever waits for the capture thread (to close it, or to switch displays) is not
 /// held up for long.
 const REBUILD_FOR: Duration = Duration::from_millis(500);
-/// How long a rebuild waits before its second try when the first found no encoder, and the wait it
+/// How long to wait before the second try when the first found no encoder, and the wait a rebuild
 /// always started with before GOAL-50.
 pub(super) const SETTLE: Duration = Duration::from_millis(250);
+/// How long the display has to be missing before capture moves to the primary one.
+const MISSING_FOR: Duration = Duration::from_secs(3);
+/// The wait between tries while no display is listed at all. That can last for hours, and each try
+/// goes through every adapter twice.
+pub(super) const NO_DISPLAY_WAIT: Duration = Duration::from_millis(500);
 /// This many rebuilds in [`FAULT_WINDOW`], and the next fault ends the pipeline.
 const MAX_FAULTS: usize = 3;
 const FAULT_WINDOW: Duration = Duration::from_secs(30);
@@ -85,7 +100,7 @@ pub(super) fn retry_wait(failed: u32) -> Duration {
 /// the driver is not back yet, so it gets one more try, [`SETTLE`] after the fault. No more than
 /// one, and not sooner: the encoder probe is only repeated a few times over the host's life for a
 /// GPU where it failed (`crate::encoders_on`), and quick retries would use those up.
-pub(super) fn rebuild_wait(failed: u32, no_encoder: u32, elapsed: Duration) -> Option<Duration> {
+fn rebuild_wait(failed: u32, no_encoder: u32, elapsed: Duration) -> Option<Duration> {
     if elapsed >= REBUILD_FOR || no_encoder > 1 {
         return None;
     }
@@ -95,6 +110,94 @@ pub(super) fn rebuild_wait(failed: u32, no_encoder: u32, elapsed: Duration) -> O
     } else {
         wait
     })
+}
+
+/// What to do after a rebuild failed.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Rebuild {
+    /// Try again after this long.
+    Again(Duration),
+    /// The display is not listed: treat the desktop as lost, and rebuild once it is back.
+    AwaitDisplay,
+    /// End the pipeline.
+    GiveUp,
+}
+
+/// What to do after a rebuild failed with `error`; the counts and time are [`rebuild_wait`]'s.
+pub(super) fn after_failed_rebuild(
+    error: &CaptureError,
+    failed: u32,
+    no_encoder: u32,
+    elapsed: Duration,
+) -> Rebuild {
+    if matches!(error, CaptureError::DisplayNotFound(_)) {
+        return Rebuild::AwaitDisplay;
+    }
+    rebuild_wait(failed, no_encoder, elapsed).map_or(Rebuild::GiveUp, Rebuild::Again)
+}
+
+/// What to do after a try to reopen duplication failed.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Next {
+    /// Try again, after at least this long.
+    Retry(Duration),
+    /// No display is listed: try again every [`NO_DISPLAY_WAIT`].
+    AwaitDisplay,
+    /// Capture this display from now on.
+    Switch(DisplayId),
+    /// Waiting doesn't help: return the error.
+    Fail,
+}
+
+/// The failed tries since the desktop was lost.
+#[derive(Debug, Default)]
+pub(super) struct Reopen {
+    /// Since when the display has not been listed. Not since the desktop was lost: that can be
+    /// hours ago on a locked PC, and then a single miss would move the stream.
+    missing_since: Option<Instant>,
+    no_encoder: u32,
+}
+
+impl Reopen {
+    /// What to do after a try failed with `error` at `now`. `broken` tells whether only a rebuild
+    /// helps, and `primary` finds the primary display, if one is listed; each is only asked when
+    /// it matters.
+    ///
+    /// Finding no encoder gets the one more try it gets in a rebuild (see [`rebuild_wait`]).
+    pub(super) fn failed(
+        &mut self,
+        error: &CaptureError,
+        now: Instant,
+        broken: impl FnOnce() -> bool,
+        primary: impl FnOnce() -> Option<DisplayId>,
+    ) -> Next {
+        if matches!(error, CaptureError::DisplayNotFound(_)) {
+            let since = *self.missing_since.get_or_insert(now);
+            if now.duration_since(since) < MISSING_FOR {
+                return Next::Retry(Duration::ZERO);
+            }
+            let Some(primary) = primary() else {
+                return Next::AwaitDisplay;
+            };
+            // The new one may go missing too, and gets as long.
+            self.missing_since = None;
+            return Next::Switch(primary);
+        }
+        self.missing_since = None;
+        if matches!(error, CaptureError::NoEncoder(_)) {
+            self.no_encoder += 1;
+            return if self.no_encoder > 1 {
+                Next::Fail
+            } else {
+                Next::Retry(SETTLE)
+            };
+        }
+        if broken() {
+            Next::Fail
+        } else {
+            Next::Retry(Duration::ZERO)
+        }
+    }
 }
 
 /// The recent faults, to give up on a persistently broken device instead of looping.
@@ -188,6 +291,95 @@ mod tests {
         // Already past it, the usual wait applies.
         assert_eq!(rebuild_wait(1, 1, ms(300)), Some(ms(5)));
         assert_eq!(rebuild_wait(2, 2, ms(260)), None);
+    }
+
+    #[test]
+    fn a_rebuild_waits_for_a_display_that_is_not_listed() {
+        let missing = CaptureError::DisplayNotFound(DisplayId(1));
+        for elapsed in [Duration::ZERO, REBUILD_FOR, ms(2000)] {
+            assert_eq!(
+                after_failed_rebuild(&missing, 1, 0, elapsed),
+                Rebuild::AwaitDisplay
+            );
+        }
+        let other = CaptureError::Platform("no device".into());
+        assert_eq!(
+            after_failed_rebuild(&other, 1, 0, Duration::ZERO),
+            Rebuild::Again(ms(5))
+        );
+        assert_eq!(
+            after_failed_rebuild(&other, 9, 0, REBUILD_FOR),
+            Rebuild::GiveUp
+        );
+    }
+
+    /// Fails a try because the display is not listed, while `primary` is.
+    fn miss(reopen: &mut Reopen, now: Instant, primary: Option<u32>) -> Next {
+        let error = CaptureError::DisplayNotFound(DisplayId(2));
+        reopen.failed(&error, now, || false, || primary.map(DisplayId))
+    }
+
+    /// Fails a try because the desktop is locked.
+    fn denied(reopen: &mut Reopen, now: Instant) -> Next {
+        let error = CaptureError::Platform("access denied".into());
+        reopen.failed(&error, now, || false, || Some(DisplayId(1)))
+    }
+
+    const AGAIN: Next = Next::Retry(Duration::ZERO);
+
+    #[test]
+    fn a_missing_display_is_replaced_three_seconds_after_it_went() {
+        let start = Instant::now();
+        let mut reopen = Reopen::default();
+        assert_eq!(denied(&mut reopen, start), AGAIN);
+        // Ten minutes at the lock screen don't count.
+        let gone = start + Duration::from_secs(600);
+        assert_eq!(miss(&mut reopen, gone, Some(1)), AGAIN);
+        assert_eq!(miss(&mut reopen, gone + ms(2999), Some(1)), AGAIN);
+        let switch = Next::Switch(DisplayId(1));
+        assert_eq!(miss(&mut reopen, gone + ms(3000), Some(1)), switch);
+        // The one it moved to gets as long.
+        assert_eq!(miss(&mut reopen, gone + ms(3100), Some(1)), AGAIN);
+    }
+
+    #[test]
+    fn a_display_that_was_back_in_between_is_not_replaced() {
+        let start = Instant::now();
+        let mut reopen = Reopen::default();
+        assert_eq!(miss(&mut reopen, start, Some(1)), AGAIN);
+        assert_eq!(denied(&mut reopen, start + ms(2000)), AGAIN);
+        assert_eq!(miss(&mut reopen, start + ms(4000), Some(1)), AGAIN);
+    }
+
+    #[test]
+    fn with_no_display_listed_it_waits_until_one_is() {
+        let start = Instant::now();
+        let mut reopen = Reopen::default();
+        assert_eq!(miss(&mut reopen, start, None), AGAIN);
+        for s in [3, 60, 36_000] {
+            let now = start + Duration::from_secs(s);
+            assert_eq!(miss(&mut reopen, now, None), Next::AwaitDisplay);
+        }
+        let now = start + Duration::from_secs(36_001);
+        assert_eq!(miss(&mut reopen, now, Some(1)), Next::Switch(DisplayId(1)));
+    }
+
+    #[test]
+    fn reopening_without_an_encoder_gets_one_more_try() {
+        let now = Instant::now();
+        let mut reopen = Reopen::default();
+        let error = CaptureError::NoEncoder("refused".into());
+        // Even when a rebuild is due: that is what just failed.
+        let mut fail = || reopen.failed(&error, now, || true, || None);
+        assert_eq!(fail(), Next::Retry(SETTLE));
+        assert_eq!(fail(), Next::Fail);
+    }
+
+    #[test]
+    fn a_broken_device_is_not_waited_for() {
+        let error = CaptureError::Platform("device removed".into());
+        let next = Reopen::default().failed(&error, Instant::now(), || true, || None);
+        assert_eq!(next, Next::Fail);
     }
 
     #[test]

@@ -276,6 +276,8 @@ impl Converter {
                     unsafe { gpu.context.Flush() };
                     return Ok(());
                 }
+                // The GPU was reset or removed, which says nothing about what the driver can do.
+                Err(e) if gpu.lost() => return Err(e),
                 Err(e) => {
                     tracing::info!("the driver can't convert the captured image in place: {e}");
                     ws_diag::diag!("convert_direct_refused", "error={e}");

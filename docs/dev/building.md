@@ -125,6 +125,13 @@ Two examples in `crates/host`:
   cargo run --release -p ws-host --example capture-test -- --help
   ```
 
+One in `crates/capture`, **codec-cost**, prints how long the IDR scan of an
+encoded frame and the codec choice take on this PC:
+
+```
+cargo run --release -p ws-capture --example codec-cost
+```
+
 For the browser client's own dev server, mock host and tests, see
 [`web/README.md`](../../web/README.md). For tracing freezes and unexpected
 keyframes, see [Diagnostic logging](diagnostics.md).

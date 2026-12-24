@@ -57,28 +57,67 @@ struct Displays {
     saved: Vec<(u32, u32)>,
 }
 
+impl Displays {
+    /// The first `count` (1 to 4) of [`LAYOUT`]; the first is primary.
+    fn new(count: usize) -> Self {
+        let current: Vec<DisplayInfo> = LAYOUT
+            .iter()
+            .take(count.clamp(1, LAYOUT.len()))
+            .enumerate()
+            .map(|(i, &(name, x, y, width, height))| DisplayInfo {
+                id: DisplayId(i as u32),
+                name: name.into(),
+                x,
+                y,
+                width,
+                height,
+                refresh_mhz: REFRESH_MHZ,
+                primary: i == 0,
+            })
+            .collect();
+        let saved = current.iter().map(|d| (d.width, d.height)).collect();
+        Self { current, saved }
+    }
+
+    fn position(&self, id: DisplayId) -> Result<usize> {
+        self.current
+            .iter()
+            .position(|d| d.id == id)
+            .ok_or(CaptureError::DisplayNotFound(id))
+    }
+
+    /// Any even size from 640x360 up to the display's own is a "mode".
+    fn set_mode(&mut self, id: DisplayId, width: u32, height: u32) -> Result<ModeChange> {
+        let i = self.position(id)?;
+        let (max_w, max_h) = self.saved[i];
+        let width = width.clamp(640, max_w) & !1;
+        let height = height.clamp(360, max_h) & !1;
+        let info = &mut self.current[i];
+        let changed = (info.width, info.height) != (width, height);
+        info.width = width;
+        info.height = height;
+        Ok(ModeChange {
+            width,
+            height,
+            changed,
+        })
+    }
+
+    fn restore_mode(&mut self, id: DisplayId) -> Result<()> {
+        let i = self.position(id)?;
+        let (w, h) = self.saved[i];
+        self.current[i].width = w;
+        self.current[i].height = h;
+        Ok(())
+    }
+}
+
 static DISPLAYS: OnceLock<Mutex<Displays>> = OnceLock::new();
 
 /// Turns the synthetic source on for the rest of the process, with
 /// `displays` fake displays (1 to 4; the first is primary).
 pub fn enable(displays: usize) {
-    let current: Vec<DisplayInfo> = LAYOUT
-        .iter()
-        .take(displays.clamp(1, LAYOUT.len()))
-        .enumerate()
-        .map(|(i, &(name, x, y, width, height))| DisplayInfo {
-            id: DisplayId(i as u32),
-            name: name.into(),
-            x,
-            y,
-            width,
-            height,
-            refresh_mhz: REFRESH_MHZ,
-            primary: i == 0,
-        })
-        .collect();
-    let saved = current.iter().map(|d| (d.width, d.height)).collect();
-    let _ = DISPLAYS.set(Mutex::new(Displays { current, saved }));
+    let _ = DISPLAYS.set(Mutex::new(Displays::new(displays)));
     tracing::info!(displays, "synthetic capture on");
 }
 
@@ -99,48 +138,17 @@ pub(crate) fn list_displays() -> Result<Vec<DisplayInfo>> {
     Ok(displays().current.clone())
 }
 
-fn find(id: DisplayId) -> Result<DisplayInfo> {
-    displays()
-        .current
-        .iter()
-        .find(|d| d.id == id)
-        .cloned()
-        .ok_or(CaptureError::DisplayNotFound(id))
+/// Fails unless there is a display `id`.
+fn find(id: DisplayId) -> Result<()> {
+    displays().position(id).map(|_| ())
 }
 
-/// Any even size from 640x360 up to the display's own is a "mode".
 pub(crate) fn set_display_mode(id: DisplayId, width: u32, height: u32) -> Result<ModeChange> {
-    let mut d = displays();
-    let i = d
-        .current
-        .iter()
-        .position(|d| d.id == id)
-        .ok_or(CaptureError::DisplayNotFound(id))?;
-    let (max_w, max_h) = d.saved[i];
-    let width = width.clamp(640, max_w) & !1;
-    let height = height.clamp(360, max_h) & !1;
-    let info = &mut d.current[i];
-    let changed = (info.width, info.height) != (width, height);
-    info.width = width;
-    info.height = height;
-    Ok(ModeChange {
-        width,
-        height,
-        changed,
-    })
+    displays().set_mode(id, width, height)
 }
 
 pub(crate) fn restore_display_mode(id: DisplayId) -> Result<()> {
-    let mut d = displays();
-    let i = d
-        .current
-        .iter()
-        .position(|d| d.id == id)
-        .ok_or(CaptureError::DisplayNotFound(id))?;
-    let (w, h) = d.saved[i];
-    d.current[i].width = w;
-    d.current[i].height = h;
-    Ok(())
+    displays().restore_mode(id)
 }
 
 enum Command {
@@ -323,6 +331,14 @@ struct Session {
     stats_since: Instant,
 }
 
+/// When the fake display refreshes after the refresh due at `due`, looked at at `now`: one interval
+/// on, or one from now if that time has passed too, since a real display doesn't make up for the
+/// refreshes a busy PC missed.
+fn next_refresh(due: Instant, now: Instant, interval: Duration) -> Instant {
+    let next = due + interval;
+    if next <= now { now + interval } else { next }
+}
+
 fn i420_len(width: u32, height: u32) -> usize {
     width as usize * height as usize * 3 / 2
 }
@@ -390,10 +406,7 @@ impl Session {
                 // The fake display refreshed. The picture is drawn when it
                 // is encoded, stamped with this time.
                 self.sched.new_image(now);
-                self.next_image += self.interval;
-                if self.next_image <= now {
-                    self.next_image = now + self.interval;
-                }
+                self.next_image = next_refresh(self.next_image, now, self.interval);
             }
             let mut holding = false;
             if self.sched.due(now) {
@@ -446,7 +459,7 @@ impl Session {
                 let _ = reply.send(Ok(()));
             }
             Command::Select(id, reply) => {
-                let result = find(id).map(|_| {
+                let result = find(id).map(|()| {
                     if id != self.display {
                         tracing::info!(display = id.0, "synthetic capture");
                         self.display = id;
@@ -582,5 +595,215 @@ impl Session {
             tracing::warn!("synthetic encoder refused bitrate {kbps} kbps");
         }
         diag!("cap_cmd", "bitrate kbps={kbps} applied={ok}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const W: usize = 640;
+    const H: usize = 360;
+
+    fn config() -> VideoConfig {
+        VideoConfig {
+            width: W as u32,
+            height: H as u32,
+            bitrate_kbps: 2000,
+            ..Default::default()
+        }
+    }
+
+    /// A session driven by hand, one refresh at a time, instead of by its thread and the clock.
+    struct Driven {
+        session: Session,
+        frames: mpsc::Receiver<EncodedFrame>,
+        now: Instant,
+    }
+
+    impl Driven {
+        /// With room for `queue` frames nobody has taken.
+        fn new(queue: usize) -> Self {
+            let (tx, frames) = mpsc::channel(queue);
+            Self {
+                session: Session::open(DisplayId(1), config(), tx, SendBacklog::default()).unwrap(),
+                frames,
+                now: Instant::now(),
+            }
+        }
+
+        /// The next image arrives, late enough to be due, and is encoded. False once the consumer
+        /// has gone.
+        fn encode(&mut self) -> bool {
+            self.now += Duration::from_millis(100);
+            self.session.sched.new_image(self.now);
+            let job = self.session.sched.poll(self.now).expect("a frame is due");
+            self.session.encode(self.now, job).unwrap()
+        }
+
+        /// Encodes the next image and takes its frame.
+        fn frame(&mut self) -> EncodedFrame {
+            assert!(self.encode());
+            self.frames.try_recv().expect("a frame came out")
+        }
+    }
+
+    #[test]
+    fn offers_one_to_four_displays_and_the_first_is_primary() {
+        for (asked, got) in [(0, 1), (1, 1), (3, 3), (9, 4)] {
+            let d = Displays::new(asked).current;
+            assert_eq!(d.len(), got, "asked for {asked}");
+            for (i, d) in d.iter().enumerate() {
+                assert_eq!(d.id, DisplayId(i as u32));
+                assert_eq!(d.primary, i == 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_mode_is_an_even_size_up_to_the_displays_own() {
+        let mut d = Displays::new(2);
+        let id = DisplayId(1);
+        let mut set = |w, h| {
+            let m = d.set_mode(id, w, h).unwrap();
+            (m.width, m.height, m.changed)
+        };
+        assert_eq!(set(1280, 720), (1280, 720, false));
+        assert_eq!(set(801, 601), (800, 600, true));
+        assert_eq!(set(800, 600), (800, 600, false));
+        assert_eq!(set(1, 1), (640, 360, true));
+        // Its own size stays the limit, not the one it has now.
+        assert_eq!(set(4000, 4000), (1280, 720, true));
+    }
+
+    #[test]
+    fn restoring_gives_a_display_its_own_size_back() {
+        let mut d = Displays::new(2);
+        d.set_mode(DisplayId(0), 1024, 768).unwrap();
+        d.set_mode(DisplayId(1), 800, 600).unwrap();
+        d.restore_mode(DisplayId(1)).unwrap();
+        let sizes: Vec<_> = d.current.iter().map(|d| (d.width, d.height)).collect();
+        assert_eq!(sizes, [(1024, 768), (1280, 720)]);
+    }
+
+    #[test]
+    fn a_display_that_is_not_there_is_an_error() {
+        let mut d = Displays::new(1);
+        let id = DisplayId(1);
+        assert!(matches!(
+            d.set_mode(id, 800, 600),
+            Err(CaptureError::DisplayNotFound(DisplayId(1)))
+        ));
+        assert!(d.restore_mode(id).is_err());
+    }
+
+    #[test]
+    fn refreshes_keep_their_grid_unless_one_was_missed() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(next_refresh(t, t, ms(16)), t + ms(16));
+        // Looked at a little late: the grid doesn't move.
+        assert_eq!(next_refresh(t, t + ms(5), ms(16)), t + ms(16));
+        // So late that the next one passed too: no burst to catch up.
+        assert_eq!(next_refresh(t, t + ms(16), ms(16)), t + ms(32));
+        assert_eq!(next_refresh(t, t + ms(100), ms(16)), t + ms(116));
+    }
+
+    #[test]
+    fn the_wall_clock_follows_the_instants_it_is_given() {
+        let c = WallClock::new();
+        assert_eq!(c.unix_ms(c.at), c.unix_ms);
+        assert_eq!(c.unix_ms(c.at + Duration::from_secs(2)), c.unix_ms + 2000);
+    }
+
+    #[test]
+    fn encodes_h264_only() {
+        for codec in [VideoCodec::H265, VideoCodec::Av1] {
+            let config = VideoConfig { codec, ..config() };
+            let (tx, _frames) = mpsc::channel(1);
+            let started = PipelineHandle::start(DisplayId(0), config, tx, SendBacklog::default());
+            assert!(matches!(started, Err(CaptureError::NoEncoder(_))));
+        }
+    }
+
+    #[test]
+    fn keyframes_come_first_and_when_asked_for() {
+        let mut d = Driven::new(1);
+        let first = d.frame();
+        assert!(first.keyframe);
+        assert_eq!((first.width, first.height), (W as u32, H as u32));
+        assert_eq!(first.display, DisplayId(1));
+        assert!(!d.frame().keyframe);
+
+        d.session.handle(Command::Keyframe);
+        assert!(d.frame().keyframe);
+        assert!(!d.frame().keyframe);
+
+        // Frames 0 to 3 are out: a repair from frame 4 on is for nothing the browser misses.
+        d.session.handle(Command::Recover(4));
+        assert!(!d.frame().keyframe);
+        d.session.handle(Command::Recover(4));
+        let repair = d.frame();
+        assert!(repair.keyframe);
+        assert_eq!(repair.frame_index, 5);
+    }
+
+    #[test]
+    fn a_frame_is_stamped_with_its_display_number_and_capture_time() {
+        let mut d = Driven::new(1);
+        d.frame();
+        d.frame();
+        let stamp = Stamp::read(&d.session.image[..W * H], W).expect("crc");
+        assert_eq!((stamp.display, stamp.frame), (1, 1));
+        let captured = d.session.clock.unix_ms(d.now);
+        assert_eq!(stamp.unix_ms, captured & 0xffff_ffff);
+    }
+
+    #[test]
+    fn a_frame_the_consumer_has_no_room_for_is_a_gap_and_then_a_keyframe() {
+        let mut d = Driven::new(1);
+        assert!(d.encode());
+        assert!(d.encode(), "a full queue is no reason to stop");
+        assert_eq!(d.frames.try_recv().unwrap().frame_index, 0);
+        let next = d.frame();
+        assert_eq!(next.frame_index, 2);
+        assert!(next.keyframe);
+    }
+
+    #[test]
+    fn ends_when_the_consumer_has_gone() {
+        let mut d = Driven::new(1);
+        d.frames.close();
+        assert!(!d.encode());
+    }
+
+    #[test]
+    fn a_new_size_starts_with_a_keyframe() {
+        let mut d = Driven::new(1);
+        d.frame();
+        d.frame();
+        let (tx, rx) = std_mpsc::channel();
+        d.session.handle(Command::Resize(800, 600, tx));
+        rx.try_recv().unwrap().unwrap();
+        assert!(!d.session.sched.due(d.now), "the old image is gone");
+        let f = d.frame();
+        assert!(f.keyframe);
+        assert_eq!((f.width, f.height), (800, 600));
+
+        // The size it has already changes nothing.
+        let (tx, rx) = std_mpsc::channel();
+        d.session.handle(Command::Resize(800, 600, tx));
+        rx.try_recv().unwrap().unwrap();
+        assert!(!d.frame().keyframe);
+    }
+
+    #[test]
+    fn a_bitrate_reaches_the_encoder_with_the_next_frame() {
+        let mut d = Driven::new(1);
+        d.frame();
+        d.session.handle(Command::Bitrate(1000));
+        assert_eq!(d.session.config.bitrate_kbps, 2000);
+        d.frame();
+        assert_eq!(d.session.config.bitrate_kbps, 1000);
     }
 }

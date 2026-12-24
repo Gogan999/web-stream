@@ -113,8 +113,10 @@ install it by hand, then publish the final release and use the app's
 **Check for updates**. `installer/test-install.ps1` checks the installer's
 side in CI: a silent `/RELAUNCH` setup over an installed copy leaves the app
 running, and a plain silent setup starts nothing. The manifest and download
-checks have unit tests (`cargo test -p ws-host-gui update_check`); against
-the live release: `cargo test -p ws-host-gui live_manifest -- --ignored`.
+checks have unit tests (`cargo test -p ws-host-gui update_check`), which use
+a server on this PC. What they can't show, that the published manifest can be
+fetched over HTTPS and read, is one more test against the live release:
+`cargo test -p ws-host-gui live_manifest -- --ignored`.
 
 Release notes are the tag's message (the Actions input for a dispatched
 release); the app shows them verbatim, so keep them to a few plain lines.

@@ -75,7 +75,13 @@ pub(super) fn prepare_network_dir() -> anyhow::Result<(PathBuf, bool)> {
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     launch::secure_dir(&dir, launch::NETWORK_DIR_SDDL)?;
     let low = label_network_dir(&dir);
-    let old = data_dir()?;
+    move_network_files(&data_dir()?, &dir)?;
+    Ok((dir, low))
+}
+
+/// Moves the network host's files from `old` to `dir`. One that is in both stays as it is in
+/// `dir`: that is the one the network host has used since.
+fn move_network_files(old: &Path, dir: &Path) -> anyhow::Result<()> {
     for name in super::NETWORK_FILES {
         let from = old.join(name);
         let Ok(contents) = std::fs::read(&from) else {
@@ -88,7 +94,7 @@ pub(super) fn prepare_network_dir() -> anyhow::Result<(PathBuf, bool)> {
         }
         let _ = std::fs::remove_file(&from);
     }
-    Ok((dir, low))
+    Ok(())
 }
 
 /// Labels the network host's folder, and the files already in it, low integrity.
@@ -135,11 +141,15 @@ fn admin_hint(e: windows_service::Error) -> anyhow::Error {
     e.into()
 }
 
+/// Whether opening the service failed because there is none (ERROR_SERVICE_DOES_NOT_EXIST).
+fn not_installed(e: &windows_service::Error) -> bool {
+    matches!(e, windows_service::Error::Winapi(io) if io.raw_os_error() == Some(1060))
+}
+
 fn open_installed(manager: &ServiceManager) -> anyhow::Result<Option<Service>> {
     match manager.open_service(SERVICE_NAME, ACCESS) {
         Ok(s) => Ok(Some(s)),
-        // ERROR_SERVICE_DOES_NOT_EXIST
-        Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1060) => Ok(None),
+        Err(e) if not_installed(&e) => Ok(None),
         Err(e) => Err(admin_hint(e)),
     }
 }
@@ -224,7 +234,7 @@ pub fn query() -> anyhow::Result<Option<bool>> {
         Ok(s) => Ok(Some(
             s.query_status()?.current_state != ServiceState::Stopped,
         )),
-        Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1060) => Ok(None),
+        Err(e) if not_installed(&e) => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
@@ -235,7 +245,25 @@ fn copy_certificate(
     args: &[String],
     opts: &crate::options::ServeOptions,
 ) -> anyhow::Result<Vec<String>> {
-    let mut copies = Vec::new();
+    let (args, copies) = files_to_copy(args, opts);
+    if copies.is_empty() {
+        return Ok(args);
+    }
+    // Where the network host reads them.
+    let (dir, _) = prepare_network_dir()?;
+    copy_files(args, &copies, &dir)
+}
+
+/// A file the service keeps its own copy of: the flag that names it, the file, the copy's name.
+type FileCopy<'a> = (&'static str, &'a Path, &'static str);
+
+/// The files `opts` names, and `args` with a flag for each of them: a named tunnel's token has a
+/// default place, so its flag may be missing.
+fn files_to_copy<'a>(
+    args: &[String],
+    opts: &'a crate::options::ServeOptions,
+) -> (Vec<String>, Vec<FileCopy<'a>>) {
+    let mut copies: Vec<FileCopy<'a>> = Vec::new();
     if let Some((cert, key)) = &opts.cert {
         copies.push(("--cert", cert, super::CERT_COPY));
         copies.push(("--key", key, super::KEY_COPY));
@@ -251,12 +279,16 @@ fn copy_certificate(
         }
         copies.push(("--tunnel-token-file", token_file, super::TOKEN_COPY));
     }
-    if copies.is_empty() {
-        return Ok(args);
-    }
-    // Where the network host reads them.
-    let (dir, _) = prepare_network_dir()?;
-    for (flag, src, name) in copies {
+    (args, copies)
+}
+
+/// Copies `copies` into `dir`, over older copies, and points their flags in `args` at them.
+fn copy_files(
+    mut args: Vec<String>,
+    copies: &[FileCopy<'_>],
+    dir: &Path,
+) -> anyhow::Result<Vec<String>> {
+    for &(flag, src, name) in copies {
         let dest = dir.join(name);
         if !same_file(src, &dest) {
             let contents = std::fs::read(src).with_context(|| format!("read {}", src.display()))?;
@@ -461,6 +493,19 @@ fn run_service() -> anyhow::Result<()> {
     result
 }
 
+/// The sessions to move the host between, `(from, to)`, if the screen is no longer in the one the
+/// host runs in. While no session has the screen (a switch under way) the host stays where it is.
+fn host_move(host: Option<u32>, console: Option<u32>) -> Option<(u32, u32)> {
+    let (from, to) = (host?, console?);
+    (from != to).then_some((from, to))
+}
+
+/// The session to start a host in now: the one with the screen, unless a host runs already or the
+/// last one failed too recently (`after` is when the next may start).
+fn start_in(running: bool, console: Option<u32>, now: Instant, after: Instant) -> Option<u32> {
+    console.filter(|_| !running && now >= after)
+}
+
 struct Host {
     child: launch::Child,
     /// The network host it serves the browser through, unless it runs the whole host itself.
@@ -544,20 +589,18 @@ impl Supervisor {
         loop {
             self.reap();
             let console = launch::console_session();
-            if let (Some(host), Some(session)) = (&self.host, console) {
-                if host.child.session != session {
-                    tracing::info!(
-                        from = host.child.session,
-                        to = session,
-                        "the screen moved to another session, moving the host"
-                    );
-                    self.stop_host();
-                }
+            let host = self.host.as_ref().map(|h| h.child.session);
+            if let Some((from, to)) = host_move(host, console) {
+                tracing::info!(
+                    from,
+                    to,
+                    "the screen moved to another session, moving the host"
+                );
+                self.stop_host();
             }
-            if self.host.is_none() && Instant::now() >= self.next_start {
-                if let Some(session) = console {
-                    self.start_host(session);
-                }
+            let running = self.host.is_some();
+            if let Some(session) = start_in(running, console, Instant::now(), self.next_start) {
+                self.start_host(session);
             }
             match wake.recv_timeout(POLL) {
                 Ok(Wake::Stop) | Err(RecvTimeoutError::Disconnected) => return,
@@ -714,6 +757,13 @@ impl Supervisor {
 /// STATUS_DLL_INIT_FAILED: a process that died before any of its own code ran.
 const STARTUP_FAILED: u32 = 0xC000_0142;
 
+/// Whether a network host that exited with `code` could not start at all, so that starting it again
+/// won't help. The code alone does not say so: a host that ran its own code (`alive`) can end with
+/// it too.
+fn never_started(code: u32, alive: bool) -> bool {
+    code == STARTUP_FAILED && !alive
+}
+
 /// Waits for the network host to stop.
 fn stop_network(
     Network {
@@ -723,7 +773,7 @@ fn stop_network(
 ) -> bool {
     if let Some(code) = network.exit_code() {
         tracing::warn!(code, "the network host had exited (its log is network.log)");
-        if code == STARTUP_FAILED && !launch::pipe_has_data(alive) {
+        if never_started(code, launch::pipe_has_data(alive)) {
             tracing::error!(
                 "the network host could not start (no window station for LocalService); \
                  the session host runs the whole host as SYSTEM, with its own paired browsers \
@@ -744,4 +794,173 @@ pub fn service_log() -> Option<std::fs::File> {
     let dir = data_dir().ok()?;
     std::fs::create_dir_all(&dir).ok()?;
     launch::open_log(&dir.join("service.log")).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::options::ServeOptions;
+    use crate::service::{CERT_COPY, KEY_COPY, TOKEN_COPY};
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn os_error(code: i32) -> windows_service::Error {
+        windows_service::Error::Winapi(std::io::Error::from_raw_os_error(code))
+    }
+
+    #[test]
+    fn the_host_moves_only_to_a_session_that_has_the_screen() {
+        assert_eq!(host_move(Some(1), Some(2)), Some((1, 2)));
+        assert_eq!(host_move(Some(1), Some(1)), None);
+        assert_eq!(host_move(Some(1), None), None);
+        assert_eq!(host_move(None, Some(1)), None);
+    }
+
+    #[test]
+    fn a_host_starts_where_the_screen_is_once_the_wait_is_over() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        assert_eq!(start_in(false, Some(3), now, now), Some(3));
+        assert_eq!(start_in(false, Some(3), later, now), Some(3));
+        assert_eq!(start_in(false, Some(3), now, later), None);
+        assert_eq!(start_in(true, Some(3), now, now), None);
+        assert_eq!(start_in(false, None, now, now), None);
+    }
+
+    #[test]
+    fn only_a_network_host_that_ran_nothing_never_started() {
+        assert!(never_started(STARTUP_FAILED, false));
+        assert!(!never_started(STARTUP_FAILED, true));
+        assert!(!never_started(1, false));
+    }
+
+    #[test]
+    fn service_errors_are_told_apart() {
+        assert!(not_installed(&os_error(1060)));
+        assert!(!not_installed(&os_error(5)));
+        let unrelated = windows_service::Error::LaunchArgumentsNotSupported;
+        assert!(!not_installed(&unrelated));
+        let denied = admin_hint(os_error(5)).to_string();
+        assert!(denied.contains("Run as administrator"), "{denied}");
+        let other = admin_hint(os_error(1060)).to_string();
+        assert!(!other.contains("administrator"), "{other}");
+    }
+
+    #[test]
+    fn the_network_hosts_files_move_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        std::fs::create_dir(&old).unwrap();
+        std::fs::create_dir(&new).unwrap();
+        std::fs::write(old.join("devices.json"), "old devices").unwrap();
+        std::fs::write(old.join("tls-cert.pem"), "old cert").unwrap();
+        std::fs::write(new.join("tls-cert.pem"), "new cert").unwrap();
+        std::fs::write(old.join("host.log"), "log").unwrap();
+
+        move_network_files(&old, &new).unwrap();
+        let read = |p: PathBuf| std::fs::read_to_string(p).unwrap();
+        assert_eq!(read(new.join("devices.json")), "old devices");
+        assert_eq!(read(new.join("tls-cert.pem")), "new cert");
+        assert!(!old.join("devices.json").exists());
+        assert!(!old.join("tls-cert.pem").exists());
+        // Not the network host's.
+        assert!(old.join("host.log").exists());
+        assert!(!new.join("host.log").exists());
+
+        move_network_files(&old, &new).unwrap();
+        assert_eq!(read(new.join("devices.json")), "old devices");
+    }
+
+    #[test]
+    fn a_new_file_never_goes_over_one_that_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        write_new(&path, b"one").unwrap();
+        let e = write_new(&path, b"two").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+    }
+
+    #[test]
+    fn the_same_file_by_another_path_is_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::write(&a, "x").unwrap();
+        std::fs::write(&b, "x").unwrap();
+        let name = dir.path().file_name().unwrap();
+        let round_about = dir.path().join("..").join(name).join("a");
+        assert!(same_file(&a, &round_about));
+        assert!(!same_file(&a, &b));
+        assert!(!same_file(&a, &dir.path().join("missing")));
+    }
+
+    #[test]
+    fn the_service_copies_the_files_its_options_name() {
+        let given = args(&["--port", "9000", "--cert", "c.pem", "--key", "k.pem"]);
+        let opts = ServeOptions::parse(&given).unwrap();
+        let (out, copies) = files_to_copy(&given, &opts);
+        assert_eq!(out, given);
+        assert_eq!(
+            copies,
+            [
+                ("--cert", Path::new("c.pem"), CERT_COPY),
+                ("--key", Path::new("k.pem"), KEY_COPY),
+            ]
+        );
+
+        let without_files: [&[&str]; 2] = [&[], &["--tunnel", "quick"]];
+        for given in without_files {
+            let given = args(given);
+            let opts = ServeOptions::parse(&given).unwrap();
+            assert_eq!(files_to_copy(&given, &opts), (given.clone(), Vec::new()));
+        }
+    }
+
+    #[test]
+    fn a_tunnel_token_in_its_default_place_gets_a_flag() {
+        let token = |given: &[&str]| {
+            let given = args(given);
+            let opts = ServeOptions::parse(&given).unwrap();
+            let (out, copies) = files_to_copy(&given, &opts);
+            assert_eq!(copies.len(), 1);
+            let (flag, _, name) = copies[0];
+            assert_eq!((flag, name), ("--tunnel-token-file", TOKEN_COPY));
+            crate::service::replace_value(&out, flag, "copy")
+        };
+        let with_flag = args(&["--tunnel", "named", "--tunnel-token-file", "copy"]);
+        assert_eq!(token(&["--tunnel", "named"]), with_flag);
+        assert_eq!(
+            token(&["--tunnel", "named", "--tunnel-token-file", "t.txt"]),
+            with_flag
+        );
+    }
+
+    #[test]
+    fn copies_replace_older_ones_and_the_flags_name_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("mine.pem");
+        let dest = dir.path().join(CERT_COPY);
+        std::fs::write(&src, "new").unwrap();
+        std::fs::write(&dest, "old").unwrap();
+        let given = args(&["--cert", "mine.pem", "--port", "1"]);
+        let want = args(&["--cert", &dest.display().to_string(), "--port", "1"]);
+
+        let copies: [FileCopy; 1] = [("--cert", &src, CERT_COPY)];
+        let out = copy_files(given.clone(), &copies, dir.path()).unwrap();
+        assert_eq!(out, want);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
+
+        // Installing again with the copy itself keeps it.
+        let copies: [FileCopy; 1] = [("--cert", &dest, CERT_COPY)];
+        assert_eq!(copy_files(out, &copies, dir.path()).unwrap(), want);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
+
+        let missing = dir.path().join("missing.pem");
+        let copies: [FileCopy; 1] = [("--cert", &missing, CERT_COPY)];
+        let e = copy_files(given, &copies, dir.path()).unwrap_err();
+        assert!(format!("{e:#}").contains("missing.pem"), "{e:#}");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
+    }
 }

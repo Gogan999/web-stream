@@ -718,11 +718,26 @@ fn input(
     }
 }
 
-/// On a fast link the bandwidth estimate climbs well past 10 Mb/s within a few seconds.
+/// On a fast link the bandwidth estimate climbs well past 10 Mb/s in a few rounds of probing.
+///
+/// The frames sent here are small, so only str0m's probes can raise the estimate: two bursts of
+/// about 15 ms each as the connection comes up, then, while the link is mostly idle, one every 5 s
+/// after the last. Each measures how fast this PC sent and read a burst, so another process that
+/// takes the CPU during those few milliseconds lowers the result. This test used to stop 4 s after
+/// connecting, before the third probe, so one disturbed start failed it (23 to 24.8 Mb/s
+/// was seen when nextest ran every test process at once). `PROBING` leaves time for two more
+/// probes, and one good one is enough. A run loop that sleeps for each packet's timeout can't pass
+/// by waiting: every probe then measures the timer tick, and the estimate was still at 11 Mb/s
+/// after 15 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bandwidth_estimate_climbs_past_the_timer_tick() {
     let _alone = REAL_TIME.write().await;
     const WANT_BPS: u64 = 25_000_000;
+    /// The probes at 0, 5 and 10 s, and time for the last one's result.
+    const PROBING: Duration = Duration::from_secs(12);
+    /// A probe at the ceiling is a burst of up to 750 kB, more than the default socket buffer
+    /// holds while this test's thread waits for the CPU.
+    const PEER_RCVBUF: usize = 4 << 20;
     let (transport, mut events) = Transport::start(TransportConfig {
         ips: vec![[127, 0, 0, 1].into()],
         udp_port: 0,
@@ -734,6 +749,9 @@ async fn bandwidth_estimate_climbs_past_the_timer_tick() {
     .unwrap();
     let offer = transport.offer().await.unwrap();
     let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket2::SockRef::from(&sock)
+        .set_recv_buffer_size(PEER_RCVBUF)
+        .unwrap();
     let local = sock.local_addr().unwrap();
     let mut rtc = Rtc::builder().build(Instant::now());
     rtc.add_local_candidate(Candidate::host(local, "udp").unwrap());
@@ -750,7 +768,7 @@ async fn bandwidth_estimate_climbs_past_the_timer_tick() {
     let mut connected_at = None;
     let mut best = 0;
     let mut index = 0u64;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + PROBING + Duration::from_secs(10);
     while Instant::now() < deadline {
         let timeout = loop {
             match rtc.poll_output().unwrap() {
@@ -769,7 +787,7 @@ async fn bandwidth_estimate_climbs_past_the_timer_tick() {
             }
         }
         if let Some(t) = connected_at {
-            if best > WANT_BPS || t.elapsed() > Duration::from_secs(4) {
+            if best > WANT_BPS || t.elapsed() > PROBING {
                 break;
             }
             if index < t.elapsed().as_millis() as u64 / 100 {

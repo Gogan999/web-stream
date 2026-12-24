@@ -274,19 +274,4 @@ mod tests {
         assert_eq!(leb128(&[0x80, 0x01]), Some((128, 2)));
         assert_eq!(leb128(&[0x80]), None);
     }
-
-    #[test]
-    #[ignore = "timing; run with --ignored --nocapture"]
-    fn idr_scan_cost() {
-        let mut frame = vec![0, 0, 0, 1, 0x09, 0xf0, 0, 0, 1, 0x41];
-        frame.extend((0..200_000u32).map(|i| (i % 251) as u8 | 1));
-        let runs = 2000;
-        let t = std::time::Instant::now();
-        let mut n = 0;
-        for _ in 0..runs {
-            n += usize::from(std::hint::black_box(is_idr(VideoCodec::H264, &frame)));
-        }
-        let per = t.elapsed() / runs;
-        eprintln!("is_idr on a 200 KB P-frame: {per:?} per frame ({n})");
-    }
 }

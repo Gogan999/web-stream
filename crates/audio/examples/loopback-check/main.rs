@@ -21,6 +21,7 @@
 #[cfg_attr(not(windows), allow(dead_code))]
 mod score;
 #[cfg(windows)]
+#[path = "../support/wasapi.rs"]
 mod wasapi;
 
 #[cfg(not(windows))]
@@ -29,7 +30,7 @@ fn main() {
 }
 
 #[cfg(windows)]
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), wasapi::Error> {
     windows_main::main()
 }
 
@@ -48,15 +49,9 @@ mod windows_main {
     use ws_audio::{FRAME_SAMPLES, LoopbackCapture, LoopbackConfig};
     use ws_proto::AudioPacket;
 
-    use crate::score::{Score, score};
-    use crate::wasapi::{self, AudioThread, Device, Played, Recording};
+    use crate::score::{Score, score, signal};
+    use crate::wasapi::{self, AudioThread, Error, Played, Recording};
 
-    type Error = Box<dyn std::error::Error>;
-
-    /// Outputs with no speakers behind them.
-    const VIRTUAL: [&str; 3] = ["Steam Streaming Speakers", "CABLE Input", "CABLE In 16ch"];
-    /// Not a whole second, so it cannot be mistaken for the query under test.
-    const GUARD_EVERY: Duration = Duration::from_millis(700);
     /// What a fault and a flag may be apart and still count as together.
     const NEAR: f64 = 0.05;
     /// High, so the codec hides as little as possible.
@@ -116,38 +111,6 @@ mod windows_main {
         Ok(())
     }
 
-    /// The device to play into, or why playing there could be heard or disturb something.
-    fn quiet_device(name: &str) -> Result<Device, Error> {
-        let mut devices = wasapi::devices()?;
-        if name.contains("CABLE") {
-            let heard = devices
-                .iter()
-                .find(|d| d.capture && d.name.contains("VB-Audio") && !d.users.is_empty());
-            if let Some(d) = heard {
-                return Err(format!("{:?} is recorded by pids {:?}", d.name, d.users).into());
-            }
-        }
-        // The capture takes the first name that contains the one asked for.
-        let at = devices
-            .iter()
-            .position(|d| !d.capture && d.name.to_lowercase().contains(&name.to_lowercase()))
-            .ok_or("no such output device")?;
-        let device = devices.swap_remove(at);
-        if device.name != name {
-            return Err(format!("give the whole name, {:?}", device.name).into());
-        }
-        if !VIRTUAL.iter().any(|v| name.contains(v)) {
-            return Err("not known to be a virtual device, so it could be heard".into());
-        }
-        if !device.default_for.is_empty() {
-            return Err("it is a default device, so other programs play there".into());
-        }
-        if !device.users.is_empty() {
-            return Err(format!("pids {:?} are playing into it", device.users).into());
-        }
-        Ok(device)
-    }
-
     fn burn(seconds: u64) {
         let start = Instant::now();
         let mut x = 1.000_1f64;
@@ -190,11 +153,7 @@ mod windows_main {
 
     fn run(options: &Options) -> Result<(), Error> {
         let _thread = AudioThread::enter()?;
-        let device = quiet_device(&options.device)?;
-        let before = wasapi::record_for(&device.id, Duration::from_secs(2))?;
-        if before.peak > 0.0 {
-            return Err(format!("something plays there already (peak {})", before.peak).into());
-        }
+        let device = wasapi::silent_device(&options.device)?;
         tracing::subscriber::set_global_default(log::Printer)?;
         println!(
             "{:?} [{}], {} x {} s at {}, {} busy processes",
@@ -237,7 +196,7 @@ mod windows_main {
             });
             let silence = options
                 .awake
-                .then(|| s.spawn(|| wasapi::play(&device.id, usize::MAX, 0.0, &stop)));
+                .then(|| s.spawn(|| wasapi::play(&device.id, usize::MAX, |_| [0.0; 2], &stop)));
             let capture = LoopbackCapture::start(config, packets_in);
             std::thread::sleep(Duration::from_millis(500));
             let player = s.spawn(|| {
@@ -252,22 +211,15 @@ mod windows_main {
                     bursts.push(wasapi::play(
                         &device.id,
                         total,
-                        options.level,
+                        |i| [signal(i as f64, options.level) as f32; 2],
                         &stop_playing,
                     )?);
                 }
                 Ok::<_, windows::core::Error>(bursts)
             });
-            let mut guarded = Instant::now();
-            while !player.is_finished() {
-                std::thread::sleep(Duration::from_millis(20));
-                if guarded.elapsed() >= GUARD_EVERY {
-                    guarded = Instant::now();
-                    if let Err(e) = quiet_device(&options.device) {
-                        println!("STOPPED EARLY: {e}");
-                        stop_playing.store(true, Ordering::Relaxed);
-                    }
-                }
+            let guarded = wasapi::guard(&options.device, &stop_playing, || player.is_finished());
+            if let Err(e) = guarded {
+                println!("STOPPED EARLY: {e}");
             }
             let played = player.join().unwrap();
             std::thread::sleep(Duration::from_millis(300));

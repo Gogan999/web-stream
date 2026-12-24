@@ -1,7 +1,9 @@
 //! What `audio_path.rs` and the host's `split-audio.rs` send, and how they are driven, in one place
 //! so that a difference between their results comes from the path and not from the source.
 
+use std::ffi::OsString;
 use std::io::BufRead;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -10,6 +12,13 @@ use std::time::{Duration, Instant};
 use ws_audio::encode::OpusFrameEncoder;
 use ws_proto::{AudioPacket, DisplayId, EncodedFrame, VideoCodec};
 use ws_transport::{Events, Transport, TransportConfig, TransportEvent};
+
+// What the host's capture paces its encoder with, which the crate keeps to itself. It is written for
+// that crate's root: whoever includes this file has `convert`, `encode` and `Result` in its own.
+#[path = "../../../audio/src/pace.rs"]
+#[allow(dead_code)]
+mod pace;
+use pace::Pace;
 
 /// Names a file to write every packet to as the encoder made it: `[u64 capture_time us][u32 len]
 /// [Opus packet]`, little endian. `audio-quality decode` turns it back into samples.
@@ -33,13 +42,19 @@ pub struct Args {
     pub web_root: PathBuf,
     /// `None` leaves redundancy to the transport's loss policy.
     pub force: Option<bool>,
+    /// The output device to play the signal into and capture it from. `None` encodes it as it is.
+    pub device: Option<String>,
     /// The signal, interleaved stereo. Read with the arguments, so that a file that isn't there ends
     /// the program before it has started anything.
-    samples: Vec<f32>,
-    bitrate: u32,
-    frame_ms: u32,
+    pub samples: Vec<f32>,
+    pub bitrate: u32,
+    pub frame_ms: u32,
     /// Samples per channel.
-    lead: usize,
+    pub lead: usize,
+    /// `force` turns to its opposite each time this many samples per channel have gone by.
+    toggle: Option<usize>,
+    /// How much faster than the PC's clock the sample clock runs, in parts per million.
+    ppm: f64,
     video_cap: u32,
     ceiling_bps: Option<u64>,
     /// How long after sending starts the video is a still picture.
@@ -48,27 +63,42 @@ pub struct Args {
 
 impl Args {
     /// `<port> <web root> <signal> <kb/s> <frame ms> <lead ms>
-    /// [plain|red|auto [video kb/s [ceiling b/s [still ms]]]]`
+    /// [plain|red|auto|toggle:<ms> [video kb/s [ceiling b/s [still ms [ppm:<n>|capture:<device>]]]]]`
     pub fn parse(args: &[String]) -> Result<Self, Error> {
         let (args, rest) = args.split_at(args.len().min(6));
         let [port, web_root, signal, kbps, frame_ms, lead_ms] = args else {
             return Err(
                 "arguments: <port> <web root> <signal> <kb/s> <frame ms> <lead ms> \
-                 [mode [video kb/s [ceiling b/s [still ms]]]]"
+                 [mode [video kb/s [ceiling b/s [still ms [source]]]]]"
                     .into(),
             );
         };
         let ceiling_bps: u64 = rest.get(2).map_or(Ok(0), |v| v.parse())?;
         let still_ms: u64 = rest.get(3).map_or(Ok(0), |v| v.parse())?;
+        let mode = rest.first().map_or("plain", String::as_str);
+        let toggle_ms = match mode.strip_prefix("toggle:") {
+            Some(ms) => Some(ms.parse::<NonZeroUsize>()?.get()),
+            None => None,
+        };
+        let source = rest.get(4).map_or("ppm:0", String::as_str);
+        let (ppm, device) = match source.split_once(':') {
+            Some(("ppm", ppm)) => (ppm.parse::<f64>()?, None),
+            Some(("capture", device)) => (0.0, Some(device.to_string())),
+            _ => return Err(format!("unknown source {source}").into()),
+        };
         Ok(Self {
             port: port.parse()?,
             web_root: PathBuf::from(web_root),
-            force: match rest.first().map_or("plain", String::as_str) {
+            force: match mode {
                 "plain" => Some(false),
                 "red" => Some(true),
                 "auto" => None,
+                _ if toggle_ms.is_some() => Some(false),
                 other => return Err(format!("unknown mode {other}").into()),
             },
+            toggle: toggle_ms.map(|ms| ms * 48),
+            device,
+            ppm,
             samples: std::fs::read(signal)
                 .map_err(|e| format!("read {signal}: {e}"))?
                 .chunks_exact(4)
@@ -93,18 +123,71 @@ impl Args {
     }
 }
 
-/// Sends the signal once a line arrives on stdin, and calls `ended` once stdin closes. Until then it
-/// reports what the transport does on stdout.
+/// What went out: the numbers of the closing line, and the packets if [`PACKETS_ENV`] asks for them.
+pub struct Sent {
+    packets: u32,
+    largest: usize,
+    path: Option<OsString>,
+    dumped: Vec<u8>,
+}
+
+impl Sent {
+    pub fn new(args: &Args) -> Self {
+        let path = std::env::var_os(PACKETS_ENV);
+        // Room for all of it with some to spare: to grow what is tens of megabytes after ten minutes
+        // is to copy it, and holds up a packet.
+        let a_second = args.bitrate.max(128_000) as usize / 8 * 5 / 4 + 100 * 12;
+        let room = (args.samples.len() / 2 / 48_000 + 1) * a_second;
+        Self {
+            packets: 0,
+            largest: 0,
+            dumped: Vec::with_capacity(if path.is_some() { room } else { 0 }),
+            path,
+        }
+    }
+
+    /// Takes note of `packet`; `lead` says that it belongs to the lead, which does not count.
+    pub fn add(&mut self, packet: &AudioPacket, lead: bool) {
+        if !lead {
+            self.packets += 1;
+            self.largest = self.largest.max(packet.data.len());
+        }
+        if self.path.is_some() {
+            self.dumped.extend(packet.capture_time.to_le_bytes());
+            let len = packet.data.len() as u32;
+            self.dumped.extend(len.to_le_bytes());
+            self.dumped.extend_from_slice(&packet.data);
+        }
+    }
+
+    /// Only once everything is sent, so that no file write holds up a packet.
+    pub fn finish(self) -> Result<(), Error> {
+        if let Some(path) = self.path {
+            std::fs::write(path, self.dumped)?;
+        }
+        println!("SENT packets={} largest={}", self.packets, self.largest);
+        Ok(())
+    }
+}
+
+/// Has `send` send the signal once a line arrives on stdin, and calls `ended` once stdin closes.
+/// Until then it reports what the transport does on stdout. `send` is given the flag that is set
+/// while audio goes out twice.
 pub async fn run(
     args: Args,
     transport: Transport,
     mut events: Events,
+    send: impl FnOnce(&Transport, &Args, Arc<AtomicBool>) -> Result<(), Error> + Send + 'static,
     ended: impl FnOnce() + Send + 'static,
 ) {
     // Said back, as a build that does not know the argument would run without it.
     match args.max_bitrate() {
         Some(bps) => println!("CEILING {bps}"),
         None => println!("CEILING default"),
+    }
+    match &args.device {
+        Some(device) => println!("SOURCE capture:{device}"),
+        None => println!("SOURCE ppm:{}", args.ppm),
     }
     let video = Arc::new(Video {
         still: args.still,
@@ -233,47 +316,51 @@ impl Video {
     }
 }
 
-/// Encodes and sends the signal in real time.
-fn send(transport: &Transport, args: &Args, redundant: Arc<AtomicBool>) -> Result<(), Error> {
+/// Encodes and sends the signal in real time, as the host does what a sound card gives it.
+///
+/// A card has a clock of its own. The capture sees it only in when buffers come: `ppm` too fast and
+/// 480 samples are there every 10 ms less a little. The time it gives a buffer is the PC's (now, less
+/// what is waiting), and the encoder uses that for the first packet alone. From there on
+/// `capture_time`, and with it the RTP timestamp, counts samples, so it runs as the card does. It
+/// comes back to the PC's clock in two ways: [`Pace`] leaves out or adds silence in a pause, and the
+/// encoder jumps once a slow card has fallen 80 ms behind. Here only the times of the buffers are
+/// made up; everything after them is the host's own code. A card that is not off gives exactly one
+/// block every 10 ms, and then `Pace` has nothing to do.
+pub fn send(transport: &Transport, args: &Args, redundant: Arc<AtomicBool>) -> Result<(), Error> {
     let mut encoder = OpusFrameEncoder::new(128_000)?;
     encoder.follow_redundancy(redundant.clone());
-    let dump = std::env::var_os(PACKETS_ENV);
-    let mut dumped = Vec::new();
+    let mut sent = Sent::new(args);
+    let rate = 48_000.0 * (1.0 + args.ppm / 1e6);
     let start = Instant::now();
-    let (mut packets, mut largest) = (0, 0);
+    let mut pace = Pace::new(start);
+    let mut forced = args.force;
     for (i, block) in args.samples.chunks(BLOCK * 2).enumerate() {
+        let first = i * BLOCK;
         // Both frame lengths divide the lead, so no frame is half sent at the switch.
-        if i * BLOCK == args.lead {
+        if first == args.lead {
             encoder.set_bitrate(args.bitrate)?;
             encoder.set_frame_ms(args.frame_ms)?;
-            transport.force_audio_redundancy(args.force);
-            if let Some(on) = args.force {
-                redundant.store(on, Ordering::Relaxed);
+        }
+        if first >= args.lead {
+            let wanted = args.force.map(|on| {
+                let turns = args.toggle.map_or(0, |every| (first - args.lead) / every);
+                on ^ (turns % 2 == 1)
+            });
+            if first == args.lead || wanted != forced {
+                transport.force_audio_redundancy(wanted);
+                if let Some(on) = wanted {
+                    redundant.store(on, Ordering::Relaxed);
+                }
+                forced = wanted;
             }
         }
-        let at = start + Duration::from_micros((i * BLOCK) as u64 * 1_000_000 / 48_000);
+        let at = start + Duration::from_secs_f64(first as f64 / rate);
         std::thread::sleep(at.saturating_duration_since(Instant::now()));
-        encoder.push(block, at, |p| {
-            if i * BLOCK >= args.lead {
-                packets += 1;
-                largest = largest.max(p.data.len());
-            }
-            if dump.is_some() {
-                append(&mut dumped, &p);
-            }
+        let mut emit = |p: AudioPacket| {
+            sent.add(&p, first < args.lead);
             transport.send_audio(p);
-        })?;
+        };
+        pace.push(&mut encoder, block, at, Instant::now(), &mut emit)?;
     }
-    // Only now, so that no file write holds up a packet.
-    if let Some(path) = dump {
-        std::fs::write(path, dumped)?;
-    }
-    println!("SENT packets={packets} largest={largest}");
-    Ok(())
-}
-
-fn append(dumped: &mut Vec<u8>, packet: &AudioPacket) {
-    dumped.extend(packet.capture_time.to_le_bytes());
-    dumped.extend((packet.data.len() as u32).to_le_bytes());
-    dumped.extend_from_slice(&packet.data);
+    sent.finish()
 }

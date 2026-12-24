@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { RATE, estimates, findBursts, lateness, linkTimes, pausePattern, problems, score, scoreBlocks, scoreWire, statsDelta, stretches, testSignal, trace } from '../lib/crackle.js';
+import { RATE, cardClock, estimates, findBursts, lateness, limiterGain, linkTimes, pausePattern, problems, redundancy, score, scoreBlocks, scoreWire, softClip, statsDelta, stretches, testSignal, trace } from '../lib/crackle.js';
 import { parseRate, rateAt } from '../lib/impair.js';
 
 const SECONDS = 6;
@@ -85,6 +85,54 @@ test('30 repeated samples are found', () => {
   assert.ok(s.clicks.length >= 1);
 });
 
+test('a loud signal is held against what fits into full scale, and a click in it still shows', () => {
+  assert.equal(softClip(signal), signal, 'nothing to bend');
+  const loud = testSignal(SECONDS, [], 5);
+  const heard = softClip(loud);
+  assert.ok(loud.some((v) => v > 1.3) && heard.every((v) => Math.abs(v) <= 1 + 1e-6));
+  const range = { ...RANGE, level: 5 };
+  const got = recorded({ sent: heard });
+  const s = score(heard, got, range);
+  assert.deepEqual([s.clicks, s.gaps, s.moves, s.badWindows], [[], [], [], 0]);
+  assert.ok(score(loud, got, range).badWindows > 50, 'not the signal as it was made');
+  got[2 * (1234 + AT)] += 0.05;
+  const clicks = score(heard, got, range).clicks;
+  assert.equal(clicks.length, 1);
+  near(clicks[0].at, 4);
+});
+
+test('a signal that was turned down to fit is not damaged, a hole in it is', () => {
+  const loud = testSignal(SECONDS, [], 4);
+  const turnedDown = (got) => got.map((v, i) => v * (0.9 + 0.04 * Math.sin(i / RATE)));
+  const range = { ...RANGE, level: 4 };
+  const limited = { ...range, leastGain: limiterGain(4) };
+  const got = turnedDown(recorded({ sent: loud }));
+  const s = score(loud, got, limited);
+  assert.deepEqual([s.clicks, s.gaps, s.moves, s.badWindows], [[], [], [], 0]);
+  assert.ok(score(loud, got, range).badWindows > 0);
+  const hole = score(loud, turnedDown(recorded({ sent: loud, to: AT + 240, middle: new Float32Array(480) })), limited);
+  assert.equal(hole.gaps.length, 1);
+  assert.ok(hole.badWindows >= 1 && hole.badWindows <= 2);
+  assert.equal(limiterGain(1), 1, 'as loud as it is by itself, nothing turns it down');
+});
+
+test('a delay that drifts is no damage, and a click in it still shows', () => {
+  // A card 200 ppm fast: its signal is over sooner.
+  const late = 1234;
+  const got = new Float32Array(signal.length - 2 * 100 + 2 * late);
+  for (let i = 0; i < signal.length / 2 - 100; i++) {
+    const at = i * 1.0002;
+    const k = Math.floor(at);
+    for (let ch = 0; ch < 2; ch++) got[2 * (late + i) + ch] = signal[2 * k + ch] * (1 - at + k) + signal[2 * k + 2 + ch] * (at - k);
+  }
+  const s = score(signal, got, RANGE);
+  assert.deepEqual([s.clicks, s.gaps, s.badWindows, s.repeated], [[], [], 0, 0]);
+  assert.ok(s.skipped >= 22 && s.skipped <= 26, `${s.skipped} samples`);
+  assert.equal(s.moved, -s.skipped);
+  got[2 * (late + AT)] += 0.05;
+  assert.equal(score(signal, got, RANGE).clicks.length, 1);
+});
+
 test('a recording that stops early says so, and one without the signal is refused', () => {
   const s = score(signal, recorded().subarray(0, 2 * 1234 + 2 * AT), RANGE);
   assert.ok(s.reached > 3.9 && s.reached <= 4, `reached ${s.reached}`);
@@ -119,6 +167,12 @@ test('a block lost by the recorder makes the run invalid, bunching at the start 
   assert.equal(scoreBlocks([[0, 441, 44100]]).otherRate, 1);
 });
 
+test('a player that ran dry makes the run invalid, and so does redundancy that never came', () => {
+  const fine = { encoder: { complete: true }, browser: { complete: true }, recorder: scoreBlocks([]) };
+  assert.deepEqual(problems(fine), []);
+  assert.deepEqual(problems({ ...fine, underruns: 2, redNever: true }), ['the player ran dry 2 times', 'audio never went out twice']);
+});
+
 test('a concealment is shown beside the late packet', () => {
   // A packet every 10 ms from 1000 ms on, and one 35 ms after the one before.
   const wire = Array.from({ length: 300 }, (_, i) => ({ at: 1000 + 10 * i + (i === 150 ? 25 : 0) }));
@@ -148,6 +202,13 @@ test('timestamp steps are measured against the frame, across both wraparounds', 
   assert.deepEqual([lost.missing, lost.irregular], [2, 0]);
 });
 
+test('a run long enough to use every sequence number twice is counted right', () => {
+  const wire = Array.from({ length: 140000 }, (_, i) => ({ seq: (60000 + i) % 65536, ts: (2 ** 32 - 2000 + 480 * i) % 2 ** 32, at: 10 * i }));
+  const s = scoreWire(wire, { skip: 800, samples: 480 });
+  assert.deepEqual([s.packets, s.missing, s.irregular], [139200, 0, 0]);
+  assert.equal(lateness(wire, [], { skip: 800, frameMs: 10, startedAt: 0 }).late, 0);
+});
+
 test('pauses come in every length and leave sound around them', () => {
   const pauses = pausePattern(8, 68);
   assert.deepEqual(pauses.map((p) => Number((p.to - p.from).toFixed(3))), [0.3, 1, 3, 10, 0.3, 1, 3, 10, 0.3]);
@@ -164,6 +225,7 @@ const paused = testSignal(SECONDS, [PAUSE]);
 test('a pause is silent, fades without a click and is no gap', () => {
   assert.ok(paused.subarray(2 * 4 * RATE, 2 * 4.5 * RATE).every((v) => Math.abs(v) === 0));
   assert.deepEqual(paused.subarray(0, 2 * 3.9 * RATE), signal.subarray(0, 2 * 3.9 * RATE));
+  assert.ok(testSignal(SECONDS, [{ from: 1, to: 1.5 }, PAUSE]).subarray(2 * 4 * RATE, 2 * 4.5 * RATE).every((v) => Math.abs(v) === 0));
   const s = score(paused, recorded({ sent: paused }), QUIET);
   assert.deepEqual([s.clicks, s.gaps, s.moves, s.badWindows], [[], [], [], 0]);
   assert.equal(s.returns.length, 1);
@@ -217,6 +279,29 @@ test('late packets are found, and those a probe held up', () => {
   assert.deepEqual([out.late, out.maxMs], [3, 35]);
   // What the relay dropped never came late.
   assert.equal(lateness(wire.with(50, { ...wire[50], dropped: true }), [], { skip: 10, frameMs: 10, startedAt: 1000 }).late, 1);
+});
+
+test('a packet left out of a pause makes none after it late', () => {
+  const wire = Array.from({ length: 3000 }, (_, i) => ({ seq: i, at: 1000 + 10 * i + (i >= 1100 ? 10 : 0) + (i === 1500 ? 3 : 0), dropped: false }));
+  const options = { skip: 0, frameMs: 10, startedAt: 1000 };
+  assert.equal(lateness(wire, [], options).late, 1900);
+  const s = lateness(wire, [], { ...options, clockAt: cardClock([{ from: 10, to: 12 }]) });
+  assert.deepEqual([s.late, s.maxMs, s.packets[0].at], [1, 3, 15.013]);
+});
+
+test('a pause comes sooner on a fast clock', () => {
+  // 200 ppm is 60 ms after 300 s.
+  const pauses = [{ from: 300, to: 303 }];
+  assert.equal(cardClock(pauses)(299.95), '0 29');
+  assert.equal(cardClock(pauses, 200)(299.95), null);
+  assert.equal(cardClock(pauses, -200)(300.05), '0 29');
+});
+
+test('changes of redundancy are read off the packets, and clicks near them counted', () => {
+  const wire = [111, 111, 63, 63, 111].map((pt, i) => ({ pt, at: 1000 + 1000 * i }));
+  const clicks = [1.4, 1.6, 2.5, 3, 4.6].map((at) => ({ at }));
+  assert.deepEqual(redundancy(wire, clicks, 1000), { changes: [{ at: 2, on: true }, { at: 4, on: false }], clicksNear: 2 });
+  assert.deepEqual(redundancy(wire.slice(0, 2), clicks, 1000), { changes: [], clicksNear: 0 });
 });
 
 test('a link rate may change', () => {

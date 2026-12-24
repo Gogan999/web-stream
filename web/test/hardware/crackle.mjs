@@ -11,8 +11,8 @@
 // concealment is listed under its run with how late the packets around it were.
 //
 // The split path needs Windows, and its first run may raise a Windows Firewall prompt for
-// split-audio.exe: Cancel is fine, everything runs on this machine. Nothing is heard, captured or
-// injected, and the installed service is not touched.
+// split-audio.exe: Cancel is fine, everything runs on this machine. Nothing is heard or injected,
+// nothing but its own signal is ever captured, and the installed service is not touched.
 //
 // Seconds of the signal count from its start, 8 before the scored part. `late` packets are counted
 // twice: as they reached the relay, with how many of them came with a bandwidth probe, and as they left
@@ -21,7 +21,24 @@
 //   --path LIST      direct (encoder and transport in one process) and split (two processes and the
 //                    bridge between them, as in the Windows service); default split,direct
 //   --audio LIST     kb/s and frame ms; default 192/10,510/20
-//   --loss LIST      percent of audio packets the relay drops; default 0
+//   --source LIST    where the sound comes from: synthetic, encoded as it is, or capture, played into
+//                    --device and captured there as the host does a game's sound (split only); default
+//                    synthetic. For capture the encoder's step is that of the capture too, and there is
+//                    no lead at 128 kb/s: the marker lines up at any bitrate the host has
+//   --device NAME    the silent virtual output for that, by its whole name; default "Speakers (Steam
+//                    Streaming Speakers)". One that could be heard or is in use is refused, and the
+//                    run ends if it becomes so
+//   --level LIST     the signal so many times as loud; default 1, which peaks at 0.28. 3.56 peaks at
+//                    1.0, full scale, and 4 at 1.12: a browser bends that back to 1.0, and Windows turns
+//                    it down before it is captured, neither of which counts as damage
+//   --ppm LIST       how many parts per million the synthetic source's sample clock is fast against the
+//                    PC's, slow if below zero; default 0. Sound cards are off by up to about 100
+//   --red LIST       audio goes out twice (RED): auto, as the sender sees fit, off, on, or toggle:5,
+//                    which starts off and changes over every 5 s of the scored part; default auto. All
+//                    but auto need --path direct
+//   --loss LIST      percent of audio packets the relay drops; default 0. It may change at seconds of the
+//                    signal: 0/30:3/60:0. RED comes on after 3 s of 2% or more, and goes off after 30 s
+//                    without any
 //   --video LIST     kb/s of synthetic video beside the audio; default 0
 //   --still N        the video is a still picture until this second of the signal; default 0
 //   --ceiling BPS    what the sender probes the bandwidth up to; default 27166666, as the host has it at
@@ -30,7 +47,8 @@
 //   --jitter LIST    ms each packet is held up at most, at random and in order, both ways; default 0
 //   --rate LIST      kb/s the link to the browser carries, 0 for no limit; default 0. It may change at
 //                    seconds of the signal: 60000/68:8000/98:60000
-//   --pauses         silences of 0.3, 1, 3 and 10 s in the signal, with the delay after each
+//   --pauses         silences of 0.3, 1, 3 and 10 s in the signal, with the delay after each. With
+//                    capture the player stops its stream in each, as when a game goes quiet
 //   --seconds N      how much audio is scored in each run; default 60
 //   --runs N         default 3
 //   --buffer LIST    ms of the browser's jitterBufferTarget; default unset, what the client leaves it
@@ -46,8 +64,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { playThroughBrowser } from '../lib/audio.js';
-import { RATE, estimates, lateness, linkTimes, pausePattern, problems, score, scoreBlocks, scoreWire, statsDelta, stretches, testSignal, trace } from '../lib/crackle.js';
-import { parseRate } from '../lib/impair.js';
+import { RATE, cardClock, estimates, lateness, limiterGain, linkTimes, pausePattern, problems, redundancy, score, scoreBlocks, scoreWire, softClip, statsDelta, stretches, testSignal, trace } from '../lib/crackle.js';
+import { parseRate, rateAt } from '../lib/impair.js';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const exe = process.platform === 'win32' ? '.exe' : '';
@@ -62,6 +80,11 @@ const { values: opts } = parseArgs({
   options: {
     path: { type: 'string', default: 'split,direct' },
     audio: { type: 'string', default: '192/10,510/20' },
+    source: { type: 'string', default: 'synthetic' },
+    device: { type: 'string', default: 'Speakers (Steam Streaming Speakers)' },
+    level: { type: 'string', default: '1' },
+    ppm: { type: 'string', default: '0' },
+    red: { type: 'string', default: 'auto' },
     loss: { type: 'string', default: '0' },
     video: { type: 'string', default: '0' },
     still: { type: 'string', default: '0' },
@@ -83,7 +106,12 @@ const seconds = Number(opts.seconds);
 const ceilingBps = Number(opts.ceiling);
 const stillS = Number(opts.still);
 const pauses = opts.pauses ? pausePattern(LEAD_S, LEAD_S + seconds) : [];
-const signal = testSignal(LEAD_S + seconds + TAIL_S, pauses);
+// Only the last one is kept: ten minutes are 235 MB.
+let made = {};
+const signalAt = (level) => {
+  if (made.level !== level) made = { level, signal: testSignal(LEAD_S + seconds + TAIL_S, pauses, level) };
+  return made.signal;
+};
 // The lead's last packets are still playing when it ends.
 const range = { from: LEAD_S + 0.1, to: LEAD_S + seconds, pauses };
 
@@ -99,34 +127,57 @@ const buffers = list(opts.buffer).map((name, i, all) => {
 const paths = list(opts.path);
 for (const path of paths) if (!EXAMPLES[path]) throw new Error(`no such path: ${path}`);
 
+// What the examples call each --red.
+const redMode = (red) => {
+  const mode = { auto: 'auto', off: 'plain', on: 'red' }[red];
+  const ms = Math.round(1000 * red.match(/^toggle:([\d.]+)$/)?.[1]);
+  if (!mode && !(ms > 0)) throw new Error(`no such redundancy: ${red}`);
+  return mode ?? `toggle:${ms}`;
+};
+const checkSound = ({ source, level, ppm, red, loss }) => {
+  if (!['synthetic', 'capture'].includes(source)) throw new Error(`no such source: ${source}`);
+  if (source === 'capture' && paths.some((p) => p !== 'split')) throw new Error('--source capture needs --path split');
+  if (source === 'capture' && ppm) throw new Error('--ppm is for the synthetic source: a real device has its own clock');
+  if (redMode(red) !== 'auto' && paths.some((p) => p !== 'direct')) throw new Error(`--red ${red} needs --path direct: it does not cross the bridge`);
+  // Quieter, and the signal crosses zero so slowly that it looks like a gap; louder, and Opus cuts it.
+  if (!(level >= 0.1 && level <= 7)) throw new Error(`no such level: ${level}`);
+  if (!(Math.abs(ppm) <= 1000)) throw new Error(`no such clock: ${ppm} ppm`);
+  if (parseRate(String(loss)).some(([, percent]) => percent > 100)) throw new Error(`no such loss: ${loss}`);
+};
+
 // The paths and buffers of each arm side by side.
 const groups = combinations({
+  level: list(opts.level).map(Number),
+  source: list(opts.source),
+  ppm: list(opts.ppm).map(Number),
   video: list(opts.video).map(Number),
   rate: list(opts.rate),
   jitter: list(opts.jitter).map(Number),
-  loss: list(opts.loss).map(Number),
+  loss: list(opts.loss).map((v) => (v.includes('/') ? v : Number(v))),
+  red: list(opts.red),
   audio: list(opts.audio),
 }).map(({ audio, ...arm }) => {
   const [kbps, frameMs] = audio.split('/').map(Number);
   if (!kbps || !frameMs || Number.isNaN(arm.jitter)) throw new Error(`no such arm: ${audio}, jitter ${arm.jitter}`);
   parseRate(arm.rate);
+  checkSound(arm);
   return combinations({ buffer: buffers, path: paths }).map(({ buffer, path }) => ({ path, kbps, frameMs, ...arm, ...buffer }));
 });
 
 const floats = (b) => new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.length));
 
-// The packets as encoded: their timestamps' steps and what they decode to.
-async function encoderStep(file, frameMs) {
+// The packets as encoded: their timestamps' steps after the first `skip`, and what they decode to.
+async function encoderStep(file, { frameMs, skip, signal, scoring }) {
   const dump = await readFile(file);
   const times = [];
   for (let at = 0; at < dump.length; at += 12 + dump.readUInt32LE(at + 8)) times.push(Number(dump.readBigUInt64LE(at)));
-  const steps = times.slice(LEAD_S * 100).map((t, i, all) => (i ? t - all[i - 1] : frameMs * 1000)).slice(1);
+  const steps = times.slice(skip).map((t, i, all) => (i ? t - all[i - 1] : frameMs * 1000)).slice(1);
   const decoded = `${file}.f32`;
   await promisify(execFile)(bin('audio-quality'), ['decode', file, decoded]);
   return {
     steps: steps.length,
     irregular: steps.filter((s) => s !== frameMs * 1000).length,
-    ...score(signal, floats(await readFile(decoded)), range),
+    ...score(signal, floats(await readFile(decoded)), scoring),
   };
 }
 
@@ -135,6 +186,15 @@ async function measure(arm, run) {
   const seed = Number(opts.seed) + run - 1;
   const rate = parseRate(arm.rate);
   const limited = rate.some(([, kbps]) => kbps);
+  const loss = parseRate(String(arm.loss));
+  const signal = signalAt(arm.level);
+  const captured = arm.source === 'capture';
+  // How many packets the lead is. The synthetic source has it in 10 ms frames whatever comes after.
+  const leadFrameMs = captured ? arm.frameMs : 10;
+  const skip = (LEAD_S * 1000) / leadFrameMs;
+  // Only the browser cuts what goes over full scale, and nothing does once Windows had it.
+  const scoring = { ...range, level: arm.level, leastGain: captured ? limiterGain(arm.level) : 1 };
+  const heard = captured ? signal : softClip(signal);
   const dir = await mkdtemp(join(tmpdir(), 'ws-crackle-'));
   try {
     const packetsFile = join(dir, 'packets');
@@ -144,14 +204,16 @@ async function measure(arm, run) {
       frameMs: arm.frameMs,
       leadMs: LEAD_S * 1000,
       bufferMs: arm.bufferMs,
-      // The only one the split path has, and the host's own.
-      mode: 'auto',
-      loss: arm.loss ? { rate: arm.loss / 100, seed } : null,
+      // auto is the only one the split path has, and the host's own.
+      mode: redMode(arm.red),
+      loss: loss.some(([, percent]) => percent) ? { rate: (second) => rateAt(loss, second) / 100, seed } : null,
       link: arm.jitter || limited ? { jitterMs: arm.jitter, rate, seed } : null,
       cleanRelay: true,
       videoKbps: arm.video,
       ceilingBps,
       stillMs: Math.round(stillS * 1000),
+      source: captured ? `capture:${opts.device}` : arm.ppm ? `ppm:${arm.ppm}` : null,
+      leadFrameMs,
       tailMs: TAIL_S * 1000,
       packetsFile,
       recorder: 'track',
@@ -160,7 +222,10 @@ async function measure(arm, run) {
     const last = r.log.match(/STATS .*/g)?.at(-1) ?? '';
     const bandwidth = estimates(r.log);
     const rows = trace(samples, r.wire, r.startedAt);
-    const late = (time) => lateness(r.wire, r.resends, { skip: LEAD_S * 100, frameMs: arm.frameMs, startedAt: r.startedAt, time });
+    const card = captured || arm.ppm ? { frameMs: arm.frameMs / (1 + arm.ppm / 1e6), clockAt: cardClock(pauses, arm.ppm) } : { frameMs: arm.frameMs };
+    const late = (time) => lateness(r.wire, r.resends, { skip, ...card, startedAt: r.startedAt, time });
+    const browser = score(heard, r.recording, scoring);
+    const red = redundancy(r.wire, browser.clicks, r.startedAt);
     const result = {
       ceiling: r.log.match(/CEILING (\w+)/)?.[1] ?? 'unknown',
       seed,
@@ -169,9 +234,12 @@ async function measure(arm, run) {
       relayed: r.relayed,
       redundant: /redundant=true/.test(r.log),
       videoKbps: arm.video ? Number(last.match(/video_kbps=(\d+)/)?.[1]) : 0,
-      encoder: await encoderStep(packetsFile, arm.frameMs),
-      wire: scoreWire(r.wire, { skip: LEAD_S * 100, samples: (RATE / 1000) * arm.frameMs }),
-      browser: score(signal, r.recording, range),
+      underruns: captured ? Number(r.log.match(/UNDERRUNS (\d+)/)[1]) : 0,
+      encoder: await encoderStep(packetsFile, { frameMs: arm.frameMs, skip, signal, scoring }),
+      wire: scoreWire(r.wire, { skip, samples: (RATE / 1000) * arm.frameMs }),
+      browser,
+      red,
+      redNever: /^(on|toggle)/.test(arm.red) && !red.changes.length,
       recorder: scoreBlocks(r.blocks),
       stats: statsDelta(r.atLead, r.stats),
       late: late('at'),
@@ -193,12 +261,16 @@ const COLUMNS = [
   ['run', (r) => r.run],
   ['path', (r) => r.arm.path],
   ['audio', (r) => `${r.arm.kbps}/${r.arm.frameMs}`],
+  ['source', (r) => r.arm.source],
+  ['level', (r) => r.arm.level],
+  ['ppm', (r) => r.arm.ppm],
   ['loss%', (r) => r.arm.loss],
   ['video', (r) => r.videoKbps],
   ['jitter', (r) => r.arm.jitter],
   ['rate', (r) => r.arm.rate],
   ['buffer', (r) => r.arm.buffer],
   ['RED', (r) => (r.redundant ? 'yes' : 'no')],
+  ['set to/changes/clicks near', (r) => `${r.arm.red}/${r.red.changes.length}/${r.red.clicksNear}`],
   ['enc ts!=', (r) => `${r.encoder.irregular}/${r.encoder.steps}`],
   ['enc clk/gap/bad/worst', (r) => `${r.encoder.clicks.length}/${r.encoder.gaps.length}/${r.encoder.badWindows}/${r.encoder.worst.db}`],
   ['wire ts!=', (r) => `${r.wire.irregular}/${r.wire.steps}`],
@@ -241,9 +313,23 @@ const stretched = ({ stretches }) => {
   for (const s of stretches.slice(0, LISTED)) console.log(`  slowed down by ${s.inserted} samples, sped up by ${s.removed} at ${s.from}-${s.to} s`);
   if (stretches.length > LISTED) console.log(`  ... and in ${stretches.length - LISTED} more seconds`);
 };
-const returned = ({ browser }) => {
+const returned = ({ browser, encoder, arm }) => {
+  const say = (where, { returns }) => console.log(`  after pauses${where} (s: change of delay, ms until undamaged): ${returns.map((p) => `${p.pauseS}: ${signed(p.byMs)}, ${p.cleanMs ?? 'over 200'}`).join('; ')}`);
   if (!browser.returns.length) return;
-  console.log(`  after pauses (s: change of delay, ms until undamaged): ${browser.returns.map((p) => `${p.pauseS}: ${signed(p.byMs)}, ${p.cleanMs ?? 'over 200'}`).join('; ')}`);
+  // What the capture did shows in the browser too.
+  if (arm.source === 'capture') say(' as captured', encoder);
+  say('', browser);
+};
+const drifted = ({ browser, encoder, arm }) => {
+  if (!arm.ppm && arm.source !== 'capture') return;
+  const due = arm.ppm ? `; its clock calls for ${signed(-Math.round((arm.ppm / 1e6) * seconds * RATE))}` : '';
+  console.log(`  delay moved by ${signed(browser.moved)} samples in the browser (${browser.moves.length} times in sound), ${signed(encoder.moved)} of them by the time it was encoded${due}`);
+};
+const switched = ({ red, browser }) => {
+  if (!red.changes.length) return;
+  const listed = red.changes.slice(0, LISTED).map((c) => `${c.on ? 'on' : 'off'} at ${c.at} s`).join(', ');
+  console.log(`  RED ${listed}${red.changes.length > LISTED ? `, ... ${red.changes.length} in all` : ''}: ` +
+    `${red.clicksNear} of ${browser.clicks.length} clicks within 0.5 s of a change`);
 };
 const row = (cells) => console.log(`| ${cells.join(' | ')} |`);
 
@@ -265,9 +351,13 @@ for (let run = 1; run <= Number(opts.runs); run++) {
       concealments(result);
       stretched(result);
       returned(result);
+      drifted(result);
+      switched(result);
     } catch (e) {
       result = { at, run, arm, error: e.message };
-      row([run, arm.path, `${arm.kbps}/${arm.frameMs}`, arm.loss, arm.video, `FAILED ${e.message.split('\n')[0]}`]);
+      // What the sender said of it, if it did, such as why a device was refused.
+      const why = e.message.match(/^(?:FAILED|Error:) (.*)/m)?.[1] ?? e.message.split('\n')[0];
+      row([run, arm.path, `${arm.kbps}/${arm.frameMs}`, arm.loss, arm.video, `FAILED ${why}`]);
       process.exitCode = 1;
     }
     await appendFile(opts.out, `${JSON.stringify(result)}\n`);

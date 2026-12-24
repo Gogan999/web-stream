@@ -1,6 +1,12 @@
-//! The example's own WASAPI side: what devices there are and who uses them, a player, and a
-//! recorder that keeps what the host's capture ignores (flags, positions, timing).
+//! The WASAPI side of the examples that play into a virtual output device, `loopback-check` and the
+//! host's `split-audio`: what devices there are and who uses them, a guard so that nothing is ever
+//! heard, a player, and a recorder that keeps what the host's capture ignores (flags, positions,
+//! timing).
 
+// Each example uses a part of it.
+#![allow(dead_code)]
+
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -29,9 +35,15 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{HSTRING, Interface, PWSTR, w};
 
-use crate::score::signal;
-
 type Result<T> = windows::core::Result<T>;
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// Outputs with no speakers behind them.
+const VIRTUAL: [&str; 3] = ["Steam Streaming Speakers", "CABLE Input", "CABLE In 16ch"];
+/// Not a whole second, so it cannot be mistaken for the capture's query of the default device.
+const GUARD_EVERY: Duration = Duration::from_millis(700);
+/// Digital silence of 100 ms, in frames: far longer than any signal rests at zero.
+const PAUSE: usize = 4_800;
 
 /// COM, 1 ms timers and the scheduling class the host's capture thread runs in.
 pub struct AudioThread(Option<HANDLE>);
@@ -194,6 +206,85 @@ pub fn devices() -> Result<Vec<Device>> {
     Ok(out)
 }
 
+/// The device to play into, or why playing there could be heard or disturb something.
+pub fn quiet_device(name: &str) -> std::result::Result<Device, Error> {
+    let mut devices = devices()?;
+    if name.contains("CABLE") {
+        let heard = devices
+            .iter()
+            .find(|d| d.capture && d.name.contains("VB-Audio") && !d.users.is_empty());
+        if let Some(d) = heard {
+            return Err(format!("{:?} is recorded by pids {:?}", d.name, d.users).into());
+        }
+    }
+    // The capture takes the first name that contains the one asked for.
+    let at = devices
+        .iter()
+        .position(|d| !d.capture && d.name.to_lowercase().contains(&name.to_lowercase()))
+        .ok_or("no such output device")?;
+    let device = devices.swap_remove(at);
+    if device.name != name {
+        return Err(format!("give the whole name, {:?}", device.name).into());
+    }
+    if !VIRTUAL.iter().any(|v| name.contains(v)) {
+        return Err("not known to be a virtual device, so it could be heard".into());
+    }
+    if !device.default_for.is_empty() {
+        return Err("it is a default device, so other programs play there".into());
+    }
+    if !device.users.is_empty() {
+        return Err(format!("pids {:?} are playing into it", device.users).into());
+    }
+    Ok(device)
+}
+
+/// [`quiet_device`], once 2 s of it were silent too.
+pub fn silent_device(name: &str) -> std::result::Result<Device, Error> {
+    let device = quiet_device(name)?;
+    let before = record_for(&device.id, Duration::from_secs(2))?;
+    if before.peak > 0.0 {
+        return Err(format!("something plays there already (peak {})", before.peak).into());
+    }
+    Ok(device)
+}
+
+/// Checks [`quiet_device`] over and over until `done`. Once it fails this sets `stop`, for whoever
+/// plays there, and returns why.
+pub fn guard(
+    name: &str,
+    stop: &AtomicBool,
+    done: impl Fn() -> bool,
+) -> std::result::Result<(), Error> {
+    let mut guarded = Instant::now();
+    while !done() {
+        std::thread::sleep(Duration::from_millis(20));
+        if guarded.elapsed() >= GUARD_EVERY {
+            guarded = Instant::now();
+            if let Err(e) = quiet_device(name) {
+                stop.store(true, Ordering::Relaxed);
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The stretches of sound in `samples`, interleaved stereo, between pauses of digital silence. In
+/// frames.
+pub fn sounds(samples: &[f32]) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = vec![];
+    for (i, frame) in samples.chunks_exact(2).enumerate() {
+        if frame.iter().all(|s| *s == 0.0) {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if i - last.end < PAUSE => last.end = i + 1,
+            _ => out.push(i..i + 1),
+        }
+    }
+    out
+}
+
 /// 48 kHz stereo float, as the host's capture asks for.
 fn format() -> WAVEFORMATEXTENSIBLE {
     WAVEFORMATEXTENSIBLE {
@@ -258,8 +349,14 @@ pub struct Played {
     pub underruns: Vec<Instant>,
 }
 
-/// Plays `total` samples of the signal, or until `stop`. The long buffer rides out CPU load.
-pub fn play(device_id: &str, total: usize, level: f64, stop: &AtomicBool) -> Result<Played> {
+/// Plays `total` samples per channel of `signal`, or until `stop`, then stops its stream. The long
+/// buffer rides out CPU load.
+pub fn play(
+    device_id: &str,
+    total: usize,
+    signal: impl Fn(usize) -> [f32; 2],
+    stop: &AtomicBool,
+) -> Result<Played> {
     let _thread = AudioThread::enter()?;
     let client = client(device_id, 0, Duration::from_millis(500))?;
     // SAFETY: COM call on an initialised client.
@@ -294,7 +391,7 @@ pub fn play(device_id: &str, total: usize, level: f64, stop: &AtomicBool) -> Res
             // ReleaseBuffer.
             let data = unsafe { std::slice::from_raw_parts_mut(data, frames * 2) };
             for (i, frame) in data.chunks_exact_mut(2).enumerate() {
-                frame.fill(signal((out.samples + i) as f64, level) as f32);
+                frame.copy_from_slice(&signal(out.samples + i));
             }
             // SAFETY: releases what GetBuffer returned.
             unsafe { render.ReleaseBuffer(frames as u32, 0)? };
@@ -461,4 +558,20 @@ pub fn record_for(device_id: &str, time: Duration) -> Result<Recording> {
         stop.store(true, Ordering::Relaxed);
         recorder.join().unwrap()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pause_parts_two_sounds_and_a_short_rest_does_not() {
+        let mut samples = vec![0.1f32; 2 * 48_000];
+        // The left channel alone at zero, then both for just under a pause, then for a whole one.
+        samples[2 * 1_000] = 0.0;
+        samples[2 * 5_000..2 * (5_000 + PAUSE - 1)].fill(0.0);
+        samples[2 * 20_000..2 * (20_000 + PAUSE)].fill(-0.0);
+        assert_eq!(sounds(&samples), [0..20_000, 20_000 + PAUSE..48_000]);
+        assert_eq!(sounds(&[0.0; 2 * PAUSE]), []);
+    }
 }

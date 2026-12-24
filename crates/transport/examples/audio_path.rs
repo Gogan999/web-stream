@@ -2,10 +2,11 @@
 //! encoder and transport, behind the embedded signaling server, sending a signal from a file
 //! instead of captured audio. Driven by `web/test/lib/audio.js`.
 //!
-//! `audio_path <port> <web root> <signal> <kb/s> <frame ms> <lead ms> [plain|red|auto [video kb/s
-//! [ceiling b/s [still ms]]]]`.
-//! With `red` every packet after the lead carries the frame before it too; `auto` leaves that to the
-//! transport's own loss policy, as the host does. It listens for media on UDP port `<port>`.
+//! `audio_path <port> <web root> <signal> <kb/s> <frame ms> <lead ms> [plain|red|auto|toggle:<ms>
+//! [video kb/s [ceiling b/s [still ms [ppm:<n>]]]]]`.
+//! With `red` every packet after the lead carries the frame before it too; `toggle` starts without
+//! and changes over every so many ms after the lead; `auto` leaves it to the transport's own loss
+//! policy, as the host does. It listens for media on UDP port `<port>`.
 //!
 //! Audio alone says nothing about the bandwidth estimate, which then only reaches what was sent.
 //! `video kb/s`, the host's video bitrate setting, adds a second stream that follows the estimate as
@@ -14,6 +15,9 @@
 //!
 //! `ceiling b/s` is what the estimate is probed up to. Without it, or with 0, that is what the host
 //! would set for the video, and the transport's default without any: far more than the host asks for.
+//!
+//! `ppm:<n>` has the signal come from a sound card whose clock is that many parts per million fast,
+//! or slow if below zero.
 //!
 //! The signal is interleaved stereo f32le at 48 kHz. Its first `lead ms` go out at 128 kb/s in
 //! 10 ms frames whatever is being measured, so the receiver can always line up with it. Sending
@@ -26,14 +30,19 @@ mod audio_source;
 use std::time::Duration;
 
 use audio_source::Args;
+// What pace.rs in `audio_source` looks for here.
+use ws_audio::{Result, convert, encode};
 use ws_proto::{ClientSignal, HostSignal};
 use ws_signaling::{Notice, SessionEvent, SignalingConfig, SignalingServer, SignalingSession};
 use ws_transport::{Transport, TransportConfig};
 
 #[tokio::main]
-async fn main() -> Result<(), audio_source::Error> {
+async fn main() -> std::result::Result<(), audio_source::Error> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args = Args::parse(&args)?;
+    if args.device.is_some() {
+        return Err("only split-audio captures".into());
+    }
     let port = args.port;
 
     let data_dir = std::env::temp_dir().join(format!("ws-audio-path-{}", std::process::id()));
@@ -68,6 +77,7 @@ async fn main() -> Result<(), audio_source::Error> {
         args,
         transport.clone(),
         transport_events,
+        audio_source::send,
         move || {
             // The signaling server's certificate and pairing are only good for this run.
             if let Err(e) = std::fs::remove_dir_all(&data_dir) {

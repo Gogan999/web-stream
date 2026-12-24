@@ -19,6 +19,8 @@ const TONES = [
 ];
 const BEND = 0.03;
 const NOISE = 0.0002;
+// The highest it gets.
+const PEAK = 0.28 + NOISE;
 
 // A clean window matches at least this well: Opus alone gives 30 dB or more at the bitrates the host
 // uses (the encoder's step in crackle.mjs shows it), so below this something else happened.
@@ -31,7 +33,7 @@ const WIDE_SEARCH = 2 * RATE;
 const WIDE_EVERY = 10;
 
 // Size of the fourth difference that counts as a click. A step of `x` gives 3x; this signal through
-// Opus stays under 0.004.
+// Opus stays under 0.004. Both that and what can be heard beside the signal grow with its level.
 const CLICK = 0.015;
 // Discontinuities closer than this are one click.
 const CLICK_SPACING = RATE / 500;
@@ -62,36 +64,63 @@ export function pausePattern(from, to) {
   }
 }
 
-// How loud the signal is at sample `i`, from 0 in a pause to 1.
-function loudness(i, pauses) {
-  for (const p of pauses) {
-    const away = Math.max(p.from * RATE - i, i - p.to * RATE);
-    if (away < 0) return 0;
-    if (away < FADE) return 0.5 - 0.5 * Math.cos((Math.PI * away) / FADE);
-  }
-  return 1;
+// How loud the signal is at sample `i`, from 0 in the `pause` to 1.
+function loudness(i, pause) {
+  const away = pause ? Math.max(pause.from * RATE - i, i - pause.to * RATE) : FADE;
+  if (away < 0) return 0;
+  return away < FADE ? 0.5 - 0.5 * Math.cos((Math.PI * away) / FADE) : 1;
 }
 
 // Interleaved stereo; the tones run through the lead too, so the receiver has settled when it ends.
-// It is digital silence in the `pauses`, [{ from, to }] in seconds.
-export function testSignal(seconds, pauses = []) {
+// It is digital silence in the `pauses`, [{ from, to }] in seconds, and `level` times as loud as it
+// is by itself. The marker is not: it only has to be found.
+export function testSignal(seconds, pauses = [], level = 1) {
   const random = noise();
   const frames = Math.round(seconds * RATE);
   const out = new Float32Array(frames * 2);
   const marker = MARKER_S * RATE;
+  let next = 0;
   for (let i = 0; i < frames; i++) {
     const t = i / RATE;
+    // One at a time: ten minutes hold ninety of them, too many to look through for every sample.
+    while (next < pauses.length && i >= pauses[next].to * RATE + FADE) next++;
+    const loud = level * loudness(i, pauses[next]);
     for (let ch = 0; ch < 2; ch++) {
       let v = NOISE * random();
       for (const [hz, level, bends] of TONES[ch]) {
         v += level * Math.sin(2 * Math.PI * hz * t + ((BEND * hz) / bends) * Math.sin(2 * Math.PI * bends * t));
       }
-      out[2 * i + ch] = v * loudness(i, pauses);
+      out[2 * i + ch] = v * loud;
     }
     if (i >= marker && i < marker + MARKER_LEN) out[2 * i] = out[2 * i + 1] = MARKER_LEVEL * random();
   }
   return out;
 }
+
+// `signal` as it is once it was decoded to integers, as a browser does: they end at 1, and Opus bends
+// each half wave that goes over that until it fits (opus_pcm_soft_clip) in place of cutting its top
+// off. The same array if nothing goes over.
+export function softClip(signal) {
+  if (signal.every((v) => Math.abs(v) <= 1)) return signal;
+  // All that the bend can take; Opus cuts there first.
+  const out = signal.map((v) => Math.max(-2, Math.min(2, v)));
+  for (let ch = 0; ch < 2; ch++) {
+    for (let from = ch, to; from < out.length; from = to) {
+      const up = out[from] >= 0;
+      let peak = 0;
+      for (to = from; to < out.length && out[to] >= 0 === up; to += 2) peak = Math.max(peak, Math.abs(out[to]));
+      if (peak <= 1) continue;
+      const bend = ((up ? -1 : 1) * (peak - 1)) / peak ** 2;
+      for (let i = from; i < to; i += 2) out[i] += bend * out[i] ** 2;
+    }
+  }
+  return out;
+}
+
+// Windows turns down whatever would go over full scale before anyone can capture it, by an amount that
+// changes as the sound does. This is the least that may be left of the signal at `level`; 1 where it
+// has no reason to.
+export const limiterGain = (level) => Math.min(1, 0.95 / (PEAK * level));
 
 // How far into the recording (compared with the signal) the marker is. Any part of it may be damaged,
 // so excerpts are tried until one is found nearly whole.
@@ -119,13 +148,29 @@ function locate(sent, got) {
   return best.offset;
 }
 
-// SNR in dB of the window of the recording at `at`, taken as the signal `offset` before it.
-function snr(sent, got, at, offset, stride = 1) {
+// What the window at `at` was turned down by, from `least` to 1.
+function gainOf(sent, got, at, offset, least, stride) {
+  let power = 0;
+  let dot = 0;
+  for (let i = 2 * at; i < 2 * (at + WINDOW); i += 2 * stride) {
+    for (let k = i; k < i + 2; k++) {
+      const s = sent[k - 2 * offset] ?? 0;
+      power += s * s;
+      dot += s * (got[k] ?? 0);
+    }
+  }
+  return Math.min(1, Math.max(least, dot / (power || 1)));
+}
+
+// SNR in dB of the window of the recording at `at`, taken as the signal `offset` before it, which may
+// have been turned down to `least`.
+function snr(sent, got, at, offset, least, stride = 1) {
+  const gain = least < 1 ? gainOf(sent, got, at, offset, least, stride) : 1;
   let wanted = 0;
   let error = 0;
   for (let i = at; i < at + WINDOW; i += stride) {
     for (let ch = 0; ch < 2; ch++) {
-      const s = sent[2 * (i - offset) + ch] ?? 0;
+      const s = gain * (sent[2 * (i - offset) + ch] ?? 0);
       wanted += s * s;
       error += (s - (got[2 * i + ch] ?? 0)) ** 2;
     }
@@ -133,11 +178,11 @@ function snr(sent, got, at, offset, stride = 1) {
   return 10 * Math.log10((wanted || 1e-20) / (error || 1e-20));
 }
 
-function bestOffset(sent, got, at, around, reach) {
+function bestOffset(sent, got, at, around, reach, least) {
   const search = (from, to, stride) => {
     let best = { offset: around, db: -Infinity };
     for (let offset = from; offset <= to; offset++) {
-      const db = snr(sent, got, at, offset, stride);
+      const db = snr(sent, got, at, offset, least, stride);
       if (db > best.db) best = { offset, db };
     }
     return best;
@@ -146,7 +191,7 @@ function bestOffset(sent, got, at, around, reach) {
   return search(rough.offset - 4, rough.offset + 4, 1);
 }
 
-function findClicks(got, from, to) {
+function findClicks(got, from, to, smallest) {
   const clicks = [];
   // Where the recording stops is not a click.
   for (let i = from; i < Math.min(to, got.length / 2 - 2); i++) {
@@ -155,7 +200,7 @@ function findClicks(got, from, to) {
       const g = (k) => got[2 * (i + k) + ch] ?? 0;
       size = Math.max(size, Math.abs(g(-2) - 4 * g(-1) + 6 * g(0) - 4 * g(1) + g(2)));
     }
-    if (size <= CLICK) continue;
+    if (size <= smallest) continue;
     const last = clicks.at(-1);
     if (last && i - last.end <= CLICK_SPACING) {
       last.end = i;
@@ -190,14 +235,20 @@ function findGaps(got, from, to) {
 // is how much more delay there is than before it, which nobody hears as a move, and `cleanMs` how long
 // it took from its start to the first undamaged window, 0 to 10 at best. Both are null if it took
 // over 200 ms.
-export function score(sent, got, { from, to = sent.length / 2 / RATE, pauses = [] }) {
+//
+// `sent` is what a chain without a fault gives: `level` is what it was made with, and `leastGain` how
+// far something on the way may have turned it down (`limiterGain`). The delay may change as often as
+// it likes, as it does where two clocks differ: `moved` is by how many samples it did in all, pauses
+// included.
+export function score(sent, got, { from, to = sent.length / 2 / RATE, pauses = [], level = 1, leastGain = 1 }) {
   let offset = locate(sent, got);
   const first = Math.round(from * RATE);
   const last = Math.round(to * RATE);
   // The marker is before the scored part: line up again where that starts.
-  const near = bestOffset(sent, got, first + offset, offset, SEARCH);
+  const near = bestOffset(sent, got, first + offset, offset, SEARCH, leastGain);
   if (near.db >= GOOD_DB) offset = near.offset;
   const begin = first + offset;
+  const offsetAtFirst = offset;
   const seconds = (at) => Number(((at - offset) / RATE).toFixed(4));
 
   const quiet = pauses.map((p) => ({ from: Math.round(p.from * RATE) - FADE, to: Math.round(p.to * RATE) + FADE }));
@@ -212,7 +263,7 @@ export function score(sent, got, { from, to = sent.length / 2 / RATE, pauses = [
   let at = begin;
   // Lines up with the sound after `pause`, if the window at `at` has any; false if not yet.
   const lineUp = (pause) => {
-    const found = bestOffset(sent, got, at, offset, SEARCH);
+    const found = bestOffset(sent, got, at, offset, SEARCH, leastGain);
     // Not by the fade: so little sound fits nearly as well some samples away.
     const matches = found.db >= GOOD_DB && at - found.offset >= pause.to;
     if (!matches && at - offset < pause.to + RETURN) return false;
@@ -227,11 +278,11 @@ export function score(sent, got, { from, to = sent.length / 2 / RATE, pauses = [
     return true;
   };
   const scoreWindow = () => {
-    let db = snr(sent, got, at, offset);
-    const beside = Math.max(snr(sent, got, at, offset - 1), snr(sent, got, at, offset + 1));
+    let db = snr(sent, got, at, offset, leastGain);
+    const beside = Math.max(snr(sent, got, at, offset - 1, leastGain), snr(sent, got, at, offset + 1, leastGain));
     if (db < GOOD_DB || beside > db + BETTER_DB) {
       const wide = missed % WIDE_EVERY === WIDE_EVERY - 1;
-      const found = bestOffset(sent, got, at, offset, wide ? WIDE_SEARCH : SEARCH);
+      const found = bestOffset(sent, got, at, offset, wide ? WIDE_SEARCH : SEARCH, leastGain);
       if (found.offset !== offset && found.db >= GOOD_DB && found.db > db + BETTER_DB) {
         moves.push({ at: seconds(at), by: found.offset - offset });
         offset = found.offset;
@@ -250,7 +301,7 @@ export function score(sent, got, { from, to = sent.length / 2 / RATE, pauses = [
     // The sound may be back sooner than the delay before the pause has it.
     else if (t + SEARCH >= pause.to && lineUp(pause)) scoreWindow();
     offsets.push(offset);
-    for (const c of findClicks(got, at, at + WINDOW)) {
+    for (const c of findClicks(got, at, at + WINDOW, CLICK * level)) {
       const before = clicks.at(-1);
       if (before && c.start - before.end <= CLICK_SPACING) {
         before.end = c.end;
@@ -277,6 +328,7 @@ export function score(sent, got, { from, to = sent.length / 2 / RATE, pauses = [
     moves,
     repeated: total(1),
     skipped: total(-1),
+    moved: offset - offsetAtFirst,
     badWindows: bad.length,
     bad,
     worst,
@@ -313,14 +365,17 @@ export function scoreBlocks(blocks) {
   };
 }
 
-// Why a run's numbers cannot be used; empty when they can.
-export function problems({ encoder, browser, recorder }) {
+// Why a run's numbers cannot be used; empty when they can. `underruns` is how often the player that a
+// capture listened to had nothing to play, and `redNever` that audio was to go out twice and did not.
+export function problems({ encoder, browser, recorder, underruns = 0, redNever = false }) {
   const out = [];
   for (const [name, s] of Object.entries({ encoder, browser })) {
     if (!s.complete) out.push(`${name} audio ends at ${s.reached} s`);
   }
   if (recorder.broken) out.push(`${recorder.broken} breaks in the recording`);
   if (recorder.otherRate) out.push('recorded at another sample rate');
+  if (underruns) out.push(`the player ran dry ${underruns} times`);
+  if (redNever) out.push('audio never went out twice');
   return out;
 }
 
@@ -366,6 +421,25 @@ export function scoreWire(wire, { skip, samples }) {
   };
 }
 
+// The payload type of audio that goes out twice (RFC 2198 RED), as the host offers it.
+export const RED_PT = 63;
+// How far from a change of that a click may be and still be put down to it, in seconds.
+const NEAR_CHANGE_S = 0.5;
+
+// When audio began and stopped going out twice, going by the packets themselves, as [{ at, on }] in
+// seconds since sending began; and how many of `clicks` are near one of these. A frame too big to go
+// out twice in one packet goes out once, so at 510 kb/s, until the encoder has heard of the change and
+// keeps them smaller, it may seem to go on and off.
+export function redundancy(wire, clicks, startedAt) {
+  const changes = [];
+  for (const p of wire) {
+    const on = p.pt === RED_PT;
+    if (on !== (changes.at(-1)?.on ?? false)) changes.push({ at: Number(((p.at - startedAt) / 1000).toFixed(3)), on });
+  }
+  const near = clicks.filter((c) => changes.some(({ at }) => Math.abs(c.at - at) <= NEAR_CHANGE_S));
+  return { changes, clicksNear: near.length };
+}
+
 // Padding and resends closer together than this, and at least this many, are a burst: the transport
 // probes the bandwidth with one of 80 packets or more, 2 ms at a time.
 const BURST_GAP_MS = 5;
@@ -376,6 +450,10 @@ const KEEP_ALIVE_BYTES = 120;
 const BURST_WAKE_MS = 15;
 // This much later than the promptest packet is late.
 const LATE_MS = 1;
+// The clock of a sound card is taken as the PC's for this long, in seconds.
+const ONE_CLOCK_S = 10;
+// How long after a pause the first packets of the sound may take to come out of a capture, in seconds.
+const CAPTURED_S = 0.1;
 
 export function findBursts(resends, time = 'at') {
   const bursts = [];
@@ -391,17 +469,19 @@ export function findBursts(resends, time = 'at') {
 // Which audio packets after the first `skip` were late, and which of them during or just after a burst
 // of `resends`. By `time` 'at' that is where they reached the relay, so the sender's doing (and the
 // relay's own: Node takes a burst in more slowly than it is sent); by 'out', where they left its link.
-// A packet is due a frame after the one before; the promptest of all sets the clock.
-export function lateness(wire, resends, { skip, frameMs, startedAt, time = 'at' }) {
+// A packet is due a frame after the one before; the promptest of all sets the clock, or of those that
+// `clockAt` gives the same answer for, asked with their second. It leaves out those it gives null for.
+export function lateness(wire, resends, { skip, frameMs, startedAt, time = 'at', clockAt = () => 0 }) {
   let seq = 0;
   const packets = wire.map((p, i) => {
     seq = i ? unwrap(p.seq, seq, 2 ** 16) : p.seq;
-    return { at: p[time], delay: p[time] - seq * frameMs, dropped: p.dropped };
-  }).slice(skip).filter((p) => !p.dropped);
-  const least = packets.reduce((min, p) => Math.min(min, p.delay), Infinity);
+    return { at: p[time], delay: p[time] - seq * frameMs, dropped: p.dropped, clock: clockAt((p[time] - startedAt) / 1000) };
+  }).slice(skip).filter((p) => !p.dropped && p.clock !== null);
+  const least = new Map();
+  for (const p of packets) least.set(p.clock, Math.min(least.get(p.clock) ?? Infinity, p.delay));
   const bursts = findBursts(resends, time);
-  const late = packets.filter((p) => p.delay - least > LATE_MS).map((p) => {
-    const ms = p.delay - least;
+  const late = packets.filter((p) => p.delay - least.get(p.clock) > LATE_MS).map((p) => {
+    const ms = p.delay - least.get(p.clock);
     return {
       at: Number(((p.at - startedAt) / 1000).toFixed(3)),
       ms: Number(ms.toFixed(1)),
@@ -417,6 +497,16 @@ export function lateness(wire, resends, { skip, frameMs, startedAt, time = 'at' 
     bursts: bursts.map((b) => ({ at: Number(((b.from - startedAt) / 1000).toFixed(3)), ms: Number((b.to - b.from).toFixed(1)), packets: b.packets, bytes: b.bytes })),
   };
 }
+
+// `clockAt` for sound from a sound card, a real or a made up one. It drifts, and in the `pauses` the
+// host puts that right by leaving out packets or adding some, so each sound has its own clock, a new
+// one every so often, and the packets of the silence say nothing. The pauses are where the signal has
+// them, which a clock that is `ppm` fast comes to that much sooner.
+export const cardClock = (pauses, ppm = 0) => (at) => {
+  const second = at * (1 + ppm / 1e6);
+  if (pauses.some((p) => second >= p.from && second < p.to + CAPTURED_S)) return null;
+  return `${pauses.filter((p) => p.to <= second).length} ${Math.floor(second / ONE_CLOCK_S)}`;
+};
 
 // The bandwidth estimates the sender had, as [{ at, bps }] in seconds since sending began: `targets`,
 // averaged over 3 s, which the host's encoder follows, and `reported`, as they were once a second.

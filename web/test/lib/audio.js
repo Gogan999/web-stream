@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
+import { RED_PT } from './crackle.js';
 import { createShaper, rateAt } from './impair.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -42,12 +43,13 @@ async function freePort() {
 }
 
 // Opus and RED, as the host offers them.
-const AUDIO_PTS = [111, 63];
+const AUDIO_PTS = [111, RED_PT];
 // Resends of AV1, which the sender's video is. The transport's bandwidth probes go out as these too.
 const RESEND_PT = 46;
 
 // Which packets are lost: each on its own, or with `burst` above 1 in runs of that mean length (a
-// two-state Gilbert chain), at the same overall rate. Seeded, so two runs lose the same ones.
+// two-state Gilbert chain), at the same overall rate. Seeded, so two runs lose the same ones. `rate`
+// may be a function of the second, which the pattern is then asked with.
 export function lossPattern(rate, burst = 1, seed = 1) {
   let s = seed;
   const random = () => {
@@ -57,10 +59,11 @@ export function lossPattern(rate, burst = 1, seed = 1) {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
   let lost = false;
-  return () => {
-    if (burst <= 1) lost = random() < rate;
+  return (second) => {
+    const now = typeof rate === 'function' ? rate(second) : rate;
+    if (burst <= 1) lost = random() < now;
     else if (lost) lost = random() >= 1 / burst;
-    else lost = random() < rate / (burst * (1 - rate));
+    else lost = random() < now / (burst * (1 - now));
     return lost;
   };
 }
@@ -143,7 +146,7 @@ async function lossyRelay(hostPort, skip, lose, link = null) {
           if (++audio > skip) {
             stats.packets++;
             stats.bytes += m.length;
-            if (lose()) {
+            if (lose((now - startedAt) / 1000)) {
               stats.dropped++;
               packet.dropped = true;
               return;
@@ -287,28 +290,31 @@ async function receive({ bufferMs, recorder }) {
 // the jitter buffer as the client does.
 //
 // `mode` is how the sender treats redundancy (audio_path.rs). With `loss` ({ rate, burst, seed })
-// the media goes through a relay that drops audio packets after the lead; `relayed` counts them.
+// the media goes through a relay that drops audio packets after the lead (`lossPattern`, its seconds
+// counted from `startedAt`); `relayed` counts them.
 // `relay` puts another relay there instead, made as `lossyRelay` is from the sender's port and the
 // audio packets in the lead, and `cleanRelay` puts one there that loses nothing. Either way `wire` is
 // every audio packet the host sent, in order of arrival at the relay (ms): { seq, ts, pt, at, out,
 // dropped }, and `resends` the video resends and probes. `link` makes that relay's link a bad one (see
 // `lossyRelay`), its seconds counted from `startedAt`. `packetsFile` is where the sender writes its
 // packets as encoded. `videoKbps` adds the sender's synthetic video, a still picture for the first
-// `stillMs`; `ceilingBps` is what it probes the bandwidth up to, 0 for its own choice. A sender from
-// before either of these is refused when it is asked for one. `onSample` is given the inbound audio
-// statistics every second.
+// `stillMs`; `ceilingBps` is what it probes the bandwidth up to, 0 for its own choice. `source` is
+// where the sender has the sound from, if not from the signal as it is: `ppm:<n>`, or
+// `capture:<device>`, where `leadMs` starts with the player and `leadFrameMs`, the length of the
+// frames in it, is `frameMs`. A sender from before any of these is refused when it is asked for one.
+// `onSample` is given the inbound audio statistics every second.
 // With `tailMs` the end's statistics are read that long before the signal ends, so that they leave
 // out the browser running dry after the last packet; audio still in its buffer then is not in them
 // either. `startedAt` is when sending began, on the clock
 // of `wire`. `recorder: 'track'` records what the receiver decoded with nothing in between, and returns
 // each block's [timestamp in us, frames, sample rate] as `blocks` (see `receive`).
-export async function playThroughBrowser(bin, signal, { kbps, frameMs, leadMs, bufferMs = 500, mode = 'plain', loss = null, link = null, relay: makeRelay = null, cleanRelay = false, packetsFile = null, videoKbps = 0, ceilingBps = 0, stillMs = 0, tailMs = 0, recorder = 'tap', onSample = null }) {
+export async function playThroughBrowser(bin, signal, { kbps, frameMs, leadMs, bufferMs = 500, mode = 'plain', loss = null, link = null, relay: makeRelay = null, cleanRelay = false, packetsFile = null, videoKbps = 0, ceilingBps = 0, stillMs = 0, source = null, leadFrameMs = 10, tailMs = 0, recorder = 'tap', onSample = null }) {
   const dir = await mkdtemp(join(tmpdir(), 'ws-audio-'));
   const file = join(dir, 'signal.f32');
   await writeFile(file, Buffer.from(signal.buffer, signal.byteOffset, signal.byteLength));
   const port = await freePort();
   const root = fileURLToPath(new URL('./audio-page', import.meta.url));
-  const proc = spawn(bin, [String(port), root, file, String(kbps), String(frameMs), String(leadMs), mode, String(videoKbps), String(ceilingBps), String(stillMs)], {
+  const proc = spawn(bin, [String(port), root, file, String(kbps), String(frameMs), String(leadMs), mode, String(videoKbps), String(ceilingBps), String(stillMs), ...(source ? [source] : [])], {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: packetsFile ? { ...process.env, WS_AUDIO_PACKETS: packetsFile } : process.env,
   });
@@ -323,6 +329,13 @@ export async function playThroughBrowser(bin, signal, { kbps, frameMs, leadMs, b
       await sleep(50);
     }
     throw new Error(`the sender never said ${re}:\n${out.slice(-3000)}`);
+  };
+  // Not for the whole of it if the sender has given up.
+  const playing = async (ms) => {
+    for (const end = performance.now() + ms; performance.now() < end;) {
+      if (proc.exitCode != null || /FAILED/.test(out)) throw new Error(`the sender stopped:\n${out.slice(-3000)}`);
+      await sleep(Math.min(1000, end - performance.now()));
+    }
   };
   let browser;
   let relay;
@@ -340,9 +353,10 @@ export async function playThroughBrowser(bin, signal, { kbps, frameMs, leadMs, b
     const [, code] = await says(/PAIRING_CODE (\d+)/);
     const status = await page.evaluate((code) => window.confirmPair(code), code);
     if (status !== 200) throw new Error(`pairing: ${status}`);
-    if (makeRelay) relay = await makeRelay(port, leadMs / 10);
-    else if (loss) relay = await lossyRelay(port, leadMs / 10, lossPattern(loss.rate, loss.burst, loss.seed), link);
-    else if (cleanRelay || link) relay = await lossyRelay(port, leadMs / 10, () => false, link);
+    const leadPackets = leadMs / leadFrameMs;
+    if (makeRelay) relay = await makeRelay(port, leadPackets);
+    else if (loss) relay = await lossyRelay(port, leadPackets, lossPattern(loss.rate, loss.burst, loss.seed), link);
+    else if (cleanRelay || link) relay = await lossyRelay(port, leadPackets, () => false, link);
     await page.evaluate((relayPort) => window.connect(relayPort), relay?.port ?? null);
     await says(/CONNECTED/);
     // It ignores arguments it does not know, and the run would pass for one with them.
@@ -350,17 +364,22 @@ export async function playThroughBrowser(bin, signal, { kbps, frameMs, leadMs, b
     if (ceilingBps ? ceiling !== String(ceilingBps) : stillMs && !ceiling) {
       throw new Error(`${bin} is too old: it does not take a bandwidth ceiling or a still picture`);
     }
+    if (source && !out.split(/\r?\n/).includes(`SOURCE ${source}`)) {
+      throw new Error(`${bin} is too old: it does not take a source of the sound`);
+    }
     await sleep(500);
     proc.stdin.write('play\n');
-    const started = performance.now();
+    let started = performance.now();
+    // Opening the capture and the player takes a moment.
+    if (source?.startsWith('capture:')) started += Number((await says(/SOUND after_ms=(\d+)/))[1]);
     relay?.start?.(started);
     if (onSample) sampler = setInterval(() => page.evaluate(() => window.stats()).then(onSample, () => {}), 1000);
     const seconds = signal.length / 2 / RATE;
-    await sleep(leadMs + (bufferMs ?? 100));
+    await playing(leadMs + (bufferMs ?? 100));
     const atLead = await page.evaluate(() => window.stats());
     let beforeEnd = null;
     if (tailMs) {
-      await sleep(seconds * 1000 - tailMs - (performance.now() - started));
+      await playing(seconds * 1000 - tailMs - (performance.now() - started));
       beforeEnd = await page.evaluate(() => window.stats());
     }
     const [, packets, largest] = await says(/SENT packets=(\d+) largest=(\d+)/, seconds * 1000 + 20000);

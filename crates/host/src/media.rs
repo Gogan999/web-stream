@@ -121,7 +121,7 @@ const UNSENT_MAX: usize = 16;
 /// A `setVideoConfig` that needs a new pipeline waits until the last one is at least this old.
 const MIN_RESTART_GAP: Duration = Duration::from_secs(1);
 /// The browser asks for a keyframe every 2 s while its video is stalled: this many asks within this
-/// window restart the video.
+/// window, with no frame decoded in between, restart the video (see [`Stalls`]).
 const STALL_ASKS: usize = 3;
 const STALL_WINDOW: Duration = Duration::from_secs(10);
 /// At most this many stall restarts per backoff window.
@@ -262,8 +262,7 @@ pub async fn run(
         transitions: 0,
         sent: Arc::default(),
         keyframe_requests: Arc::default(),
-        browser_asks: Vec::new(),
-        stall_restarts: Vec::new(),
+        stalls: Stalls::default(),
         changed_modes: ChangedModes::default(),
         mode_busy: false,
         last_mode_change: None,
@@ -515,10 +514,7 @@ struct Media {
     sent: Arc<Mutex<SentFrames>>,
     /// Keyframe requests passed to the encoder since the last stats report.
     keyframe_requests: Arc<AtomicU32>,
-    /// When the browser last asked for a keyframe itself.
-    browser_asks: Vec<Instant>,
-    /// When video was last restarted for a stall, to back off.
-    stall_restarts: Vec<Instant>,
+    stalls: Stalls,
     /// Displays whose resolution this session changed, to put back.
     changed_modes: ChangedModes,
     /// A resolution change or restore is running.
@@ -1838,6 +1834,22 @@ impl Media {
         )
     }
 
+    /// Lets both size controllers know if the picture grew from the step `before`, so that either
+    /// one shrinking it again soon counts as a size that didn't hold (see [`crate::bottleneck`]).
+    fn share_step_up(&mut self, before: usize) {
+        if !bottleneck::steps_up_shared() {
+            return;
+        }
+        let after = self.scale_step();
+        bottleneck::share_step_up(
+            Instant::now(),
+            before,
+            after,
+            &mut self.autoscale,
+            &mut self.bottleneck,
+        );
+    }
+
     /// Judges which end limits the stream (see [`crate::bottleneck`]) and shrinks the picture if
     /// the host's encoder or the browser's decoder does.
     fn check_bottleneck(&mut self, s: &TransportStats, sent: &SentFrames) {
@@ -1862,6 +1874,7 @@ impl Media {
             .as_ref()
             .filter(|(_, at)| at.elapsed() < bottleneck::CLIENT_STATS_TTL)
             .map(|(c, _)| c.clone());
+        let before = self.scale_step();
         let out = self.bottleneck.update(
             Instant::now(),
             host,
@@ -1886,6 +1899,7 @@ impl Media {
         }
         if let Some(step) = out.step {
             tracing::info!(step, "bottleneck: encoding at a new size");
+            self.share_step_up(before);
             self.request_rebuild();
         }
     }
@@ -1941,6 +1955,7 @@ impl Media {
             sent_kbps: (sent.bytes * 8 / 1000) as u32,
             dropped: s.trouble.late_frames + s.trouble.lost_frames + s.trouble.send_drops > 0,
         };
+        let before = self.scale_step();
         let c = &self.config;
         let step = self.autoscale.update(
             Instant::now(),
@@ -1973,6 +1988,7 @@ impl Media {
             load.kbps,
             load.sent_kbps
         );
+        self.share_step_up(before);
         self.request_rebuild();
     }
 
@@ -2029,7 +2045,7 @@ impl Media {
                     v.pipeline.request_keyframe();
                 }
                 // A restart now would settle for whichever monitor woke first.
-                if self.waking.is_none() && self.browser_asks_stalled(Instant::now()) {
+                if self.waking.is_none() && self.stalls.asked(Instant::now()) {
                     tracing::warn!("the browser keeps asking for a keyframe; restarting video");
                     ws_diag::diag!("media_event", "stalled_restart");
                     if let Err(e) = self.start_video() {
@@ -2087,9 +2103,12 @@ impl Media {
                         0.0
                     }
                 };
+                let fps = finite(c.fps, 1000.0);
+                let second = self.live.as_ref().is_some_and(|l| l.second.is_some());
+                self.stalls.reported(fps, second);
                 self.client_stats = Some((
                     ClientStats {
-                        fps: finite(c.fps, 1000.0),
+                        fps,
                         decode_ms: c.decode_ms.map(|d| finite(d, 10_000.0)),
                         dropped: c.dropped.min(10_000),
                         freezes: c.freezes.min(10_000),
@@ -2455,28 +2474,6 @@ impl Media {
             .limit(Instant::now(), c.width, c.height, c.min_scale_percent);
         self.set_ceiling();
         self.request_rebuild();
-    }
-
-    /// Records a browser keyframe request; true once it has asked [`STALL_ASKS`] times within
-    /// [`STALL_WINDOW`] with no restart between.
-    fn browser_asks_stalled(&mut self, now: Instant) -> bool {
-        self.browser_asks
-            .retain(|t| now.duration_since(*t) < STALL_WINDOW);
-        self.browser_asks.push(now);
-        if self.browser_asks.len() < STALL_ASKS {
-            return false;
-        }
-        self.browser_asks.clear();
-        self.stall_restarts
-            .retain(|t| now.duration_since(*t) < STALL_BACKOFF);
-        if self.stall_restarts.len() >= STALL_RESTARTS {
-            tracing::warn!(
-                "the browser's video is still stalled after restarts; not restarting again for now"
-            );
-            return false;
-        }
-        self.stall_restarts.push(now);
-        true
     }
 
     /// Rebuilds the pipeline now, or once [`MIN_RESTART_GAP`] after the last rebuild if that was
@@ -3053,6 +3050,56 @@ fn open_caught<T>(open: impl FnOnce() -> ws_capture::Result<T>) -> ws_capture::R
     })
 }
 
+/// The browser's keyframe requests for stalled video, and the restarts they led to.
+///
+/// A restart is for one stall that keyframes don't end. On a lossy link with a long round trip the
+/// browser asks about many short breaks, each of which its keyframe repairs, and restarting healthy
+/// video for them only adds another gap. So asks count together only until the browser reports
+/// decoded frames.
+#[derive(Debug, Default)]
+struct Stalls {
+    /// When the browser asked, in the stall that is still going on.
+    asks: Vec<Instant>,
+    /// When video was last restarted for a stall, to back off.
+    restarts: Vec<Instant>,
+}
+
+impl Stalls {
+    /// Records a browser keyframe request; true once it has asked [`STALL_ASKS`] times within
+    /// [`STALL_WINDOW`] with no restart and no decoded frame between.
+    fn asked(&mut self, now: Instant) -> bool {
+        self.asks.retain(|t| now.duration_since(*t) < STALL_WINDOW);
+        self.asks.push(now);
+        if self.asks.len() < STALL_ASKS {
+            return false;
+        }
+        self.asks.clear();
+        self.restarts
+            .retain(|t| now.duration_since(*t) < STALL_BACKOFF);
+        if self.restarts.len() >= STALL_RESTARTS {
+            tracing::warn!(
+                "the browser's video is still stalled after restarts; not restarting again for now"
+            );
+            return false;
+        }
+        self.restarts.push(now);
+        true
+    }
+
+    /// Takes the browser's once-a-second report of `fps` frames decoded a second: any at all end
+    /// the stall. The browser asks at least a second after its last decoded frame, so a report
+    /// falls between the asks of two separate stalls.
+    ///
+    /// `second` says that a second monitor is streaming too. The report has the figures of only one
+    /// of the two and doesn't say which, so it must not hide that the main one, which the asks are
+    /// about, is stuck.
+    fn reported(&mut self, fps: f32, second: bool) {
+        if fps > 0.0 && !second {
+            self.asks.clear();
+        }
+    }
+}
+
 /// Joins whatever threads `value` owns without stalling other tasks on this worker.
 fn drop_blocking<T>(value: T) {
     block_in_place(|| drop(value));
@@ -3147,6 +3194,42 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn only_asks_with_no_decoded_frame_between_restart_the_video() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+
+        // One stall: the third ask restarts the video.
+        let mut s = Stalls::default();
+        for (ms, restart) in [(0, false), (2000, false), (4000, true)] {
+            s.reported(0.0, false);
+            assert_eq!(s.asked(at(ms)), restart, "{ms}");
+        }
+
+        // 3% loss and 200 ms of round trip: a break every 2.7 s, each ended by its keyframe.
+        let mut s = Stalls::default();
+        for i in 0..100 {
+            assert!(!s.asked(at(i * 2700)), "ask {i}");
+            s.reported(20.0, false);
+        }
+
+        // A still desktop decodes just under one frame a second.
+        s.asked(at(300_000));
+        s.asked(at(302_000));
+        s.reported(0.98, false);
+        assert!(!s.asked(at(304_000)));
+    }
+
+    #[test]
+    fn a_report_that_may_be_the_second_monitors_does_not_hide_a_stall() {
+        let start = Instant::now();
+        let mut s = Stalls::default();
+        for (secs, restart) in [(0, false), (2, false), (4, true)] {
+            s.reported(60.0, true);
+            assert_eq!(s.asked(start + Duration::from_secs(secs)), restart);
+        }
+    }
 
     #[test]
     fn a_frame_held_by_the_pacer_does_not_count_against_the_encoder() {

@@ -16,7 +16,7 @@ import { Files, Uploads, formatSize } from './files.js';
 import { applyCapabilities, parseCapabilities } from './capabilities.js';
 import { DiagLog, diagEnabled } from './diag.js';
 import { ZoomView } from './zoom.js';
-import { StallWatchdog, POLL_MS } from './watchdog.js';
+import { StallWatchdog, POLL_MS, watchdogOptions } from './watchdog.js';
 import { ClientReporter } from './telemetry.js';
 import { detectDecoders } from './decoders.js';
 import { stageView, phaseOf, UNSURE } from './connection.js';
@@ -272,7 +272,7 @@ async function connect(next = target) {
     keepAwake();
     files.clear();
     uploads.clear();
-    if (diag && session.pc) diag.start(session.pc, ui.video);
+    if (diag && session.pc) diag.start(session.pc, ui.video, () => input?.heldMotion());
     session.sendControl({ type: 'listDisplays' });
     if (host) {
       host.decodersSent = null;
@@ -1033,7 +1033,7 @@ function toggleStats() {
 
 // A stream that arrives but never decodes is rescued by asking the host for a keyframe, and the
 // host restarts its video if that repeats.
-const stallWatchdog = new StallWatchdog();
+const stallWatchdog = new StallWatchdog(watchdogOptions(params));
 let stallPolling = null;
 setInterval(async () => {
   const pc = session?.pc;
@@ -1048,7 +1048,10 @@ setInterval(async () => {
   try {
     const video = [...(await receiver.getStats()).values()].find((s) => s.type === 'inbound-rtp');
     if (pc !== session?.pc) return;
-    if (stallWatchdog.update(video, performance.now(), document.hidden)) session?.sendControl({ type: 'requestKeyframe' });
+    if (stallWatchdog.update(video, performance.now(), document.hidden)) {
+      diag?.add('stall_ask', {});
+      session?.sendControl({ type: 'requestKeyframe' });
+    }
   } catch {
     // a closing connection
   } finally {

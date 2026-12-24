@@ -52,7 +52,7 @@ connect, reproduce, then Settings > Save diag log.
 | `parked` | Capture kept from a dropped connection stopped by itself and was dropped (`why=stopped`), so the next connection opens its own |
 | `media_slow_event` | The media task took over 5 ms on one event, holding up those behind it |
 | `send_drop` | The socket refused a packet |
-| `g50_switch` | A measurement switch was read: `name=WS_G50_TTFF old=` whether it restores the old start order (logged either way), `name=WS_G50_PARK old=` whether a parked capture keeps encoding (logged either way, the first time a connection's video is parked), `name=WS_G50_RESAMPLE old=` whether audio that Windows won't convert to 48 kHz is resampled by linear interpolation as before instead of the windowed-sinc filter (logged either way, the first time something needs resampling), `name=WS_G50_PROBE old=` whether bandwidth probes are sized from the bitrate ceiling all session, as before, rather than from the estimate once the start-up probes are done (logged either way, when the first session starts), or `name=WS_G50_START_KBPS kbps=` the start bandwidth estimate it sets for a connection with no kept one (100 to 50000; logged only when it applies, and anything else is ignored with a warning) |
+| `g50_switch` | A measurement switch was read: `name=WS_G50_TTFF old=` whether it restores the old start order (logged either way), `name=WS_G50_PARK old=` whether a parked capture keeps encoding (logged either way, the first time a connection's video is parked), `name=WS_G50_RESAMPLE old=` whether audio that Windows won't convert to 48 kHz is resampled by linear interpolation as before instead of the windowed-sinc filter (logged either way, the first time something needs resampling), `name=WS_G50_PROBE old=` whether bandwidth probes are sized from the bitrate ceiling all session, as before, rather than from the estimate once the start-up probes are done (logged either way, when the first session starts), `name=WS_G50_FLAP old=` whether the two controllers of the picture size (bitrate, and encoder or decoder) go back to knowing only their own steps up when they judge that a size didn't hold (logged either way, the first time either changes the size), or `name=WS_G50_START_KBPS kbps=` the start bandwidth estimate it sets for a connection with no kept one (100 to 50000; logged only when it applies, and anything else is ignored with a warning) |
 | `red_gate` | Once per process, the first time a session starts: the audio redundancy (RED) gate in use. `settling_audio` (`false` via `WS_G50_RED=old`: audio loss while the session settles no longer turns RED on, and stats reports without a loss figure change nothing), `on_loss` the loss fraction a report needs to count (`WS_G50_RED_ON_LOSS`, 0 to 1), `on_run` how many such reports in a row turn it on (`WS_G50_RED_ON_RUN`, at least 1), `settling` how many first reports the mixed loss does not count for (`WS_G50_RED_SETTLING`, at least 1), `clear` how many reports in a row without any loss, after settling and with at least 100 packets sent, turn off what audio loss while settling turned on (`WS_G50_RED_CLEAR`, at least 1; 30 or more leaves it to the usual quiet spell). A switch value that does not parse or is out of range is ignored with a warning and the shipped one kept |
 | `audio_egress` | An audio stats event from str0m: `nacks`, `packets`, `bytes` sent, `loss` the per-stream fraction, `rtt_ms`, `lost` the browser's cumulative count of audio packets lost from its latest RTCP receiver report (`None` before the first), `max_seq` that report's highest sequence number (it moves when a new report lands, so the gap between moves is the browser's report interval), `report` the stats reports counted so far (below `settling` the session is settling) |
 | `audio_latency` | At most once a second while game audio is sent: `n` packets since the last line, and `p50_ms`, `p95_ms`, `max_ms` of the time from capturing a packet's first sample to handing the packet on. The time of capture is worked out when the buffer is read, from all that was waiting in Windows' buffer then, and not taken from WASAPI's own time, which for loopback is when the sample will be heard, some 20 to 40 ms ahead. So the figure includes the packet's own length (10 or 20 ms), the wait in the buffer, and the filter delay if the sound is resampled, but a capture thread that wakes up late is not seen until the next buffer has arrived. Not the same as the packet's `capture_time`, which counts samples and may be some 20 ms ahead, or behind. `to=rtp`: handed to the WebRTC stack. `to=pipe`: the service, where the media process writes the line and hands packets to the network process; the pipe and that process's queue come on top. Packets of digital silence don't count |
@@ -68,7 +68,23 @@ frames, drops, keyframes decoded, freezes, NACK/PLI counts, loss), `audio` (the
 same for sound: gaps filled, packets discarded and lost, stretching, buffer
 time), `decoder` (on change; a switch to a software decoder is a clue),
 `frame_gap` (no new frame shown for over 50 ms), `pair` (RTT), `host_stats` (the
-host's once-a-second `videoStats`).
+host's once-a-second `videoStats`), `stall_ask` (the page asked the host for a
+keyframe because video arrives and nothing decodes), `input_held` (below).
+
+`input_held` counts how often input motion had to wait in the page because
+more than 1024 bytes were still queued on the motion channel: `holds` waits
+since the connection's input started, `heldMs` their total and `maxMs` the
+longest, for `mouse` (mouse and touch motion) and `pads` (gamepad sticks and
+triggers) apart. It is logged once at the start, then whenever it changes (at
+most every 250 ms), so the last line has the totals. A wait ends when the page
+next tries to send, on the next mouse event or screen refresh, so it reads up
+to a frame long; gamepads are tried every 4 ms.
+
+One measurement switch is in the page's address, not the host's environment:
+`?WS_G50_WATCHDOG=old` (with `?diag`: `?diag&WS_G50_WATCHDOG=old`). Normally the
+page asks for a keyframe once packets have been missing, or a complete frame
+has stayed undecoded, for 1.2 s. `old` waits for 1 s of steadily arriving
+frames, or 3.5 s of any bytes, as before.
 
 Line the two up by wall-clock time; the machines' clocks may differ by a
 little, so anchor on a keyframe (`frame idr=true` on the host,

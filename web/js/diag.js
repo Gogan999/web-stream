@@ -43,6 +43,8 @@ export class DiagLog {
     this.decoder = null;
     this.lastFrame = null;
     this.frameHandle = 0;
+    this.heldMotion = null;
+    this.heldLast = '';
   }
 
   add(kind, data) {
@@ -50,10 +52,13 @@ export class DiagLog {
     if (this.lines.length > MAX_LINES) this.lines.splice(0, this.lines.length - MAX_LINES);
   }
 
-  start(pc, video) {
+  // `heldMotion()` gives the input's hold counts (InputCapture.heldMotion), or null without input.
+  start(pc, video, heldMotion = null) {
     this.stop();
+    this.heldMotion = heldMotion;
     this.add('start', { userAgent: navigator.userAgent });
     this.timer = setInterval(async () => {
+      this.addHeldMotion();
       let report;
       try { report = await pc.getStats(); } catch { return; }
       for (const s of report.values()) {
@@ -88,7 +93,21 @@ export class DiagLog {
     }
   }
 
+  // Logs the hold counts when they changed, and once at the start, so that a log without holds says
+  // so.
+  addHeldMotion() {
+    const held = this.heldMotion?.();
+    if (!held) return;
+    const text = JSON.stringify(held);
+    if (text === this.heldLast) return;
+    this.heldLast = text;
+    this.add('input_held', held);
+  }
+
   stop() {
+    this.addHeldMotion();
+    this.heldMotion = null;
+    this.heldLast = '';
     clearInterval(this.timer);
     this.timer = 0;
     if (this.frameHandle) this.video?.cancelVideoFrameCallback(this.frameHandle);

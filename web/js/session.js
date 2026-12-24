@@ -243,6 +243,13 @@ export class Session extends EventTarget {
     return label !== CHANNELS.INPUT_RT || ch.bufferedAmount <= INPUT_RT_MAX_BUFFERED;
   }
 
+  // True when motion has to wait because too much of it is still queued, and not because there is no
+  // open channel.
+  motionFull() {
+    const ch = this.channels[CHANNELS.INPUT_RT];
+    return ch?.readyState === 'open' && ch.bufferedAmount > INPUT_RT_MAX_BUFFERED;
+  }
+
   sendInput(label, buf) {
     if (!this.canSend(label)) return false;
     this.channels[label].send(buf);

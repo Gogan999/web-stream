@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { videoPoint, wheelToDelta, InputCapture } from '../../js/input.js';
+import { videoPoint, wheelToDelta, HoldCounter, InputCapture } from '../../js/input.js';
+import { Session, CHANNELS, INPUT_RT_MAX_BUFFERED } from '../../js/session.js';
 
 test('videoPoint maps through letterboxing', () => {
   // 16:9 video in a 1000x1000 box: picture is 1000x562.5, top bar 218.75.
@@ -75,4 +76,50 @@ test('the auto-repeat of an Esc whose press was not the host\'s stays here', () 
   ic.onKey(esc(false), true);
   ic.onKey(esc(true), true);
   assert.equal(sent.length, 2, 'a held Esc pressed on the stream repeats');
+});
+
+test('holds count each wait once, and one still going on up to now', () => {
+  const h = new HoldCounter();
+  h.note(false, 0);
+  assert.deepEqual(h.totals(5), { holds: 0, heldMs: 0, maxMs: 0 });
+  h.note(true, 10);
+  h.note(true, 20);
+  assert.deepEqual(h.totals(25), { holds: 1, heldMs: 15, maxMs: 15 });
+  h.note(false, 40);
+  h.note(false, 50);
+  h.note(true, 100);
+  h.note(false, 110);
+  assert.deepEqual(h.totals(500), { holds: 2, heldMs: 40, maxMs: 30 });
+});
+
+test('motion is counted as held only while the open channel is over its limit', () => {
+  const session = new Session({ signalUrl: 'ws://host/ws', video: {} });
+  const channel = { readyState: 'open', bufferedAmount: 0, sent: 0, send() { this.sent++; } };
+  const ic = new InputCapture({ session, video: {}, stage: {} });
+  const flush = () => { ic.motion.dx += 1; ic.flushMotion(); };
+  flush();
+  assert.equal(ic.heldMotion().mouse.holds, 0, 'no channel is not a hold');
+  session.channels[CHANNELS.INPUT_RT] = channel;
+  channel.bufferedAmount = INPUT_RT_MAX_BUFFERED;
+  flush();
+  assert.equal(channel.sent, 1, 'at the limit it still goes');
+  channel.bufferedAmount = INPUT_RT_MAX_BUFFERED + 1;
+  flush();
+  flush();
+  assert.equal(channel.sent, 1);
+  assert.equal(ic.heldMotion().mouse.holds, 1);
+  assert.notEqual(ic.mouseHolds.since, null);
+  channel.bufferedAmount = 0;
+  ic.flushMotion();
+  assert.equal(channel.sent, 2);
+  assert.equal(ic.mouseHolds.since, null);
+  assert.equal(ic.heldMotion().mouse.holds, 1);
+  assert.equal(ic.heldMotion().pads.holds, 0);
+  // Motion that adds up to nothing while it waits has nothing left to wait for.
+  channel.bufferedAmount = INPUT_RT_MAX_BUFFERED + 1;
+  flush();
+  assert.equal(ic.heldMotion().mouse.holds, 2);
+  ic.motion.dx -= 1;
+  ic.flushMotion();
+  assert.equal(ic.mouseHolds.since, null);
 });

@@ -278,6 +278,7 @@ mod tests {
             dropped: 0,
             freezes: 0,
             hidden: false,
+            audio: None,
         }
     }
 

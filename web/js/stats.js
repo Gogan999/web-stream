@@ -65,6 +65,52 @@ export function compute(prev, cur) {
   return out;
 }
 
+// The rates a browser's audio receiver works at.
+const AUDIO_RATES = [8000, 16000, 32000, 48000];
+
+// No counter names the rate, but these two totals give it. They are not read at quite the same
+// moment, hence the nearest real rate.
+function audioRate(a) {
+  const hz = a.totalSamplesReceived / a.totalSamplesDuration;
+  return AUDIO_RATES.find((r) => Math.abs(hz - r) < 0.02 * r) ?? 48000;
+}
+
+// How sound played between two snapshots. A counter the browser doesn't have is left out, so that it
+// can't pass for 0. Null if there is nothing to compare.
+export function audioDelta(prev, cur) {
+  const a = cur?.audio;
+  const p = prev?.audio;
+  if (!a || !p || a.id !== p.id || !(cur.t > prev.t)) return null;
+  let restarted = false;
+  const delta = (k) => {
+    if (!Number.isFinite(a[k]) || !Number.isFinite(p[k])) return undefined;
+    if (a[k] < p[k]) restarted = true;
+    return a[k] - p[k];
+  };
+  const rate = audioRate(a);
+  const ms = (k) => {
+    const samples = delta(k);
+    return samples === undefined ? undefined : (samples * 1000) / rate;
+  };
+  const delay = delta('jitterBufferDelay');
+  const emitted = delta('jitterBufferEmittedCount');
+  const out = {
+    intervalMs: cur.t - prev.t,
+    // All the sound made up for missing packets, and how much of it was silence.
+    concealedMs: ms('concealedSamples'),
+    silentMs: ms('silentConcealedSamples'),
+    events: delta('concealmentEvents'),
+    discarded: delta('packetsDiscarded'),
+    // May go down: a late packet is no longer lost.
+    lost: Number.isFinite(a.packetsLost) && Number.isFinite(p.packetsLost) ? Math.max(0, a.packetsLost - p.packetsLost) : undefined,
+    insertedMs: ms('insertedSamplesForDeceleration'),
+    removedMs: ms('removedSamplesForAcceleration'),
+    bufferMs: delay !== undefined && emitted > 0 ? (delay * 1000) / emitted : undefined,
+  };
+  if (restarted) return null;
+  return Object.fromEntries(Object.entries(out).filter(([, v]) => v !== undefined));
+}
+
 // Average time from the last packet of a frame arriving to that frame being shown.
 export class FrameTimer {
   constructor(video) {

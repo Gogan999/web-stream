@@ -161,10 +161,13 @@ The host is always the offerer.
 - **Video** (`sendonly` from the host): H.264 (packetization-mode 1), H.265
   and AV1, with NACK, PLI and transport-cc feedback, plus the `playout-delay`
   header extension set to 0/0 so Chromium renders each frame as soon as it decodes.
-  The browser should also set `receiver.jitterBufferTarget = 0`.
+  The browser should also set `receiver.jitterBufferTarget = 0` for video.
 - **Audio** (`sendrecv`): Opus 48 kHz, game audio from the host and the
   browser microphone back. The offer also lists `audio/red`; a browser that
-  accepts it gets game audio twice while the link loses packets. The web
+  accepts it gets game audio twice while the link loses packets. A session's
+  audio starts with 10 ms of silence, and the browser should set
+  `receiver.jitterBufferTarget = 25`: from a single packet a browser cannot
+  build up a buffer, and the first one to come late would be heard. The web
   client sets this transceiver's direction to `sendrecv` before
   `createAnswer` and adds or removes the mic later with
   `transceiver.sender.replaceTrack(micTrack | null)`, so no new offer is

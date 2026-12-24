@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use str0m::bwe::{Bitrate, BweKind};
 use str0m::change::{SdpAnswer, SdpPendingOffer};
 use str0m::channel::{ChannelConfig, ChannelId, Reliability};
@@ -12,7 +13,7 @@ use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive, TcpType};
 use str0m::rtp::Extension;
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
-use ws_proto::{AudioPacket, EncodedFrame, VideoCodec, channels};
+use ws_proto::{AudioPacket, EncodedFrame, SILENT_OPUS, SILENT_OPUS_MICROS, VideoCodec, channels};
 
 use crate::redundancy::Redundancy;
 use crate::{Error, TransportConfig, TransportEvent, TransportStats};
@@ -72,6 +73,8 @@ pub struct Session {
     video: [Mid; LANES],
     lanes: [LaneState; LANES],
     audio: Mid,
+    /// Game audio has gone out in this session.
+    audio_started: bool,
     redundancy: Redundancy,
     /// The receiver answered with RED.
     red_negotiated: bool,
@@ -109,6 +112,8 @@ impl Session {
         candidates: &[Candidate],
         now: Instant,
     ) -> Result<(Session, String), Error> {
+        // Starts the clock of the timestamps, if nothing has: the first audio needs room before it.
+        let _ = ws_proto::mono_now();
         let rtc_config = RtcConfig::new()
             .set_ice_lite(true)
             .clear_codecs()
@@ -157,6 +162,7 @@ impl Session {
             pending: Some(pending),
             video,
             audio,
+            audio_started: false,
             redundancy: Redundancy::default(),
             red_negotiated: false,
             force_redundancy: None,
@@ -400,10 +406,26 @@ impl Session {
         if !self.connected {
             return false;
         }
+        // A browser starts to play with whatever has arrived. That is one packet of a live stream, and
+        // the next one to be a moment late is heard. It wants more in hand but cannot get there from one
+        // packet of 10 ms, which is too short for it to stretch, until it has run dry once. So it gets
+        // some silence to start with.
+        if !std::mem::replace(&mut self.audio_started, true) {
+            // Only sound from before this session was made would be too early on the clock for it.
+            if let Some(capture_time) = packet.capture_time.checked_sub(SILENT_OPUS_MICROS) {
+                let silence = AudioPacket {
+                    capture_time,
+                    data: Bytes::from_static(&SILENT_OPUS),
+                    ..packet.clone()
+                };
+                self.write_audio(&silence, now);
+            }
+        }
         // Under RED str0m splits a frame one byte sooner; such a frame goes out once. It drops the
         // second copy itself when the two do not fit together.
         // The switch applies when str0m payloads the frame, so this relies on the driver draining
-        // after every write: two frames queued together would both get the later setting.
+        // after every write: two frames queued together would both get the later setting. The silence
+        // above is queued with the frame after it, which is fine, as nothing has been lost yet.
         // The later packets of a DTX run go out once too, which makes str0m forget the packet before
         // them; see [`DtxRun`].
         let repeatable = self.dtx_run.allows_red(packet.data.len());
@@ -427,7 +449,9 @@ impl Session {
         // does not fit RED's 14 bits (over about 341 ms); `tests/audio_dtx.rs` holds both.
         let rtp_time =
             MediaTime::from_micros(packet.capture_time).rebase(Frequency::FORTY_EIGHT_KHZ);
-        let age = Duration::from_micros(ws_proto::mono_now().saturating_sub(packet.capture_time));
+        // str0m sends what is queued in the order of this.
+        let age =
+            Duration::from_micros(ws_proto::mono_micros(now).saturating_sub(packet.capture_time));
         let wallclock = now.checked_sub(age).unwrap_or(now);
         if let Err(e) = writer.write(pt, wallclock, rtp_time, packet.data.to_vec()) {
             tracing::debug!("audio write: {e}");
@@ -602,7 +626,7 @@ impl Session {
                 capture_time: d.time.rebase(Frequency::MICROS).numer(),
                 sample_rate: 48_000,
                 channels: d.params.spec().channels.unwrap_or(2),
-                data: bytes::Bytes::copy_from_slice(&d.data),
+                data: Bytes::copy_from_slice(&d.data),
             }),
             Event::PeerStats(s) => {
                 let bwe = s.bwe_tx.map(|b| b.as_u64());

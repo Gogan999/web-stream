@@ -62,11 +62,55 @@ connect, reproduce, then Settings > Save diag log.
 ## Browser lines
 
 `<unix ms> <page ms> <kind> <json>`: `video` (inbound counters every 250 ms:
-frames, drops, keyframes decoded, freezes, NACK/PLI counts, loss), `decoder`
-(on change; a switch to a software decoder is a clue), `frame_gap` (no new
-frame shown for over 50 ms), `pair` (RTT), `host_stats` (the host's
-once-a-second `videoStats`).
+frames, drops, keyframes decoded, freezes, NACK/PLI counts, loss), `audio` (the
+same for sound: gaps filled, packets discarded and lost, stretching, buffer
+time), `decoder` (on change; a switch to a software decoder is a clue),
+`frame_gap` (no new frame shown for over 50 ms), `pair` (RTT), `host_stats` (the
+host's once-a-second `videoStats`).
 
 Line the two up by wall-clock time; the machines' clocks may differ by a
 little, so anchor on a keyframe (`frame idr=true` on the host,
 `keyFramesDecoded` going up in the browser).
+
+## Sound, in the normal host log
+
+Always on, and the only trace on the PC of a crackle heard on a phone. The
+browser reports its sound counters once a second (the `audio` part of
+`clientStats`), as long as it receives video; the host writes a line when a
+report had a gap filled, a packet discarded, or more than 30 ms stretched and
+squeezed, at most one per 5 s, and one line when the browser disconnects:
+
+```
+sound in the browser: gaps or stretching seconds=2 events=3 concealed_ms=45 silent_ms=0 discarded=4 redundant_s=0 lost=0 inserted_ms=12 removed_ms=6 buffer_ms=58
+sound in the browser: whole session seconds=612 events=5 concealed_ms=80 silent_ms=10 discarded=6 redundant_s=31 lost=1 inserted_ms=140 removed_ms=155 buffer_min_ms=41 buffer_avg_ms=57 buffer_max_ms=96 first_trouble_s=2 last_trouble_s=388
+sound in the browser: it reported no audio counters
+```
+
+- `seconds`: what the figures cover. The first kind counts from the last such
+  line, or from the report before the trouble if all was well since. Far more
+  than 5 means the page slept, for example on a locked phone.
+- `events`, `concealed_ms`: gaps filled with made-up sound, `silent_ms` of it
+  silence.
+- `discarded` with no `lost`: packets came too late or with wrong timestamps.
+  `lost`: the network dropped them; it can read slightly high, as a packet that
+  arrives after all is not taken off again. Neither: the buffer ran empty, or
+  the timestamps jumped ahead. A `buffer_ms` in the hundreds points to the
+  timestamps (about 1000 at 192 kb/s with 10 ms frames before they were fixed),
+  but a small one doesn't rule them out: at 510 kb/s with 20 ms frames it stayed
+  around 50.
+- `redundant_s`: how much of `seconds` had redundant audio, which the host turns
+  on for a lossy link, with the two reports after it. The host then sends
+  packets twice and the browser counts the copies it doesn't need as discarded,
+  so `discarded` leaves that time out: a 0 says nothing if `redundant_s` is as
+  long as `seconds`.
+- `inserted_ms`, `removed_ms`: sound stretched or squeezed to steer the buffer;
+  it can click without any `events`.
+- `first_trouble_s`, `last_trouble_s`: seconds after `browser connected`;
+  missing if there was none. Any other missing figure is one this browser
+  doesn't report, not a 0.
+- `it reported no audio counters`: the page is an older one, game audio is off,
+  no video came, or the session was too short for two readings, a second apart.
+
+No trouble here doesn't prove the sound was clean: faults in the captured sound
+or after the browser's buffer (the speaker, Bluetooth, the iPhone's microphone
+mode) don't show.

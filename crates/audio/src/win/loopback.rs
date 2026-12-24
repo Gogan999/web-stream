@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient,
-    IAudioClient, IMMDevice, WAVEFORMATEX,
+    AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
+    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient, IMMDevice,
+    WAVEFORMATEX,
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
 use ws_proto::AudioPacket;
@@ -21,15 +22,13 @@ use super::{
     mix_format, native_format,
 };
 use crate::convert::{Converter, InputFormat, SAMPLE_RATE, SampleFormat};
-use crate::encode::{FRAME_DURATION, FRAME_SAMPLES, OpusFrameEncoder};
+use crate::encode::OpusFrameEncoder;
+use crate::pace::Pace;
 use crate::{AudioError, LoopbackConfig, Result};
 
-/// 20 ms of engine buffer.
-const BUFFER_HNS: i64 = 200_000;
-/// Silence is sent after this long without packets.
-const SILENCE_AFTER: Duration = Duration::from_millis(30);
-/// At most 100 ms of silence per fill.
-const MAX_SILENCE_FRAMES: usize = 10;
+/// 100 ms of engine buffer. Windows delivers several periods at once when an idle device wakes, and
+/// loses what does not fit. Packets are read as they arrive, so the size adds no delay.
+const BUFFER_HNS: i64 = 1_000_000;
 const DEFAULT_DEVICE_CHECK: Duration = Duration::from_secs(1);
 
 /// Captures what the host is playing and sends it as 10 or 20 ms Opus packets.
@@ -266,8 +265,10 @@ fn capture(
     let mut samples = Vec::with_capacity(SAMPLE_RATE as usize / 50 * 2);
     let mut current_bitrate = tuning.bitrate.load(Ordering::Relaxed);
     let mut current_frame_ms = tuning.frame_ms.load(Ordering::Relaxed);
-    let mut audio_end = Instant::now();
+    let mut pace = Pace::new(Instant::now());
     let mut last_default_check = Instant::now();
+    let mut first_buffer = true;
+    let mut discontinuities = 0u64;
 
     while !stop.load(Ordering::Relaxed) {
         // SAFETY: valid event handle owned by `stream`.
@@ -288,7 +289,7 @@ fn capture(
         loop {
             // SAFETY: COM calls on a started capture client; the buffer is valid for `frames *
             // frame_bytes` bytes until ReleaseBuffer.
-            let (frames, flags, buffer) = unsafe {
+            let (now, queued, frames, flags, buffer) = unsafe {
                 let next = match stream.capture.GetNextPacketSize() {
                     Ok(n) => n,
                     Err(e) if e.code() == AUDCLNT_E_DEVICE_INVALIDATED => return Ok(End::Reopen),
@@ -297,6 +298,14 @@ fn capture(
                 if next == 0 {
                     break;
                 }
+                // Everything still waiting, this packet included. Not the packet's own time from
+                // Windows: that is when it will be heard, some 20 to 40 ms from now.
+                let queued = match stream.client.GetCurrentPadding() {
+                    Ok(n) => n,
+                    Err(e) if e.code() == AUDCLNT_E_DEVICE_INVALIDATED => return Ok(End::Reopen),
+                    Err(e) => return Err(e.into()),
+                };
+                let now = Instant::now();
                 let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
                 stream
                     .capture
@@ -308,8 +317,16 @@ fn capture(
                 } else {
                     std::slice::from_raw_parts(data, frames as usize * frame_bytes)
                 };
-                (frames, flags, bytes)
+                (now, queued.max(frames), frames, flags, bytes)
             };
+            // Windows sets it on a stream's first buffer too, where it means nothing.
+            if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 && !first_buffer {
+                discontinuities += 1;
+                if discontinuities.is_power_of_two() {
+                    debug!(discontinuities, "captured audio has a gap");
+                }
+            }
+            first_buffer = false;
             samples.clear();
             if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
                 stream.converter.push_silence(frames as usize, &mut samples);
@@ -318,30 +335,16 @@ fn capture(
             }
             // SAFETY: releases exactly what GetBuffer returned.
             unsafe { stream.capture.ReleaseBuffer(frames)? };
-            let now = Instant::now();
             let captured_at = now
-                .checked_sub(Duration::from_secs_f64(frames as f64 / rate))
+                .checked_sub(Duration::from_secs_f64(queued as f64 / rate))
                 .unwrap_or(now);
-            encoder.push(&samples, captured_at, &mut *send)?;
-            audio_end = now;
+            pace.push(encoder, &samples, captured_at, now, send)?;
             got_data = true;
         }
 
         let now = Instant::now();
-        if !got_data && now.duration_since(audio_end) >= SILENCE_AFTER {
-            let gap = now.duration_since(audio_end) - FRAME_DURATION;
-            let frames = (gap.as_micros() / FRAME_DURATION.as_micros()) as usize;
-            let capped = frames.min(MAX_SILENCE_FRAMES);
-            if capped > 0 {
-                samples.clear();
-                samples.resize(capped * FRAME_SAMPLES * 2, 0.0);
-                encoder.push(&samples, audio_end, &mut *send)?;
-                audio_end = if capped < frames {
-                    now
-                } else {
-                    audio_end + FRAME_DURATION * capped as u32
-                };
-            }
+        if !got_data {
+            pace.idle(encoder, now, send)?;
         }
 
         if config.device.is_none() && now.duration_since(last_default_check) >= DEFAULT_DEVICE_CHECK

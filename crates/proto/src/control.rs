@@ -1,4 +1,5 @@
-use serde::{Deserialize, Serialize};
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{ByeReason, CursorShape, DecoderSupport, DisplayId, DisplayInfo, VideoConfig};
 
@@ -322,6 +323,50 @@ pub struct ClientStats {
     /// The page is in the background.
     #[serde(default)]
     pub hidden: bool,
+    /// How sound played; `None` from an older page, with no sound to report on, or if any of it
+    /// can't be read.
+    #[serde(default, deserialize_with = "audio_or_none")]
+    pub audio: Option<ClientAudio>,
+}
+
+/// A figure about sound that can't be read must not cost the host the rest of the report, which it
+/// steers the picture by.
+fn audio_or_none<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ClientAudio>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Audio {
+        Good(ClientAudio),
+        Bad(IgnoredAny),
+    }
+    Ok(match Audio::deserialize(d)? {
+        Audio::Good(audio) => Some(audio),
+        Audio::Bad(IgnoredAny) => None,
+    })
+}
+
+/// The browser's sound over the interval, from its audio receiver's counters. `None` is a counter
+/// it doesn't have, which is not the same as 0.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClientAudio {
+    /// What the figures cover: more than a second if the page slept.
+    pub interval_ms: Option<u32>,
+    /// Sound made up for packets that were missing when they were due.
+    pub concealed_ms: Option<u32>,
+    /// Of that, how much was silence.
+    pub silent_ms: Option<u32>,
+    /// Times that happened.
+    pub events: Option<u32>,
+    /// Packets that came but were not played: too late, too early or with the wrong timestamp.
+    pub discarded: Option<u32>,
+    /// Packets that never came.
+    pub lost: Option<u32>,
+    /// Sound stretched to fill the buffer up.
+    pub inserted_ms: Option<u32>,
+    /// Sound squeezed to drain it.
+    pub removed_ms: Option<u32>,
+    /// Average time sound waited in the buffer.
+    pub buffer_ms: Option<u32>,
 }
 
 /// What limits the stream.
@@ -405,6 +450,97 @@ mod tests {
         .unwrap();
         assert_eq!(json["autoCodec"], true);
         assert_eq!(json["config"]["codec"], "av1");
+    }
+
+    #[test]
+    fn client_stats_shape() {
+        // An older page sends no `audio`.
+        let old: ClientControl = serde_json::from_str(
+            r#"{"type":"clientStats","fps":60,"decodeMs":4.5,"dropped":1,"freezes":0,"hidden":false}"#,
+        )
+        .unwrap();
+        let mut stats = ClientStats {
+            fps: 60.0,
+            decode_ms: Some(4.5),
+            dropped: 1,
+            freezes: 0,
+            hidden: false,
+            audio: None,
+        };
+        assert_eq!(old, ClientControl::ClientStats(stats.clone()));
+
+        // A missing counter is not 0, and one this host doesn't know does no harm.
+        let new: ClientControl = serde_json::from_str(
+            r#"{"type":"clientStats","fps":60,"decodeMs":4.5,"dropped":1,"audio":{"intervalMs":1000,"concealedMs":40,"silentMs":10,"events":2,"lost":0,"insertedMs":5,"removedMs":6,"bufferMs":60,"later":1.5},"later":true}"#,
+        )
+        .unwrap();
+        stats.audio = Some(ClientAudio {
+            interval_ms: Some(1000),
+            concealed_ms: Some(40),
+            silent_ms: Some(10),
+            events: Some(2),
+            discarded: None,
+            lost: Some(0),
+            inserted_ms: Some(5),
+            removed_ms: Some(6),
+            buffer_ms: Some(60),
+        });
+        let stats = ClientControl::ClientStats(stats);
+        assert_eq!(new, stats);
+        let json = serde_json::to_string(&stats).unwrap();
+        assert_eq!(serde_json::from_str::<ClientControl>(&json).unwrap(), stats);
+    }
+
+    #[test]
+    fn bad_audio_figures_leave_the_rest_of_the_stats() {
+        for audio in [
+            r#"{"events":2,"bufferMs":1.5}"#,
+            r#"{"events":2,"bufferMs":-1}"#,
+            r#"{"events":2,"bufferMs":4294967296}"#,
+            r#"{"events":2,"bufferMs":"60"}"#,
+            r#"{"events":2,"bufferMs":{}}"#,
+            r#""none""#,
+            "7",
+            "null",
+        ] {
+            let json = format!(
+                r#"{{"type":"clientStats","fps":60,"decodeMs":4.5,"audio":{audio},"dropped":1}}"#
+            );
+            let msg: ClientControl = serde_json::from_str(&json).expect(audio);
+            assert_eq!(
+                msg,
+                ClientControl::ClientStats(ClientStats {
+                    fps: 60.0,
+                    decode_ms: Some(4.5),
+                    dropped: 1,
+                    freezes: 0,
+                    hidden: false,
+                    audio: None,
+                }),
+                "{audio}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_older_host_reads_stats_with_audio() {
+        // `ClientStats` as it was before `audio`.
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "camelCase")]
+        enum Old {
+            ClientStats(OldStats),
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct OldStats {
+            fps: f32,
+            decode_ms: Option<f32>,
+        }
+        let Old::ClientStats(s) = serde_json::from_str(
+            r#"{"type":"clientStats","fps":60,"decodeMs":4.5,"audio":{"events":2}}"#,
+        )
+        .unwrap();
+        assert_eq!((s.fps, s.decode_ms), (60.0, Some(4.5)));
     }
 
     #[test]

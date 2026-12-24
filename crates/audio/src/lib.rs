@@ -4,6 +4,9 @@
 pub mod convert;
 pub mod encode;
 pub mod mic;
+// Only the Windows capture uses it; its tests run everywhere.
+#[cfg(any(windows, test))]
+mod pace;
 pub mod synthetic;
 
 #[cfg(target_os = "linux")]

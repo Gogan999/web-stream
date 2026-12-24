@@ -95,6 +95,40 @@ impl Encoded {
     }
 }
 
+/// Decodes a sender's packet dump, `[u64 capture_time us][u32 len][Opus packet]` each, to
+/// interleaved samples. What Opus DTX left out is silence.
+pub fn decode_dump(mut dump: &[u8]) -> Result<Vec<f32>, Error> {
+    /// The longest frame Opus has, 120 ms.
+    const MAX_FRAME: usize = 5_760;
+    /// As in encode.rs: a packet this short stands for silence, and more of it may follow unsent.
+    const DTX_PACKET_MAX: usize = 2;
+    /// Opus sends a full packet at least every 400 ms.
+    const DTX_MAX: u64 = 19_200;
+    let mut decoder = Decoder::new(48_000, Channels::Stereo)?;
+    let mut frame = vec![0f32; MAX_FRAME * CHANNELS];
+    let mut out = vec![];
+    // Where a DTX packet ends, in microseconds.
+    let mut dtx_until = None;
+    while !dump.is_empty() {
+        let (head, rest) = dump.split_at_checked(12).ok_or("packet dump cut short")?;
+        let at = u64::from_le_bytes(head[..8].try_into()?);
+        let len = u32::from_le_bytes(head[8..].try_into()?) as usize;
+        let (packet, rest) = rest.split_at_checked(len).ok_or("packet dump cut short")?;
+        let samples = decoder.decode_float(packet, &mut frame, false)?;
+        if let Some(until) = dtx_until {
+            let left_out = (at.saturating_sub(until) * 48 + 500) / 1000;
+            if left_out > DTX_MAX {
+                return Err(format!("{left_out} samples missing after a DTX packet").into());
+            }
+            out.resize(out.len() + left_out as usize * CHANNELS, 0.0);
+        }
+        dtx_until = (len <= DTX_PACKET_MAX).then_some(at + samples as u64 * 1000 / 48);
+        out.extend_from_slice(&frame[..samples * CHANNELS]);
+        dump = rest;
+    }
+    Ok(out)
+}
+
 pub fn encode(samples: &[f32], config: Config) -> Result<Encoded, Error> {
     let mut encoder = OpusFrameEncoder::with_application(config.bitrate, config.application)?;
     encoder.set_frame_ms(config.frame_ms)?;

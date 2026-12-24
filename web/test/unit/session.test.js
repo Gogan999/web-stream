@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Session, endOnPageClose, withStereoOpus, minimizePlayout } from '../../js/session.js';
+import { AUDIO_BUFFER_MS, Session, endOnPageClose, setPlayoutBuffer, withStereoOpus } from '../../js/session.js';
 
 const answer = [
   'v=0', 'm=audio 9 UDP/TLS/RTP/SAVPF 111 63', 'a=rtpmap:111 opus/48000/2',
@@ -14,13 +14,13 @@ test('answer asks for stereo opus', () => {
   assert.equal(withStereoOpus(out), out);
 });
 
-test('only video gets the zero jitter buffer', () => {
+test('video plays at once and audio keeps a little in hand', () => {
   const video = { track: { kind: 'video' } };
   const audio = { track: { kind: 'audio' } };
-  minimizePlayout(video);
-  minimizePlayout(audio);
+  setPlayoutBuffer(video);
+  setPlayoutBuffer(audio);
   assert.equal(video.jitterBufferTarget, 0);
-  assert.equal(audio.jitterBufferTarget, undefined);
+  assert.equal(audio.jitterBufferTarget, AUDIO_BUFFER_MS);
 });
 
 // A page with one live session: what happened to it, in order.

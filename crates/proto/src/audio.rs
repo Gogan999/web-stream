@@ -11,6 +11,10 @@ pub enum AudioDirection {
     Capture,
 }
 
+/// 10 ms of silence as a stereo Opus packet.
+pub const SILENT_OPUS: [u8; 3] = [0xf4, 0xff, 0xfe];
+pub const SILENT_OPUS_MICROS: u64 = 10_000;
+
 /// One Opus packet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioPacket {

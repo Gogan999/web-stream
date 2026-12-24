@@ -15,10 +15,12 @@ use ws_transport::{Transport, TransportConfig};
 /// The payload types str0m gives Opus and its RED wrapper.
 const OPUS: u8 = 111;
 const RED: u8 = 63;
+/// Packets of silence ahead of a session's first audio.
+const SILENT: usize = 1;
 
 /// Sends one frame of each size, with redundancy overridden as given, to a peer that does or does
 /// not accept RED. Returns the audio datagrams it got as (payload type, length), and the frame
-/// sizes it decoded.
+/// sizes it decoded, without the silence a session starts with.
 async fn run(peer_red: bool, frames: &[(Option<bool>, usize)]) -> (Vec<(u8, usize)>, Vec<usize>) {
     let (transport, _events) = Transport::start(TransportConfig {
         ips: vec![[127, 0, 0, 1].into()],
@@ -53,7 +55,7 @@ async fn run(peer_red: bool, frames: &[(Option<bool>, usize)]) -> (Vec<(u8, usiz
     let mut sent = 0;
     let mut next_send = Instant::now();
     let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline && received.len() < frames.len() {
+    while Instant::now() < deadline && received.len() < SILENT + frames.len() {
         let timeout = loop {
             match rtc.poll_output().unwrap() {
                 Output::Timeout(t) => break t,
@@ -108,7 +110,8 @@ async fn run(peer_red: bool, frames: &[(Option<bool>, usize)]) -> (Vec<(u8, usiz
         rtc.handle_input(input).unwrap();
     }
     assert!(connected, "the peer never connected");
-    (datagrams, received)
+    assert_eq!(received[..SILENT], [3; SILENT]);
+    (datagrams.split_off(SILENT), received.split_off(SILENT))
 }
 
 /// RTP header, extensions and SRTP tag come to less than this.

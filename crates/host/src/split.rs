@@ -777,9 +777,68 @@ fn event(report: Report, payload: Vec<u8>) -> Option<TransportEvent> {
 pub async fn serve_media(
     opts: ServeOptions,
     link: impl AsyncRead + AsyncWrite + Send + 'static,
-    mut commands: mpsc::Receiver<Command>,
+    commands: mpsc::Receiver<Command>,
     events: mpsc::UnboundedSender<Event>,
 ) -> anyhow::Result<()> {
+    let host_events = events.clone();
+    bridge_media(link, commands, events, |m| {
+        media::run(
+            m.transport,
+            m.events,
+            opts.media,
+            m.signaled,
+            m.files,
+            host_events,
+            m.stop,
+        )
+    })
+    .await
+}
+
+/// [`serve_media`] with `source` sending on the transport in place of capture, for measuring the
+/// bridge itself (`examples/split-audio.rs`). Nothing is captured or injected.
+#[doc(hidden)]
+pub async fn serve_source<F>(
+    link: impl AsyncRead + AsyncWrite + Send + 'static,
+    commands: mpsc::Receiver<Command>,
+    events: mpsc::UnboundedSender<Event>,
+    source: impl FnOnce(Transport, ws_transport::Events) -> F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    bridge_media(link, commands, events, |m| {
+        let source = source(m.transport, m.events);
+        async move {
+            tokio::select! {
+                () = source => {}
+                _ = m.stop => {}
+            }
+        }
+    })
+    .await
+}
+
+/// What the media side of the bridge runs with.
+struct MediaEnds {
+    transport: Transport,
+    events: ws_transport::Events,
+    signaled: media::Signaled,
+    files: mpsc::Receiver<FileCommand>,
+    stop: oneshot::Receiver<()>,
+}
+
+/// The media side of the bridge: passes on what `run` asks of its transport, and what the network
+/// process reports.
+async fn bridge_media<F>(
+    link: impl AsyncRead + AsyncWrite + Send + 'static,
+    mut commands: mpsc::Receiver<Command>,
+    events: mpsc::UnboundedSender<Event>,
+    run: impl FnOnce(MediaEnds) -> F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let (read, write) = tokio::io::split(link);
     let mut incoming = spawn_reader::<Down>(read, MAX_DOWN);
     let (out, writer) = spawn_writer(write);
@@ -792,15 +851,13 @@ pub async fn serve_media(
     let (peers_tx, peers) = watch::channel(media::Peer::default());
     let (media_stop, media_stop_rx) = oneshot::channel();
     let (files, files_rx) = mpsc::channel(8);
-    let media_task = tokio::spawn(media::run(
-        transport.clone(),
-        transport_events,
-        opts.media.clone(),
-        media::Signaled { codecs, peers },
-        files_rx,
-        events.clone(),
-        media_stop_rx,
-    ));
+    let media_task = tokio::spawn(run(MediaEnds {
+        transport: transport.clone(),
+        events: transport_events,
+        signaled: media::Signaled { codecs, peers },
+        files: files_rx,
+        stop: media_stop_rx,
+    }));
 
     let mut next_id = 0u64;
     let mut replies = std::collections::HashMap::new();
@@ -1014,6 +1071,22 @@ mod tests {
         assert_eq!(clock.local(1_000, 1_000, 501_000), 501_000);
         assert_eq!(clock.local(11_000, 11_000, 411_100), 411_100);
         assert_eq!(clock.local(21_000, 21_000, 421_900), 421_100);
+    }
+
+    #[test]
+    fn audio_steps_by_whole_frames_on_the_rtp_clock() {
+        // As the transport turns microseconds into 48 kHz.
+        let rtp = |us: u64| us * 48 / 1000;
+        for frame_us in [2_500, 5_000, 10_000, 20_000] {
+            for start in 0..125 {
+                let mut clock = SampleClock::default();
+                let times: Vec<_> = (0..50)
+                    .map(|i| start + i * frame_us)
+                    .map(|t| rtp(clock.local(t, t, t + 7_000_000 + 60 + t % 977)))
+                    .collect();
+                assert!(times.windows(2).all(|w| w[1] - w[0] == rtp(frame_us)));
+            }
+        }
     }
 
     #[test]

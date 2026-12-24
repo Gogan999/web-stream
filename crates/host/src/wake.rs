@@ -133,7 +133,7 @@ pub struct Wake {
     last_nudge: Instant,
     /// The monitors were known to be off or dimmed when nudged.
     asleep: bool,
-    /// The display list and since when it has been like this.
+    /// The display list and since when it has been like this with the monitors not known to be off.
     seen: Option<(Vec<DisplayInfo>, Instant)>,
 }
 
@@ -167,7 +167,13 @@ impl Wake {
         displays: &[DisplayInfo],
         wanted: &[Option<DisplayId>],
     ) -> Step {
+        let off = is_off(state);
+        // A list from before the monitors are on says nothing about which of them will be back.
         let since = match &self.seen {
+            _ if off => {
+                self.seen = None;
+                now
+            }
             Some((seen, since)) if seen.as_slice() == displays => *since,
             _ => {
                 self.seen = Some((displays.to_vec(), now));
@@ -175,7 +181,6 @@ impl Wake {
             }
         };
         let elapsed = now.saturating_duration_since(self.started);
-        let off = is_off(state);
         let listed = listed(displays, wanted);
         // After a nudge the first monitor back is not necessarily the one to stream.
         let settled = self.nudges == 0
@@ -327,6 +332,40 @@ mod tests {
         assert_eq!(
             wake.step(ms(3250), Some(On), &both, &NONE),
             Step::Done(Some(Report::Woke(Duration::from_millis(3250))))
+        );
+    }
+
+    #[test]
+    fn with_no_display_chosen_the_list_settles_only_once_the_monitors_are_on() {
+        for state in [Off, Dimmed] {
+            let t = Instant::now();
+            let ms = |ms| t + Duration::from_millis(ms);
+            let one = [display(2)];
+            let mut wake = woken(t, Some(state));
+            assert_eq!(wake.step(ms(250), Some(state), &one, &NONE), WAIT);
+            assert_eq!(wake.step(ms(1500), Some(state), &one, &NONE), WAIT);
+            assert_eq!(wake.step(ms(1750), Some(On), &one, &NONE), WAIT);
+            assert_eq!(wake.step(ms(2500), Some(On), &one, &NONE), WAIT);
+            assert_eq!(
+                wake.step(ms(2750), Some(On), &one, &NONE),
+                Step::Done(Some(Report::Woke(Duration::from_millis(2750))))
+            );
+            // A slow step in between doesn't count as time with the monitors on.
+            let mut wake = woken(t, Some(state));
+            assert_eq!(wake.step(ms(250), Some(state), &one, &NONE), WAIT);
+            assert_eq!(wake.step(ms(3000), Some(On), &one, &NONE), WAIT);
+        }
+    }
+
+    #[test]
+    fn with_no_display_chosen_an_unknown_state_settles_too() {
+        let t = Instant::now();
+        let ms = |ms| t + Duration::from_millis(ms);
+        let mut wake = woken(t, None);
+        assert_eq!(wake.step(ms(250), None, &[display(1)], &NONE), WAIT);
+        assert_eq!(
+            wake.step(ms(1250), None, &[display(1)], &NONE),
+            Step::Done(None)
         );
     }
 

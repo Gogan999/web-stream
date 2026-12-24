@@ -1,5 +1,6 @@
 //! The largest frame the audio encoder makes reaches a peer as one RTP packet: Opus has no
-//! fragmentation, so a browser cannot put a split one back together.
+//! fragmentation, so a browser cannot put a split one back together. And each session's audio starts
+//! with a packet of silence.
 
 use std::time::{Duration, Instant};
 
@@ -9,7 +10,7 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, Input, Output, Rtc, RtcConfig};
 use tokio::net::UdpSocket;
 use ws_audio::encode::{DATAGRAM_MTU, MAX_PACKET_BYTES};
-use ws_proto::{AudioDirection, AudioPacket};
+use ws_proto::{AudioDirection, AudioPacket, SILENT_OPUS};
 use ws_transport::{Transport, TransportConfig};
 
 /// The payload type str0m gives Opus.
@@ -31,6 +32,13 @@ async fn a_maximum_size_audio_frame_is_one_packet() {
     })
     .await
     .unwrap();
+    // The second session is a browser that connects again.
+    for _ in 0..2 {
+        a_session(&transport).await;
+    }
+}
+
+async fn a_session(transport: &Transport) {
     let offer = transport.offer().await.unwrap();
     let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let local = sock.local_addr().unwrap();
@@ -49,12 +57,13 @@ async fn a_maximum_size_audio_frame_is_one_packet() {
     let sizes = [MAX_PACKET_BYTES, MAX_PACKET_BYTES + 1];
     let mut buf = vec![0u8; 2048];
     let mut received = Vec::new();
+    let mut times = Vec::new();
     let mut datagrams = Vec::new();
     let mut connected = false;
     let mut sent = 0;
     let mut next_send = Instant::now();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline && received.len() < 3 {
+    while Instant::now() < deadline && received.len() < 4 {
         let timeout = loop {
             match rtc.poll_output().unwrap() {
                 Output::Timeout(t) => break t,
@@ -65,7 +74,10 @@ async fn a_maximum_size_audio_frame_is_one_packet() {
                     connected = true;
                     next_send = Instant::now() + Duration::from_millis(100);
                 }
-                Output::Event(Event::MediaData(d)) => received.push(d.data.len()),
+                Output::Event(Event::MediaData(d)) => {
+                    received.push(d.data.to_vec());
+                    times.push(d.time.numer());
+                }
                 Output::Event(_) => {}
             }
         };
@@ -106,12 +118,16 @@ async fn a_maximum_size_audio_frame_is_one_packet() {
     }
 
     assert!(connected, "the peer never connected");
-    assert_eq!(received, [MAX_PACKET_BYTES, MAX_PACKET_BYTES, 1]);
-    let overhead = datagrams[0] - MAX_PACKET_BYTES;
+    // For the browser's buffer, 10 ms ahead of the first frame.
+    assert_eq!(received[0], SILENT_OPUS);
+    assert_eq!(times[1] - times[0], 480);
+    let sizes: Vec<_> = received[1..].iter().map(Vec::len).collect();
+    assert_eq!(sizes, [MAX_PACKET_BYTES, MAX_PACKET_BYTES, 1]);
+    let overhead = datagrams[1] - MAX_PACKET_BYTES;
     println!(
         "datagram {} bytes: {overhead} of RTP header, extensions and SRTP tag",
-        datagrams[0]
+        datagrams[1]
     );
     // Headers come on top of the payload limit; the datagram must still be far inside 1280.
-    assert!(datagrams[0] <= 1232, "{} bytes", datagrams[0]);
+    assert!(datagrams[1] <= 1232, "{} bytes", datagrams[1]);
 }

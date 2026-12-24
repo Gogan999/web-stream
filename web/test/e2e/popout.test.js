@@ -90,6 +90,8 @@ test('pop out turns the second monitor on', { timeout: 60000 }, async (t) => {
     return window.__pcs.length;
   });
   await client.waitForFunction((n) => window.__pcs.length > n && document.getElementById('status').dataset.state === 'connected', peers, { timeout: 15000 });
+  // The new connection keeps some audio in hand as the first one does.
+  assert.equal(await client.evaluate(() => window.__pcs.at(-1).getReceivers().find((r) => r.track.kind === 'audio').jitterBufferTarget), 25);
   await kept.waitForFunction(() => {
     const video = document.querySelector('video');
     return video.srcObject?.getVideoTracks()[0]?.readyState === 'live' && video.videoWidth === 1920;

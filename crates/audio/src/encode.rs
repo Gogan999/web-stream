@@ -75,8 +75,16 @@ pub const MAX_REDUNDANT_FRAME_BYTES: usize = (MAX_PACKET_BYTES - 5) / 2;
 /// Frame lengths the encoder accepts, in milliseconds.
 pub const FRAME_MS: [u32; 2] = [10, 20];
 /// Packet timestamps follow the sample count; they jump forward to the wall clock only when it gets
-/// this far ahead, never back.
+/// this far ahead at once, never back.
 const RESYNC_MICROS: u64 = 80_000;
+/// A sound card slower than the PC's clock also leaves the wall clock ahead, a little more with every
+/// packet. That is no gap: the receiver plays at its own pace anyway, a jump would be heard, and
+/// silence sent to make up for it would only wait in the receiver's buffer. So it stays, for good. One
+/// microsecond in this many counts as that, 2000 ppm; cards are within about 100.
+const DRIFT_ONE_IN: u64 = 500;
+/// Less than this is not taken for drift: silence is made up in whole frames, to the nearest. So what
+/// a slow card loses between two pauses, if less, is still made up in the pause, a frame at a time.
+const DRIFT_FROM_MICROS: u64 = 5_000;
 /// libopus answers a frame it leaves out under DTX with a packet this long or shorter (the TOC
 /// byte); per the Opus API docs such a packet need not be sent.
 const DTX_PACKET_MAX: usize = 2;
@@ -130,6 +138,10 @@ pub struct OpusFrameEncoder {
     next_sequence: u64,
     /// Capture time of the first sample of the next packet, when known.
     next_capture: Option<MicrosMono>,
+    /// How much of the wall clock's lead over `next_capture` built up slowly, in microseconds. It never
+    /// falls: if the lead does, more was sent than time went by, and the next silence is to be shorter.
+    /// Packets read late add a little to it over many pauses, which has the effect of a slower card.
+    drift: u64,
     /// Set while packets go out twice; see [`Self::follow_redundancy`].
     redundant: Arc<AtomicBool>,
     /// libopus fits every frame into the buffer it is given, so this caps the bitrate (at about
@@ -178,6 +190,7 @@ impl OpusFrameEncoder {
             pending_start: None,
             next_sequence: 0,
             next_capture: None,
+            drift: 0,
             redundant: Arc::default(),
             packet: [0; MAX_PACKET_BYTES],
             dtx,
@@ -217,14 +230,37 @@ impl OpusFrameEncoder {
     }
 
     /// Where a packet starting at wall-clock `wall` sits on the sample clock: right after the
-    /// previous packet, unless that has drifted too far.
+    /// previous packet, unless sound went missing before it.
     fn stamp(&mut self, wall: MicrosMono, samples: usize) -> MicrosMono {
+        let length = samples as u64 * 1_000_000 / u64::from(SAMPLE_RATE);
         let at = match self.next_capture {
-            Some(t) if wall <= t + RESYNC_MICROS => t,
-            _ => wall,
+            Some(t) => {
+                let ahead = wall.saturating_sub(t);
+                if ahead > self.drift + RESYNC_MICROS {
+                    // Over what is missing, and no further.
+                    wall - self.drift
+                } else {
+                    let slow = ahead
+                        .saturating_sub(DRIFT_FROM_MICROS)
+                        .min(self.drift + length / DRIFT_ONE_IN);
+                    self.drift = self.drift.max(slow);
+                    t
+                }
+            }
+            None => wall,
         };
-        self.next_capture = Some(at + samples as u64 * 1_000_000 / u64::from(SAMPLE_RATE));
+        self.next_capture = Some(at + length);
         at
+    }
+
+    /// How far the wall clock got ahead of [`Self::clock_end`] slowly, without sound going missing.
+    pub fn drift(&self) -> u64 {
+        self.drift
+    }
+
+    /// For made up silence, which goes out late by design and says nothing about the card.
+    pub fn set_drift(&mut self, micros: u64) {
+        self.drift = micros;
     }
 
     pub fn set_bitrate(&mut self, bitrate: u32) -> Result<(), AudioError> {
@@ -328,6 +364,13 @@ impl OpusFrameEncoder {
         self.pending.len() / CHANNELS
     }
 
+    /// The capture time of the next sample to be pushed, going by the samples so far. `None` before
+    /// the first packet.
+    pub fn clock_end(&self) -> Option<MicrosMono> {
+        let pending = self.pending_samples() as u64 * 1_000_000 / u64::from(SAMPLE_RATE);
+        self.next_capture.map(|t| t + pending)
+    }
+
     pub fn next_sequence(&self) -> u64 {
         self.next_sequence
     }
@@ -387,6 +430,19 @@ mod tests {
             energy += out.iter().map(|s| s * s).sum::<f32>();
         }
         assert!(energy > 100.0, "decoded audio is not silent ({energy})");
+    }
+
+    #[test]
+    fn the_silent_packet_is_10_ms_of_silence() {
+        let mut decoder = opus::Decoder::new(SAMPLE_RATE, Channels::Stereo).unwrap();
+        let mut out = [1f32; 4 * FRAME_SAMPLES * CHANNELS];
+        let n = decoder
+            .decode_float(&ws_proto::SILENT_OPUS, &mut out, false)
+            .unwrap();
+        assert_eq!(n, FRAME_SAMPLES);
+        assert_eq!(n as u64 * 1_000 / 48, ws_proto::SILENT_OPUS_MICROS);
+        let peak = out[..n * CHANNELS].iter().fold(0f32, |p, s| p.max(s.abs()));
+        assert!(peak < 1e-6, "{peak}");
     }
 
     #[test]

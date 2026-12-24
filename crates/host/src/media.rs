@@ -73,8 +73,8 @@ use ws_audio::{LoopbackConfig, MicConfig, MicReceiver};
 use ws_capture::VideoPipeline;
 use ws_input::DisplayRect;
 use ws_proto::{
-    ClientControl, ClientStats, DecoderSupport, DisplayId, DisplayInfo, EncodedFrame, HostControl,
-    UpdateState, VideoCodec, VideoConfig, VideoStats, channels,
+    ClientAudio, ClientControl, ClientStats, DecoderSupport, DisplayId, DisplayInfo, EncodedFrame,
+    HostControl, UpdateState, VideoCodec, VideoConfig, VideoStats, channels,
 };
 use ws_transport::{
     Events, Transport, TransportConfig, TransportEvent, TransportStats, VideoSignal,
@@ -127,6 +127,18 @@ const STALL_WINDOW: Duration = Duration::from_secs(10);
 /// At most this many stall restarts per backoff window.
 const STALL_RESTARTS: usize = 3;
 const STALL_BACKOFF: Duration = Duration::from_secs(60);
+/// Most that one figure about the browser's sound counts for in a report (an hour in ms): the
+/// browser could send anything.
+const AUDIO_FIGURE_MAX: u32 = 3_600_000;
+/// Sound stretched or squeezed by no more than this in a report is the buffer at its normal work:
+/// one step is about 9 ms, and a clean link has two in some seconds. Measured on one PC; still to be
+/// checked on Wi-Fi.
+const AUDIO_STRETCH_MS: u32 = 30;
+/// Reports after redundant audio goes off that can still count its second copies as discarded: the
+/// browser's figures lag.
+const AUDIO_COPIES_LAG: u8 = 2;
+/// At most one line about bad sound in this time: a bad link has some every second.
+const AUDIO_LINE_GAP: Duration = Duration::from_secs(5);
 
 /// Video codecs the browser's answer accepted; `None` until known.
 pub type AcceptedCodecs = watch::Receiver<Option<Vec<VideoCodec>>>;
@@ -552,6 +564,201 @@ impl SentFrames {
     }
 }
 
+/// Sums of the browser's [`ClientAudio`] reports; `None` for a counter it doesn't have.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AudioSums {
+    ms: u64,
+    /// Of `ms`, how much `discarded` leaves out, for audio sent twice.
+    redundant_ms: u64,
+    events: Option<u64>,
+    concealed_ms: Option<u64>,
+    silent_ms: Option<u64>,
+    discarded: Option<u64>,
+    lost: Option<u64>,
+    inserted_ms: Option<u64>,
+    removed_ms: Option<u64>,
+    buffer_min_ms: Option<u32>,
+    buffer_max_ms: Option<u32>,
+    /// Sum and count of the reported buffer times, for the average.
+    buffer: (u64, u64),
+}
+
+impl AudioSums {
+    fn add(&mut self, a: &ClientAudio, redundant: bool) {
+        fn sum(total: &mut Option<u64>, v: Option<u32>) {
+            if let Some(v) = v {
+                *total = Some(total.unwrap_or(0).saturating_add(v.into()));
+            }
+        }
+        let ms = u64::from(a.interval_ms.unwrap_or(0));
+        self.ms = self.ms.saturating_add(ms);
+        if redundant {
+            self.redundant_ms = self.redundant_ms.saturating_add(ms);
+        }
+        sum(&mut self.events, a.events);
+        sum(&mut self.concealed_ms, a.concealed_ms);
+        sum(&mut self.silent_ms, a.silent_ms);
+        sum(&mut self.discarded, a.discarded);
+        sum(&mut self.lost, a.lost);
+        sum(&mut self.inserted_ms, a.inserted_ms);
+        sum(&mut self.removed_ms, a.removed_ms);
+        if let Some(ms) = a.buffer_ms {
+            self.buffer_min_ms = Some(self.buffer_min_ms.map_or(ms, |m| m.min(ms)));
+            self.buffer_max_ms = Some(self.buffer_max_ms.map_or(ms, |m| m.max(ms)));
+            self.buffer.0 = self.buffer.0.saturating_add(ms.into());
+            self.buffer.1 = self.buffer.1.saturating_add(1);
+        }
+    }
+
+    fn seconds(&self) -> u64 {
+        self.ms.saturating_add(500) / 1000
+    }
+
+    fn redundant_seconds(&self) -> u64 {
+        self.redundant_ms.saturating_add(500) / 1000
+    }
+
+    fn buffer_avg_ms(&self) -> Option<u64> {
+        self.buffer.0.checked_div(self.buffer.1)
+    }
+}
+
+/// What the browser says about the sound it played in one connection, for the log: a crackle on a
+/// phone leaves no other trace here.
+struct AudioHealth {
+    started: Instant,
+    total: AudioSums,
+    /// Since the last line. While all is well, only the latest report: a lost packet can be counted
+    /// one report before the gap it leaves.
+    unlogged: AudioSums,
+    /// `unlogged` has trouble in it.
+    trouble: bool,
+    last_line: Option<Instant>,
+    /// Since `started`.
+    first_trouble: Option<Duration>,
+    last_trouble: Option<Duration>,
+    /// The browser gave at least one counter.
+    counted: bool,
+    /// Coming reports whose `discarded` may still have second copies in it.
+    copies_left: u8,
+}
+
+impl AudioHealth {
+    fn new(started: Instant) -> Self {
+        Self {
+            started,
+            total: AudioSums::default(),
+            unlogged: AudioSums::default(),
+            trouble: false,
+            last_line: None,
+            first_trouble: None,
+            last_trouble: None,
+            counted: false,
+            copies_left: 0,
+        }
+    }
+
+    /// Takes a report in; returns what to log now, if anything. `redundant`: the transport sends
+    /// audio twice.
+    fn report(&mut self, now: Instant, a: &ClientAudio, redundant: bool) -> Option<AudioSums> {
+        // The browser discards the second copy of every packet it already has, which is no fault,
+        // and its count doesn't tell those from the others.
+        let copies = redundant || self.copies_left > 0;
+        self.copies_left = if redundant {
+            AUDIO_COPIES_LAG
+        } else {
+            self.copies_left.saturating_sub(1)
+        };
+        let max = |v: Option<u32>| v.map(|v| v.min(AUDIO_FIGURE_MAX));
+        let a = ClientAudio {
+            interval_ms: max(a.interval_ms),
+            concealed_ms: max(a.concealed_ms),
+            silent_ms: max(a.silent_ms),
+            events: max(a.events),
+            discarded: max(a.discarded).map(|n| if copies { 0 } else { n }),
+            lost: max(a.lost),
+            inserted_ms: max(a.inserted_ms),
+            removed_ms: max(a.removed_ms),
+            buffer_ms: max(a.buffer_ms),
+        };
+        let nothing = ClientAudio {
+            interval_ms: a.interval_ms,
+            ..Default::default()
+        };
+        if a == nothing {
+            return None;
+        }
+        self.counted = true;
+        self.total.add(&a, copies);
+
+        let stretched = a.inserted_ms.unwrap_or(0) + a.removed_ms.unwrap_or(0);
+        let bad = a.events.unwrap_or(0) > 0
+            || a.discarded.unwrap_or(0) > 0
+            || stretched > AUDIO_STRETCH_MS;
+        if !bad && !self.trouble {
+            self.unlogged = AudioSums::default();
+        }
+        self.unlogged.add(&a, copies);
+        if bad {
+            let at = now.saturating_duration_since(self.started);
+            self.first_trouble.get_or_insert(at);
+            self.last_trouble = Some(at);
+            self.trouble = true;
+        }
+        let too_soon = self
+            .last_line
+            .is_some_and(|at| now.saturating_duration_since(at) < AUDIO_LINE_GAP);
+        if !self.trouble || too_soon {
+            return None;
+        }
+        self.last_line = Some(now);
+        self.trouble = false;
+        Some(std::mem::take(&mut self.unlogged))
+    }
+
+    /// One line at the end, also when all went well: otherwise that looks the same as no reports.
+    fn log_summary(&self) {
+        if !self.counted {
+            tracing::info!("sound in the browser: it reported no audio counters");
+            return;
+        }
+        let t = &self.total;
+        tracing::info!(
+            seconds = t.seconds(),
+            events = t.events,
+            concealed_ms = t.concealed_ms,
+            silent_ms = t.silent_ms,
+            discarded = t.discarded,
+            redundant_s = t.redundant_seconds(),
+            lost = t.lost,
+            inserted_ms = t.inserted_ms,
+            removed_ms = t.removed_ms,
+            buffer_min_ms = t.buffer_min_ms,
+            buffer_avg_ms = t.buffer_avg_ms(),
+            buffer_max_ms = t.buffer_max_ms,
+            first_trouble_s = self.first_trouble.map(|d| d.as_secs()),
+            last_trouble_s = self.last_trouble.map(|d| d.as_secs()),
+            "sound in the browser: whole session"
+        );
+    }
+}
+
+fn log_audio_trouble(s: &AudioSums) {
+    tracing::info!(
+        seconds = s.seconds(),
+        events = s.events,
+        concealed_ms = s.concealed_ms,
+        silent_ms = s.silent_ms,
+        discarded = s.discarded,
+        redundant_s = s.redundant_seconds(),
+        lost = s.lost,
+        inserted_ms = s.inserted_ms,
+        removed_ms = s.removed_ms,
+        buffer_ms = s.buffer_avg_ms(),
+        "sound in the browser: gaps or stretching"
+    );
+}
+
 /// What runs while a browser is connected.
 struct Live {
     input: Option<InputThread>,
@@ -561,6 +768,7 @@ struct Live {
     second: Option<Second>,
     /// Held only to keep game audio capture running.
     audio: Option<platform::Loopback>,
+    audio_health: AudioHealth,
     mic: Option<(platform::Mic, MicReceiver)>,
     bitrate_kbps: u32,
 }
@@ -768,6 +976,7 @@ impl Media {
             video: None,
             second: None,
             audio,
+            audio_health: AudioHealth::new(Instant::now()),
             mic: None,
             bitrate_kbps: self.start_kbps(),
         });
@@ -1275,6 +1484,7 @@ impl Media {
             drop_blocking(old);
         }
         if let Some(mut live) = self.live.take() {
+            live.audio_health.log_summary();
             match (live.video.take(), self.display) {
                 (Some(video), Some(display)) => {
                     if pause_parked() {
@@ -1863,6 +2073,13 @@ impl Media {
                 });
             }
             ClientControl::ClientStats(c) => {
+                let redundant = self.audio_redundant.load(Ordering::Relaxed);
+                if let (Some(live), Some(audio)) = (&mut self.live, &c.audio) {
+                    let sums = live.audio_health.report(Instant::now(), audio, redundant);
+                    if let Some(sums) = sums {
+                        log_audio_trouble(&sums);
+                    }
+                }
                 let finite = |v: f32, max: f32| {
                     if v.is_finite() {
                         v.clamp(0.0, max)
@@ -1877,6 +2094,8 @@ impl Media {
                         dropped: c.dropped.min(10_000),
                         freezes: c.freezes.min(10_000),
                         hidden: c.hidden,
+                        // Only for the log.
+                        audio: None,
                     },
                     Instant::now(),
                 ));
@@ -2037,10 +2256,12 @@ impl Media {
             self.error("the host resolution is still changing; try again in a moment".into());
             return;
         }
-        // Until it is back, another display would be changed in its place.
+        // Until the chosen display is back, another would be changed in its place; with none chosen,
+        // the wait decides which one it is.
         if self.waking.is_some()
-            && !block_in_place(ws_capture::list_displays)
-                .is_ok_and(|d| wake::listed(&d, &[self.display]))
+            && (self.display.is_none()
+                || !block_in_place(ws_capture::list_displays)
+                    .is_ok_and(|d| wake::listed(&d, &[self.display])))
         {
             self.error("the monitors are still waking; try again in a moment".into());
             return;
@@ -2960,6 +3181,205 @@ mod tests {
             let out = b.update(t + Duration::from_secs(i), host, None, 2560, 1440, 0, 0);
             assert_eq!(out.step, None);
         }
+    }
+
+    /// A second of sound with nothing wrong.
+    fn good_sound() -> ClientAudio {
+        ClientAudio {
+            interval_ms: Some(1000),
+            concealed_ms: Some(0),
+            silent_ms: Some(0),
+            events: Some(0),
+            discarded: Some(0),
+            lost: Some(0),
+            inserted_ms: Some(4),
+            removed_ms: Some(6),
+            buffer_ms: Some(60),
+        }
+    }
+
+    #[test]
+    fn good_sound_is_only_summed() {
+        let t = Instant::now();
+        let mut h = AudioHealth::new(t);
+        for i in 1..=600 {
+            let buffer_ms = Some(if i == 1 { 40 } else { 60 });
+            let a = ClientAudio {
+                buffer_ms,
+                ..good_sound()
+            };
+            assert_eq!(h.report(t + Duration::from_secs(i), &a, false), None);
+        }
+        assert!(h.counted);
+        assert_eq!((h.first_trouble, h.last_trouble), (None, None));
+        assert_eq!(h.total.seconds(), 600);
+        assert_eq!(h.total.events, Some(0));
+        assert_eq!(h.total.inserted_ms, Some(2400));
+        assert_eq!(h.total.buffer_min_ms, Some(40));
+        assert_eq!(h.total.buffer_avg_ms(), Some(59));
+        assert_eq!(h.total.buffer_max_ms, Some(60));
+    }
+
+    #[test]
+    fn each_kind_of_bad_sound_is_logged() {
+        let events = ClientAudio {
+            events: Some(1),
+            ..good_sound()
+        };
+        let discarded = ClientAudio {
+            discarded: Some(1),
+            ..good_sound()
+        };
+        let stretched = ClientAudio {
+            inserted_ms: Some(25),
+            ..good_sound()
+        };
+        // With the 6 ms squeezed, just what a clean link may have.
+        let adapted = ClientAudio {
+            inserted_ms: Some(24),
+            ..good_sound()
+        };
+        let t = Instant::now();
+        for a in [events, discarded, stretched] {
+            assert!(AudioHealth::new(t).report(t, &a, false).is_some(), "{a:?}");
+        }
+        assert_eq!(AudioHealth::new(t).report(t, &adapted, false), None);
+    }
+
+    #[test]
+    fn second_copies_of_packets_are_not_bad_sound() {
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        let mut h = AudioHealth::new(t);
+        let copies = ClientAudio {
+            discarded: Some(95),
+            ..good_sound()
+        };
+        for i in 1..=10 {
+            assert_eq!(h.report(at(i), &copies, true), None);
+        }
+        // The browser's count runs behind the switch.
+        assert_eq!(h.report(at(11), &copies, false), None);
+        assert_eq!(h.report(at(12), &copies, false), None);
+        assert_eq!((h.first_trouble, h.last_trouble), (None, None));
+        assert_eq!(h.total.discarded, Some(0));
+        assert_eq!(h.total.redundant_seconds(), 12);
+
+        let line = h.report(at(13), &copies, false).unwrap();
+        // It covers the good report before it too, whose copies are left out.
+        assert_eq!((line.discarded, line.redundant_seconds()), (Some(95), 1));
+        assert_eq!(h.first_trouble, Some(Duration::from_secs(13)));
+        assert_eq!(h.total.discarded, Some(95));
+        assert_eq!(h.total.redundant_seconds(), 12);
+    }
+
+    #[test]
+    fn gaps_and_stretching_count_while_audio_is_sent_twice() {
+        let t = Instant::now();
+        let gap = ClientAudio {
+            events: Some(1),
+            discarded: Some(95),
+            ..good_sound()
+        };
+        let line = AudioHealth::new(t).report(t, &gap, true).unwrap();
+        assert_eq!((line.events, line.discarded), (Some(1), Some(0)));
+        assert_eq!(line.redundant_seconds(), 1);
+        let stretched = ClientAudio {
+            removed_ms: Some(40),
+            ..good_sound()
+        };
+        assert!(AudioHealth::new(t).report(t, &stretched, true).is_some());
+    }
+
+    #[test]
+    fn a_line_has_the_loss_counted_just_before_the_gap() {
+        let t = Instant::now();
+        let mut h = AudioHealth::new(t);
+        let lost = |n| ClientAudio {
+            lost: Some(n),
+            ..good_sound()
+        };
+        assert_eq!(h.report(t + Duration::from_secs(1), &lost(50), false), None);
+        assert_eq!(h.report(t + Duration::from_secs(2), &lost(3), false), None);
+        let gap = ClientAudio {
+            events: Some(1),
+            concealed_ms: Some(30),
+            ..good_sound()
+        };
+        let line = h.report(t + Duration::from_secs(3), &gap, false).unwrap();
+        assert_eq!(line.seconds(), 2);
+        assert_eq!((line.lost, line.concealed_ms), (Some(3), Some(30)));
+        assert_eq!(h.total.lost, Some(53));
+    }
+
+    #[test]
+    fn a_bad_link_does_not_flood_the_log() {
+        let t = Instant::now();
+        let mut h = AudioHealth::new(t);
+        let bad = ClientAudio {
+            events: Some(2),
+            ..good_sound()
+        };
+        let mut lines = Vec::new();
+        for i in 1..=8 {
+            let a = if i < 8 { bad.clone() } else { good_sound() };
+            if let Some(line) = h.report(t + Duration::from_secs(i), &a, false) {
+                lines.push((i, line.events));
+            }
+        }
+        assert_eq!(lines, [(1, Some(2)), (6, Some(10))]);
+        assert_eq!(h.first_trouble, Some(Duration::from_secs(1)));
+        assert_eq!(h.last_trouble, Some(Duration::from_secs(7)));
+        // The rest waits its turn, and comes out though the sound is good again.
+        for i in 9..=10 {
+            let line = h.report(t + Duration::from_secs(i), &good_sound(), false);
+            assert_eq!(line, None);
+        }
+        let line = h.report(t + Duration::from_secs(11), &good_sound(), false);
+        assert_eq!(line.unwrap().events, Some(2));
+        assert_eq!(h.total.events, Some(14));
+    }
+
+    #[test]
+    fn a_counter_the_browser_lacks_is_not_a_zero() {
+        let t = Instant::now();
+        let mut h = AudioHealth::new(t);
+        let no_counters = ClientAudio {
+            interval_ms: Some(1000),
+            ..Default::default()
+        };
+        assert_eq!(h.report(t, &no_counters, false), None);
+        assert!(!h.counted);
+        let some = ClientAudio {
+            events: Some(1),
+            ..no_counters
+        };
+        let line = h.report(t, &some, false).unwrap();
+        assert_eq!((line.events, line.discarded), (Some(1), None));
+        assert_eq!(line.buffer_avg_ms(), None);
+    }
+
+    #[test]
+    fn absurd_sound_figures_are_capped() {
+        let t = Instant::now();
+        let mut h = AudioHealth::new(t);
+        let absurd = ClientAudio {
+            interval_ms: Some(u32::MAX),
+            concealed_ms: Some(u32::MAX),
+            silent_ms: Some(u32::MAX),
+            events: Some(u32::MAX),
+            discarded: Some(u32::MAX),
+            lost: Some(u32::MAX),
+            inserted_ms: Some(u32::MAX),
+            removed_ms: Some(u32::MAX),
+            buffer_ms: Some(u32::MAX),
+        };
+        let line = h.report(t, &absurd, false).unwrap();
+        assert_eq!(line.events, Some(u64::from(AUDIO_FIGURE_MAX)));
+        assert_eq!(line.buffer_max_ms, Some(AUDIO_FIGURE_MAX));
+        h.total.events = Some(u64::MAX);
+        h.report(t, &absurd, false);
+        assert_eq!(h.total.events, Some(u64::MAX));
     }
 
     fn display(id: u32, primary: bool) -> DisplayInfo {

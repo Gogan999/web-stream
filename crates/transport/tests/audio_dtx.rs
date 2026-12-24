@@ -18,7 +18,7 @@ use str0m::net::{Protocol, Receive};
 use str0m::rtp::{RawPacket, RedDecoder};
 use str0m::{Candidate, Event, Input, Output, RtcConfig};
 use tokio::net::UdpSocket;
-use ws_proto::{AudioDirection, AudioPacket};
+use ws_proto::{AudioDirection, AudioPacket, SILENT_OPUS};
 use ws_transport::{Transport, TransportConfig};
 
 /// The payload types str0m gives Opus and its RED wrapper.
@@ -57,8 +57,8 @@ fn dtx_stream() -> Vec<Sent> {
     // What it returns for the refresh frame every 400 ms of digital silence.
     let refresh = |k: u32| packet(k, vec![0xfc, 0xff, 0xfe], RED, false);
     vec![
-        // Nothing to copy before the first packet.
-        tone(0, false),
+        // A copy of the silence a session starts with.
+        tone(0, true),
         tone(1, true),
         tone(2, true),
         dtx(3),
@@ -82,6 +82,22 @@ fn dtx_stream() -> Vec<Sent> {
         tone(131, false),
         tone(132, true),
     ]
+}
+
+/// The packets a peer should get for `stream`: the transport puts one frame of silence ahead of a
+/// session's first audio, which makes every frame one later than that first packet.
+fn with_silence(stream: Vec<Sent>) -> Vec<Sent> {
+    let silence = Sent {
+        frame: 0,
+        data: SILENT_OPUS.to_vec(),
+        pt: RED,
+        copy: false,
+    };
+    let later = stream.into_iter().map(|p| Sent {
+        frame: p.frame + 1,
+        ..p
+    });
+    std::iter::once(silence).chain(later).collect()
 }
 
 /// RTP header, decrypted payload of each audio packet the peer got.
@@ -122,7 +138,7 @@ async fn run(stream: &[Sent]) -> Vec<(str0m::rtp::RtpHeader, Vec<u8>)> {
     // capture time, as the encoder would send them.
     let mut base = None;
     let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline && packets.len() < stream.len() {
+    while Instant::now() < deadline && packets.len() < stream.len() + 1 {
         let timeout = loop {
             match rtc.poll_output().unwrap() {
                 Output::Timeout(t) => break t,
@@ -183,8 +199,8 @@ async fn run(stream: &[Sent]) -> Vec<(str0m::rtp::RtpHeader, Vec<u8>)> {
 
 #[tokio::test]
 async fn a_dtx_gap_under_red_jumps_the_timestamp_and_never_resends_stale_frames() {
-    let stream = dtx_stream();
-    let packets = run(&stream).await;
+    let packets = run(&dtx_stream()).await;
+    let stream = with_silence(dtx_stream());
     assert_eq!(packets.len(), stream.len(), "every packet arrived");
 
     let (first, _) = &packets[0];

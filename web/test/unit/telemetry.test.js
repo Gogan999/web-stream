@@ -16,6 +16,13 @@ test('clientStats leaves out figures that are not numbers', () => {
   assert.equal(m.hidden, true);
 });
 
+test('clientStats sends sound as whole numbers in range, and only what is known', () => {
+  const s = { fps: 60, decodeMs: 4, droppedDelta: 0, freezesDelta: 0 };
+  const m = clientStats(s, false, { intervalMs: 1000.4, concealedMs: 12.5, events: -1, lost: 1e12, bufferMs: NaN, discarded: Infinity });
+  assert.deepEqual(m.audio, { intervalMs: 1000, concealedMs: 13, events: 0, lost: 3_600_000 });
+  assert.equal('audio' in clientStats(s, false, null), false);
+});
+
 test('assess names the limiter and what was done', () => {
   const s = { width: 1920, height: 1080, droppedDelta: 0, freezesDelta: 0, pliDelta: 0 };
   const out = assess(s, null, null, { limiter: 'hostEncode', detail: 'host encode takes 40.0 ms', scalePercent: 75, relieving: true });

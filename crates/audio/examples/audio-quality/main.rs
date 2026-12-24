@@ -2,7 +2,8 @@
 //!
 //! `cargo run --release -p ws-audio --example audio-quality -- out.json [file.wav ...]` prints the tables
 //! and writes every number, per item, to `out.json`. `signal` and `score` are the two ends of a
-//! measurement through a real browser (see `capture.rs`).
+//! measurement through a real browser (see `capture.rs`). `decode` turns the packets a sender dumped
+//! (`WS_AUDIO_PACKETS`) into samples, to score the encoder's step alone.
 
 mod capture;
 mod codec;
@@ -449,6 +450,15 @@ fn main() -> Result<(), Error> {
             };
             let (kbps, frame_ms) = (kbps.parse()?, frame_ms.parse()?);
             return capture::score(Path::new(recording), kbps, frame_ms, layout);
+        }
+        "decode" => {
+            let rest: Vec<String> = args.collect();
+            let [packets, out] = rest.as_slice() else {
+                return Err("usage: audio-quality decode <packets> <out.f32>".into());
+            };
+            let samples = codec::decode_dump(&std::fs::read(packets)?)?;
+            let bytes: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+            return Ok(std::fs::write(out, bytes)?);
         }
         _ => {}
     }

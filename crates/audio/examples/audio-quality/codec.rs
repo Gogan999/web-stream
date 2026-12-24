@@ -95,6 +95,25 @@ impl Encoded {
     }
 }
 
+/// Decodes a sender's packet dump, `[u64 capture_time us][u32 len][Opus packet]` each, to
+/// interleaved samples.
+pub fn decode_dump(mut dump: &[u8]) -> Result<Vec<f32>, Error> {
+    /// The longest frame Opus has, 120 ms.
+    const MAX_FRAME: usize = 5_760;
+    let mut decoder = Decoder::new(48_000, Channels::Stereo)?;
+    let mut frame = vec![0f32; MAX_FRAME * CHANNELS];
+    let mut out = vec![];
+    while !dump.is_empty() {
+        let (head, rest) = dump.split_at_checked(12).ok_or("packet dump cut short")?;
+        let len = u32::from_le_bytes(head[8..].try_into()?) as usize;
+        let (packet, rest) = rest.split_at_checked(len).ok_or("packet dump cut short")?;
+        let samples = decoder.decode_float(packet, &mut frame, false)?;
+        out.extend_from_slice(&frame[..samples * CHANNELS]);
+        dump = rest;
+    }
+    Ok(out)
+}
+
 pub fn encode(samples: &[f32], config: Config) -> Result<Encoded, Error> {
     let mut encoder = OpusFrameEncoder::with_application(config.bitrate, config.application)?;
     encoder.set_frame_ms(config.frame_ms)?;

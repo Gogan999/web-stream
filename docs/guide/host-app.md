@@ -51,7 +51,8 @@ test and shows the Cloudflare Tunnel and UPnP state, and **System** also has
 also streams the sign-in screen and UAC prompts.
 
 At the bottom of the window, **Open data folder** opens the folder with the
-full log (`ws-host-gui.log`).
+full log (`ws-host-gui.log`). If the app crashes, the reason is at the end of
+it; starting the app again starts a new log, so copy it first.
 
 ## Settings
 

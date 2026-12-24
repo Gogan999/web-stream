@@ -51,13 +51,30 @@ connect, reproduce, then Settings > Save diag log.
 | `parked` | Capture kept from a dropped connection stopped by itself and was dropped (`why=stopped`), so the next connection opens its own |
 | `media_slow_event` | The media task took over 5 ms on one event, holding up those behind it |
 | `send_drop` | The socket refused a packet |
-| `g50_switch` | A measurement switch was read: `name=WS_G50_TTFF old=` whether it restores the old start order (logged either way), `name=WS_G50_PARK old=` whether a parked capture keeps encoding (logged either way, the first time a connection's video is parked), or `name=WS_G50_START_KBPS kbps=` the start bandwidth estimate it sets for a connection with no kept one (100 to 50000; logged only when it applies, and anything else is ignored with a warning) |
+| `g50_switch` | A measurement switch was read: `name=WS_G50_TTFF old=` whether it restores the old start order (logged either way), `name=WS_G50_PARK old=` whether a parked capture keeps encoding (logged either way, the first time a connection's video is parked), `name=WS_G50_WORKERS old=` whether tokio starts one worker thread per core again instead of at most 4 (logged either way, once per process), `name=WS_G50_WAKEUPS old=` whether the service and the network process poll while idle again (the same), or `name=WS_G50_START_KBPS kbps=` the start bandwidth estimate it sets for a connection with no kept one (100 to 50000; logged only when it applies, and anything else is ignored with a warning) |
 | `red_gate` | Once per process, the first time a session starts: the audio redundancy (RED) gate in use. `settling_audio` (`false` via `WS_G50_RED=old`: audio loss while the session settles no longer turns RED on, and stats reports without a loss figure change nothing), `on_loss` the loss fraction a report needs to count (`WS_G50_RED_ON_LOSS`, 0 to 1), `on_run` how many such reports in a row turn it on (`WS_G50_RED_ON_RUN`, at least 1), `settling` how many first reports the mixed loss does not count for (`WS_G50_RED_SETTLING`, at least 1), `clear` how many reports in a row without any loss, after settling and with at least 100 packets sent, turn off what audio loss while settling turned on (`WS_G50_RED_CLEAR`, at least 1; 30 or more leaves it to the usual quiet spell). A switch value that does not parse or is out of range is ignored with a warning and the shipped one kept |
 | `audio_egress` | An audio stats event from str0m: `nacks`, `packets`, `bytes` sent, `loss` the per-stream fraction, `rtt_ms`, `lost` the browser's cumulative count of audio packets lost from its latest RTCP receiver report (`None` before the first), `max_seq` that report's highest sequence number (it moves when a new report lands, so the gap between moves is the browser's report interval), `report` the stats reports counted so far (below `settling` the session is settling) |
 | `red` | RED turned on or off: `on`, `cause` (`report` = a once-a-second stats report, `audio_lost` = the browser's audio loss count while settling), `report` as in `audio_egress`, `loss` the report's mixed loss figure, `lost` the audio loss count |
 | `web_mode` | How the web client is served, once per process: `mode=gzip` (gzip when the browser accepts it, strong ETags, `304`s) or `mode=old` via `WS_G50_GZIP=old` (identity bodies, no ETag, as before) |
 | `web_req` | One web-client response: `path`, `method`, `status`, `enc` (`gzip` or `identity`), `bytes` the body as sent (compressed size when `enc=gzip`; 0 for `HEAD` and `304`), `mode`. Only the web client's files: the API, `/ws`, `/ca.crt` and the host's own routes (`/admin`) are not logged, so summing `bytes` over a page load gives what it cost on the wire |
 | `web_pack` | A file was compressed, the first time it was asked for (again when a `--web-root` file changes): `path`, `src` (`embedded` or `root`), `identity` and `gzip` sizes (`gzip=0` when it isn't sent compressed: PNGs, or files gzip doesn't shrink), `us` the time it took (on a blocking thread; only that first request waits for it) |
+
+The service's processes don't see your own environment variables: set a switch
+for them as a system variable (`setx /M`, as administrator) and restart the
+service.
+
+The tray app has one switch of its own, read once at its start. A window that
+is hidden or minimized runs a pass at most once a second, and only when
+something changed or eframe's event loop is found spinning;
+`WS_G50_HIDDEN=old` asks eframe for every repaint as before, which can keep a
+core busy while only the tray icon shows. `ws-host-gui.log` says so when it is
+set.
+
+A panic in any of the host's programs is written to that program's log as
+`panic at <file>:<line>`, with its message and a backtrace. The installed
+programs come without symbols: there the backtrace is a list of addresses, and
+the line above it says where the program was loaded, so the difference between
+the two can be looked up in the build's `.pdb`.
 
 ## Browser lines
 

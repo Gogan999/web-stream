@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Lines waiting for the writer thread.
 const QUEUE: usize = 16 * 1024;
@@ -100,25 +100,21 @@ fn open() -> Option<Sink> {
         .spawn(move || {
             let mut out = std::io::BufWriter::with_capacity(256 * 1024, file);
             loop {
-                match rx.recv_timeout(Duration::from_millis(500)) {
-                    Ok(line) => {
-                        let _ = writeln!(out, "{line}");
-                        while let Ok(line) = rx.try_recv() {
-                            let _ = writeln!(out, "{line}");
-                        }
-                        let _ = out.flush();
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        let _ = out.flush();
-                        if let Some(sink) = SINK.get().and_then(Option::as_ref) {
-                            let dropped = sink.dropped.swap(0, Ordering::Relaxed);
-                            if dropped > 0 {
-                                let _ = writeln!(out, "- - diag_dropped lines={dropped}");
-                            }
-                        }
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                // No timeout: a timer here would wake the process it measures (GOAL-50 E12).
+                let Ok(line) = rx.recv() else { return };
+                let _ = writeln!(out, "{line}");
+                while let Ok(line) = rx.try_recv() {
+                    let _ = writeln!(out, "{line}");
                 }
+                // Lines are dropped only while the queue is full, so there is always a line after
+                // them to bring the count here.
+                if let Some(sink) = SINK.get().and_then(Option::as_ref) {
+                    let dropped = sink.dropped.swap(0, Ordering::Relaxed);
+                    if dropped > 0 {
+                        let _ = writeln!(out, "- - diag_dropped lines={dropped}");
+                    }
+                }
+                let _ = out.flush();
             }
         })
         .ok()?;

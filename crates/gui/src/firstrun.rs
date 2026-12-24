@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use eframe::egui::{self, RichText};
 
 use crate::portcheck::{self, Input, Report, Verdict};
+use crate::repaint::repaint;
 use crate::settings::Settings;
 use crate::settings_ui::good_color;
 use crate::upnp;
@@ -47,7 +48,7 @@ impl FirstRun {
                 let mut c = check.lock().unwrap();
                 c.running = false;
                 c.report = Some(report);
-                ctx.request_repaint();
+                repaint(&ctx);
             });
         if spawned.is_err() {
             self.check.lock().unwrap().running = false;

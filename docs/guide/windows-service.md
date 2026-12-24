@@ -55,7 +55,8 @@ and types into programs running as administrator.
 - **Logs and data** are in
   `C:\Windows\System32\config\systemprofile\AppData\Local\web-stream`:
   `host.log` (the part on the screen), `network.log` (the network part) and
-  `service.log` (the service starting and restarting them). The certificate
+  `service.log` (the service starting and restarting them). A crash is written
+  to the log of the part that crashed. The certificate
   and paired browsers are in its `network` folder.
 - **Uninstall** (an administrator prompt) removes the service and the
   Program Files copy, and leaves its data. Click **Start** in the tray app

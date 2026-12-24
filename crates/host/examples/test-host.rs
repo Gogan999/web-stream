@@ -58,9 +58,7 @@ fn main() -> anyhow::Result<()> {
     let split = args.iter().any(|a| a == "--split");
     args.retain(|a| a != "--split");
     let opts = ServeOptions::parse(&args)?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let runtime = ws_host::footprint::multi_thread().build()?;
     if network_half {
         return runtime.block_on(split::network_half(opts));
     }

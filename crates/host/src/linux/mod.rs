@@ -125,6 +125,7 @@ fn service(args: &[String]) -> anyhow::Result<()> {
 }
 
 fn init_logging() {
+    crate::panics::log_panics();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -175,6 +176,7 @@ fn serve_foreground(args: &[String]) -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    crate::panics::log_panics();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -191,9 +193,7 @@ fn serve_foreground(args: &[String]) -> anyhow::Result<()> {
              reads the network as an unprivileged user"
         );
     }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let runtime = crate::footprint::multi_thread().build()?;
     runtime.block_on(async move {
         let (commands, mut commands_rx) = mpsc::channel(8);
         let (events_tx, events) = mpsc::unbounded_channel();

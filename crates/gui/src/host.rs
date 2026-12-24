@@ -398,9 +398,7 @@ impl Host {
 
     /// One runtime per run: dropping it closes every socket the host opened.
     fn run(&self, opts: ServeOptions, commands: mpsc::Receiver<Command>) -> anyhow::Result<()> {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
+        let rt = ws_host::footprint::multi_thread().build()?;
         let (events_tx, mut events) = mpsc::unbounded_channel::<Event>();
         let host = self.clone();
         let pump = rt.spawn(async move {

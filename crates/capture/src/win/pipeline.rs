@@ -2,7 +2,11 @@
 //!
 //! Opening logs each step to the diagnostic log as an `open_step` line (`step=` find, device,
 //! converter, probe, encoder, duplication, done; `ms=` the step, `total_ms=` since the open
-//! began), so a slow time to first frame can be split into its parts (GOAL-50 A8).
+//! began), so a slow time to first frame can be split into its parts (GOAL-50 A8). An encoder
+//! rebuilt on its own has no find or duplication step.
+//!
+//! What happens when the desktop or the encoder is lost is in [`super::recover`], and how a frame
+//! crosses the GPU in as few passes as possible in [`super::convert`].
 
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
@@ -17,9 +21,10 @@ use ws_proto::{DisplayId, EncodedFrame, SendBacklog, VideoConfig, VideoQuality, 
 
 use super::convert::Converter;
 use super::display::{self, Output};
-use super::duplication::{Acquired, Duplicator};
+use super::duplication::{Acquired, Duplicator, Retry};
 use super::encode::Encoder;
 use super::nvenc::DPB_FRAMES;
+use super::recover::{self, Faults, Forced, Next, Rebuild, Reopen};
 use super::{Gpu, init_process};
 use crate::caps::EncoderBackend;
 use crate::pacing::{Backpressure, BitrateGate, EncodeJob, Scheduler, Wake};
@@ -183,6 +188,25 @@ impl Encode {
     }
 }
 
+/// A recovery under way, timed for the diagnostic log.
+struct Recovery {
+    /// `lost`, `forced` or `fault`.
+    why: &'static str,
+    since: Instant,
+    /// How long it took until duplication was open again.
+    reopened: Option<Duration>,
+}
+
+impl Recovery {
+    fn new(why: &'static str) -> Self {
+        Self {
+            why,
+            since: Instant::now(),
+            reopened: None,
+        }
+    }
+}
+
 struct Session {
     dup: Option<Duplicator>,
     /// From the encoder's output thread.
@@ -205,7 +229,17 @@ struct Session {
     /// Every reference the encoder kept was invalidated.
     intra_next: bool,
     /// Recent GPU/encoder rebuilds, to give up on a persistently broken device instead of looping.
-    recoveries: Vec<Instant>,
+    faults: Faults,
+    /// The encoder is broken, but the display was not listed when it was to be rebuilt: the next
+    /// [`Self::switch_to`] that finds its display opens a new one. Never set with
+    /// `WS_G50_RECOVER=old`.
+    rebuild_next: bool,
+    /// Tries to reopen duplication since it last delivered an image, for the wait before the next.
+    tries: u32,
+    /// From losing the desktop or the encoder until the next image.
+    recovery: Option<Recovery>,
+    force_lost: Forced,
+    force_fault: Forced,
     /// When Desktop Duplication last delivered an image (diagnostics).
     last_dxgi: Option<Instant>,
 }
@@ -224,10 +258,13 @@ impl Session {
         let max = (max.0.max(config.width), max.1.max(config.height));
         let (reports_tx, reports) = std_mpsc::channel();
         let enc = Encode::open(&output, &config, max, &frames, &reports_tx, steps)?;
-        let dup = Duplicator::new(&output.output, &enc.gpu)?;
+        let dup = Duplicator::new(&output.output, &enc.gpu, Retry::Here)?;
         steps.step("duplication", "");
         steps.step("done", &format!("display={}", id.0));
         tracing::info!(display = id.0, name = %output.info.name, "capturing");
+        // Read now, so the diagnostic log names the arm even in a run that loses nothing.
+        recover::old();
+        let now = Instant::now();
         Ok(Self {
             dup: Some(dup),
             reports,
@@ -251,7 +288,12 @@ impl Session {
             frame_index: 0,
             recovers_from: None,
             intra_next: false,
-            recoveries: Vec::new(),
+            faults: Faults::default(),
+            rebuild_next: false,
+            tries: 0,
+            recovery: None,
+            force_lost: Forced::from_env("WS_G50_FORCE_LOST_EVERY_MS", now),
+            force_fault: Forced::from_env("WS_G50_FORCE_FAULT_EVERY_MS", now),
             last_dxgi: None,
         })
     }
@@ -333,47 +375,131 @@ impl Session {
                 }
             }
         };
-        match dup.acquire(wait_ms)? {
+        if self.force_fault.due(now) {
+            return Err(CaptureError::Platform(
+                "forced by WS_G50_FORCE_FAULT_EVERY_MS".into(),
+            ));
+        }
+        let forced = self.force_lost.due(now);
+        let acquired = if forced {
+            Acquired::Lost
+        } else {
+            dup.acquire(wait_ms)?
+        };
+        match acquired {
             Acquired::Frame(texture, accumulated) => {
                 let captured = Instant::now();
-                let result = self.enc.converter.convert(&self.enc.gpu, &texture);
+                let enc = &mut self.enc;
+                let target = enc.encoder.input();
+                let in_slot = matches!(target, Ok(Some(_)));
+                let result = target.and_then(|t| enc.converter.convert(&enc.gpu, &texture, t));
                 dup.release();
                 if ws_diag::enabled() {
                     let gap = self.last_dxgi.map(|t| captured - t);
                     diag!(
                         "dxgi",
-                        "gap_ms={:.2} acc={accumulated} convert_ms={:.2}",
+                        "gap_ms={:.2} acc={accumulated} convert_ms={:.2} direct={} in_slot={in_slot}",
                         gap.map_or(-1.0, |g| g.as_secs_f64() * 1000.0),
-                        captured.elapsed().as_secs_f64() * 1000.0
+                        captured.elapsed().as_secs_f64() * 1000.0,
+                        self.enc.converter.direct()
                     );
                 }
                 self.last_dxgi = Some(captured);
                 result?;
+                if let Some(r) = self.recovery.take() {
+                    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+                    diag!(
+                        "capture_recovered",
+                        "why={} ms={:.2} reopen_ms={:.2} tries={}",
+                        r.why,
+                        ms(r.since.elapsed()),
+                        r.reopened.map_or(-1.0, ms),
+                        self.tries
+                    );
+                }
+                self.tries = 0;
                 self.sched.new_image(captured);
             }
             Acquired::Nothing => {}
             Acquired::Lost => {
                 diag!("dxgi_lost", "");
                 tracing::debug!("desktop duplication lost, reopening");
+                let why = if forced { "forced" } else { "lost" };
+                self.recovery.get_or_insert_with(|| Recovery::new(why));
                 self.dup = None;
             }
         }
         Ok(true)
     }
 
-    /// Rebuilds the device, converter and encoder after a GPU or encoder error.
+    /// Rebuilds the device, converter and encoder after a GPU or encoder error. Duplication is left
+    /// closed for [`Self::reacquire`], which waits for a desktop that is locked right now. While
+    /// the display is not listed, as after a driver reset, the rebuild is left to it as well.
     fn recover(&mut self, error: CaptureError) -> Result<()> {
-        let now = Instant::now();
-        self.recoveries
-            .retain(|t| now.duration_since(*t) < Duration::from_secs(30));
-        if self.recoveries.len() >= 3 {
+        let started = Instant::now();
+        if !self.faults.allow(started) {
             return Err(error);
         }
-        self.recoveries.push(now);
+        self.recovery.get_or_insert_with(|| Recovery::new("fault"));
         diag!("capture_error", "rebuilding error={error}");
         tracing::warn!("capture error, rebuilding the encoder: {error}");
-        std::thread::sleep(Duration::from_millis(250));
-        self.switch_to(self.display, true)
+        if recover::old() {
+            std::thread::sleep(recover::SETTLE);
+            return self.switch_to(self.display, true, Retry::Here);
+        }
+        let (mut failed, mut no_encoder) = (0, 0);
+        loop {
+            let e = match self.rebuild() {
+                Ok(()) => return Ok(()),
+                Err(e) => e,
+            };
+            failed += 1;
+            no_encoder += u32::from(matches!(e, CaptureError::NoEncoder(_)));
+            match recover::after_failed_rebuild(&e, failed, no_encoder, started.elapsed()) {
+                Rebuild::Again(wait) => {
+                    tracing::debug!("rebuild failed, trying again in {wait:?}: {e}");
+                    std::thread::sleep(wait);
+                }
+                Rebuild::AwaitDisplay => {
+                    tracing::debug!("rebuilding once the display is back: {e}");
+                    self.dup = None;
+                    // Nothing may go into the broken encoder meanwhile.
+                    self.sched.reset();
+                    self.rebuild_next = true;
+                    return Ok(());
+                }
+                Rebuild::GiveUp => return Err(e),
+            }
+        }
+    }
+
+    /// Opens a new device, converter and encoder for the display being captured, and closes
+    /// duplication, which belongs to the old device; [`Self::reacquire`] opens it again. On an
+    /// error everything is as it was.
+    fn rebuild(&mut self) -> Result<()> {
+        let output = display::find(self.display)?;
+        self.rebuild_on(&output)
+    }
+
+    /// [`Self::rebuild`] once the display has been looked up.
+    fn rebuild_on(&mut self, output: &Output) -> Result<()> {
+        let mut steps = OpenSteps::new("rebuild");
+        let enc = Encode::open(
+            output,
+            &self.config,
+            self.max,
+            &self.frames,
+            &self.reports_tx,
+            &mut steps,
+        )?;
+        steps.step("done", &format!("display={}", output.info.id.0));
+        // Before the new one opens: Windows gives a process one duplication per display.
+        self.dup = None;
+        self.enc = enc;
+        self.rebuild_next = false;
+        // The new converter holds no picture yet.
+        self.sched.reset();
+        Ok(())
     }
 
     fn handle(&mut self, cmd: Command) {
@@ -405,7 +531,7 @@ impl Session {
                 let result = if id == self.display && self.dup.is_some() {
                     Ok(())
                 } else {
-                    self.switch_to(id, false)
+                    self.switch_to(id, false, Retry::Here)
                 };
                 if let Err(e) = &result {
                     tracing::warn!(display = id.0, "display switch failed: {e}");
@@ -494,7 +620,7 @@ impl Session {
         match in_place {
             Ok(()) => {
                 self.enc.converter = converter;
-                if let Err(e) = self.switch_to(self.display, false) {
+                if let Err(e) = self.switch_to(self.display, false, Retry::Here) {
                     diag!("capture_resize", "dup_failed={e}");
                     tracing::warn!("reopening desktop duplication after resize: {e}");
                     self.dup = None;
@@ -504,15 +630,27 @@ impl Session {
             Err(e) => {
                 tracing::debug!("resizing in place failed ({e}); opening a new encoder");
                 self.max = (self.max.0.max(width), self.max.1.max(height));
-                self.switch_to(self.display, true)
+                if recover::old() {
+                    self.switch_to(self.display, true, Retry::Here)
+                } else {
+                    self.rebuild()
+                }
             }
         }
     }
 
     /// Points capture at `id`.
-    fn switch_to(&mut self, id: DisplayId, rebuild: bool) -> Result<()> {
+    fn switch_to(&mut self, id: DisplayId, rebuild: bool, retry: Retry) -> Result<()> {
         let output = display::find(id)?;
-        if rebuild || !same_luid(output.adapter_luid, self.enc.luid) {
+        let new_gpu = !same_luid(output.adapter_luid, self.enc.luid);
+        let rebuild = rebuild || self.rebuild_next;
+        if (new_gpu || self.rebuild_next) && id == self.display && !recover::old() {
+            // The display moved to another GPU, its driver was replaced, or the encoder broke while
+            // the display was away: there is nothing to go back to, so the new encoder is kept even
+            // if duplication doesn't open yet, and the next try doesn't have to open another.
+            self.rebuild_on(&output)?;
+            self.dup = Some(Duplicator::new(&output.output, &self.enc.gpu, retry)?);
+        } else if rebuild || new_gpu {
             let mut steps = OpenSteps::new("rebuild");
             let enc = Encode::open(
                 &output,
@@ -522,30 +660,102 @@ impl Session {
                 &self.reports_tx,
                 &mut steps,
             )?;
-            let dup = Duplicator::new(&output.output, &enc.gpu)?;
+            let dup = Duplicator::new(&output.output, &enc.gpu, retry)?;
             steps.step("duplication", "");
             steps.step("done", &format!("display={}", id.0));
             self.dup = None;
             self.enc = enc;
+            self.rebuild_next = false;
             self.dup = Some(dup);
         } else {
             self.dup = None;
-            self.dup = Some(Duplicator::new(&output.output, &self.enc.gpu)?);
+            self.dup = Some(Duplicator::new(&output.output, &self.enc.gpu, retry)?);
         }
         tracing::info!(display = id.0, name = %output.info.name, "capturing");
         diag!("capture_switch", "display={} rebuild={rebuild}", id.0);
         self.display = id;
         self.sched.reset();
+        if let Some(r) = &mut self.recovery {
+            r.reopened = Some(r.since.elapsed());
+        }
         Ok(())
     }
 
-    /// Reopens duplication after it was lost, retrying while the desktop is unavailable.
+    /// Whether only a rebuild helps: the device is gone (the driver was reset along with the
+    /// desktop) or the encoder still has to be rebuilt after a fault, while the same GPU shows the
+    /// display. A display that is not listed is waited for instead, since a reset can hide it for
+    /// seconds, and one that came back on another GPU (a replaced driver counts as one) gets its
+    /// new encoder from [`Self::switch_to`], however many tries that takes, unless no encoder is
+    /// found twice ([`Reopen::failed`]).
+    fn needs_rebuild(&self) -> bool {
+        let same_gpu = |o: Output| same_luid(o.adapter_luid, self.enc.luid);
+        (self.rebuild_next || self.enc.gpu.lost())
+            && display::find(self.display).is_ok_and(same_gpu)
+    }
+
+    /// Reopens duplication after it was lost, retrying while the desktop is unavailable, however
+    /// long that is: a locked PC is not a fault, and neither is one with no display. A display that
+    /// has been missing for 3 s is replaced by the primary one, if there is one. The waits between
+    /// tries are [`recover::retry_wait`]'s, and what a failed one leads to is [`Reopen::failed`]'s
+    /// decision.
     fn reacquire(&mut self, commands: &std_mpsc::Receiver<Command>) -> Result<bool> {
+        if recover::old() {
+            return self.reacquire_old(commands);
+        }
+        let started = Instant::now();
+        let mut reopen = Reopen::default();
+        let mut at_least = Duration::ZERO;
+        let (mut logged, mut logged_missing) = (false, false);
+        loop {
+            let wait = recover::retry_wait(self.tries).max(at_least);
+            if !wait.is_zero() && !self.handle_for(commands, wait) {
+                return Ok(false);
+            }
+            // One of the commands may have reopened it.
+            if self.dup.is_some() {
+                return Ok(true);
+            }
+            self.tries = self.tries.saturating_add(1);
+            ws_desktop::follow_input_desktop();
+            let Err(e) = self.switch_to(self.display, false, Retry::Caller) else {
+                return Ok(true);
+            };
+            let broken = || self.needs_rebuild();
+            at_least = Duration::ZERO;
+            match reopen.failed(&e, Instant::now(), broken, primary_display) {
+                Next::Retry(wait) => {
+                    at_least = wait;
+                    if !logged && started.elapsed() > Duration::from_secs(2) {
+                        tracing::warn!("desktop unavailable, still retrying: {e}");
+                        logged = true;
+                    }
+                }
+                Next::AwaitDisplay => {
+                    at_least = recover::NO_DISPLAY_WAIT;
+                    if !logged_missing {
+                        diag!("capture_no_display", "display={}", self.display.0);
+                        tracing::warn!("no display to capture, waiting for one");
+                        logged_missing = true;
+                    }
+                }
+                Next::Switch(id) => {
+                    tracing::warn!(from = self.display.0, to = id.0, "display gone, switching");
+                    self.display = id;
+                }
+                Next::Fail => return Err(e),
+            }
+        }
+    }
+
+    /// [`Self::reacquire`] with `WS_G50_RECOVER=old`: a try every 100 ms, and the pipeline ends when
+    /// no display is listed 3 s after the desktop was lost.
+    fn reacquire_old(&mut self, commands: &std_mpsc::Receiver<Command>) -> Result<bool> {
         let started = Instant::now();
         let mut logged = false;
         loop {
+            self.tries = self.tries.saturating_add(1);
             ws_desktop::follow_input_desktop();
-            match self.switch_to(self.display, false) {
+            match self.switch_to(self.display, false, Retry::Caller) {
                 Ok(()) => return Ok(true),
                 Err(CaptureError::DisplayNotFound(_))
                     if started.elapsed() > Duration::from_secs(3) =>
@@ -578,6 +788,21 @@ impl Session {
                 return Ok(true);
             }
         }
+    }
+
+    /// Handles commands for `wait`, or until one of them reopens duplication. The whole wait, not
+    /// just until the first command: those come several a second, and would each cost a try.
+    /// `false` when the pipeline is being closed.
+    fn handle_for(&mut self, commands: &std_mpsc::Receiver<Command>, wait: Duration) -> bool {
+        let until = Instant::now() + wait;
+        while self.dup.is_none() {
+            match commands.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(cmd) => self.handle(cmd),
+                Err(std_mpsc::RecvTimeoutError::Timeout) => break,
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => return false,
+            }
+        }
+        true
     }
 
     /// Queues the converter's current image for encoding; it is handed off once it comes out
@@ -630,6 +855,12 @@ impl Session {
         self.sched.encoded(now, job, true);
         Ok(true)
     }
+}
+
+/// The primary display, if Windows lists one right now.
+fn primary_display() -> Option<DisplayId> {
+    let displays = display::enumerate().ok()?;
+    displays.iter().find(|o| o.info.primary).map(|o| o.info.id)
 }
 
 fn same_luid(a: LUID, b: LUID) -> bool {

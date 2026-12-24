@@ -9,6 +9,7 @@ mod mf;
 mod mode;
 mod nvenc;
 mod pipeline;
+mod recover;
 
 use windows::Win32::Foundation::{HANDLE, HMODULE};
 use windows::Win32::Graphics::Direct3D::{
@@ -341,6 +342,13 @@ impl Gpu {
             });
         }
         Ok(Self { device, context })
+    }
+
+    /// Whether the device is gone for good (the driver was reset or updated, or the GPU removed):
+    /// only a new one can capture or encode again.
+    pub(crate) fn lost(&self) -> bool {
+        // SAFETY: no preconditions.
+        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
     }
 }
 

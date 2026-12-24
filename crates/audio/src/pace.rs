@@ -38,6 +38,8 @@ pub(crate) struct Pace {
     filled: bool,
     last_data: Instant,
     zeros: Vec<f32>,
+    /// What the next silence starts with: the end of the sound, if a resampler still held it.
+    tail: Vec<f32>,
 }
 
 impl Pace {
@@ -48,6 +50,7 @@ impl Pace {
             filled: true,
             last_data: now,
             zeros: vec![0.0; MAX_SILENCE_FRAMES as usize * FRAME_SAMPLES * CHANNELS],
+            tail: vec![],
         }
     }
 
@@ -82,11 +85,13 @@ impl Pace {
         encoder.push(samples, captured_at, emit)
     }
 
-    /// Sends the silence that is due when the device has nothing.
+    /// Sends the silence that is due when the device has nothing. It is made here and does not go
+    /// through the resampler, so when it starts, `flush` is to give out what that still holds.
     pub(crate) fn idle(
         &mut self,
         encoder: &mut OpusFrameEncoder,
         now: Instant,
+        flush: impl FnOnce(&mut Vec<f32>),
         emit: &mut impl FnMut(AudioPacket),
     ) -> Result<()> {
         if self.quiet == 0 && now.duration_since(self.last_data) < SOUND_LATE {
@@ -94,7 +99,10 @@ impl Pace {
         }
         let until = now.checked_sub(SILENCE_BEHIND).unwrap_or(now);
         let frames = self.behind(encoder, until) / FRAME_MICROS;
-        self.filled |= frames > 0;
+        if frames > 0 && !self.filled {
+            self.filled = true;
+            flush(&mut self.tail);
+        }
         self.silence(encoder, frames, until, emit)
     }
 
@@ -114,10 +122,19 @@ impl Pace {
         let from = until
             .checked_sub(FRAME_DURATION * frames as u32)
             .unwrap_or(until);
-        let samples = &self.zeros[..frames as usize * FRAME_SAMPLES * CHANNELS];
+        let length = frames as usize * FRAME_SAMPLES * CHANNELS;
+        let samples = if self.tail.is_empty() {
+            &self.zeros[..length]
+        } else {
+            // In place of the first silence, not before it: a part of a frame more, and every later
+            // packet would wait for the rest.
+            self.tail.resize(length, 0.0);
+            &self.tail[..]
+        };
         let drift = encoder.drift();
         encoder.push(samples, from, emit)?;
         encoder.set_drift(drift);
+        self.tail.clear();
         Ok(())
     }
 
@@ -134,6 +151,7 @@ impl Pace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::convert::{Converter, InputFormat, SampleFormat};
     use bytes::Bytes;
 
     const PACKET: Duration = FRAME_DURATION;
@@ -173,6 +191,9 @@ mod tests {
         sound: usize,
         /// After each packet of sound: the clock's end minus the real time of the packet's end.
         lead: Vec<(Duration, i64)>,
+        /// What a resampler would still hold when silence starts, and how often it was asked for.
+        tail: Vec<f32>,
+        flushes: usize,
     }
 
     impl Rig {
@@ -191,6 +212,8 @@ mod tests {
                 sent: vec![],
                 sound: 0,
                 lead: vec![],
+                tail: vec![],
+                flushes: 0,
             }
         }
 
@@ -203,8 +226,12 @@ mod tests {
             while self.now + poll <= end {
                 self.now += poll;
                 let mut emit = keep(&mut self.sent, self.now);
+                let flush = |out: &mut Vec<f32>| {
+                    self.flushes += 1;
+                    out.extend_from_slice(&self.tail);
+                };
                 self.pace
-                    .idle(&mut self.encoder, self.start + self.now, &mut emit)
+                    .idle(&mut self.encoder, self.start + self.now, flush, &mut emit)
                     .unwrap();
             }
             self.now = end;
@@ -212,10 +239,7 @@ mod tests {
 
         /// The loop finds `packets` 10 ms packets at once; the last was captured up to now.
         fn read(&mut self, packets: u32, level: f32) {
-            // A tone, because the encoder filters a constant out.
-            let samples: Vec<f32> = (0..FRAME_SAMPLES * CHANNELS)
-                .map(|i| ((i / CHANNELS) as f32 / 48.0 * std::f32::consts::TAU).sin() * level)
-                .collect();
+            let samples = tone(level);
             for left in (1..=packets).rev() {
                 self.give(&samples, PACKET * left);
                 if level != 0.0 {
@@ -308,6 +332,13 @@ mod tests {
 
     fn ms(ms: u64) -> Duration {
         Duration::from_millis(ms)
+    }
+
+    /// 10 ms of a tone, because the encoder filters a constant out.
+    fn tone(level: f32) -> Vec<f32> {
+        (0..FRAME_SAMPLES * CHANNELS)
+            .map(|i| ((i / CHANNELS) as f32 / 48.0 * std::f32::consts::TAU).sin() * level)
+            .collect()
     }
 
     #[test]
@@ -572,6 +603,55 @@ mod tests {
             assert!(low >= -10_000 && high <= 20_000, "{low} to {high} us");
             rig.all_heard(&given);
         }
+    }
+
+    #[test]
+    fn what_a_resampler_holds_goes_out_at_the_start_of_the_silence() {
+        let play = |tail: Vec<f32>| {
+            let mut rig = Rig::new();
+            rig.tail = tail;
+            rig.wait(ms(500));
+            assert_eq!(rig.flushes, 0, "there was no sound yet");
+            for stretch in 1..=2 {
+                rig.run(ms(100), PACKET, 0.1);
+                rig.wait(ms(500));
+                assert_eq!(rig.flushes, stretch);
+            }
+            assert_eq!(rig.steps(), []);
+            rig
+        };
+        let without = play(vec![]);
+        without.all_heard(&[10, 10]);
+        // Far longer than a real one, so that it can be told from none.
+        let with = play(tone(0.1));
+        with.all_heard(&[11, 11]);
+        // It takes the place of silence, and no time of its own.
+        assert_eq!(with.sent.len(), without.sent.len());
+    }
+
+    #[test]
+    fn sound_returns_without_the_end_of_the_last() {
+        let mut converter = Converter::new(InputFormat {
+            format: SampleFormat::F32,
+            channels: 2,
+            rate: 44_100,
+        });
+        let mut rig = Rig::new();
+        rig.wait(ms(500));
+        // Sound that breaks off at full level.
+        let mut samples = vec![];
+        converter.push(&0.5f32.to_le_bytes().repeat(441 * CHANNELS), &mut samples);
+        rig.give(&samples, PACKET + converter.delay());
+        rig.now += ms(100);
+        let mut emit = keep(&mut rig.sent, rig.now);
+        let flush = |tail: &mut Vec<f32>| converter.flush(tail);
+        rig.pace
+            .idle(&mut rig.encoder, rig.start + rig.now, flush, &mut emit)
+            .unwrap();
+        samples.clear();
+        converter.push_silence(441, &mut samples);
+        assert_eq!(samples.len(), FRAME_SAMPLES * CHANNELS);
+        assert!(samples.iter().all(|s| *s == 0.0));
     }
 
     /// The clock well ahead of real time, in silence.

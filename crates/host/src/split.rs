@@ -923,17 +923,22 @@ where
                     },
                     f.data,
                 )),
-                Some(RemoteCmd::Audio(p)) => out.send(frame(
-                    &Up::Audio {
-                        sequence: p.sequence,
-                        capture_age_us: age(p.capture_time),
-                        capture_us: Some(p.capture_time),
-                        sent_us: Some(mono_now()),
-                        sample_rate: p.sample_rate,
-                        channels: p.channels,
-                    },
-                    p.data,
-                )),
+                Some(RemoteCmd::Audio(p)) => {
+                    // The time of capture this needs stays in this process, so it is measured to
+                    // here; what is left is the pipe and the network process's queue.
+                    ws_diag::audio_latency::handed(p.capture_time, "pipe");
+                    out.send(frame(
+                        &Up::Audio {
+                            sequence: p.sequence,
+                            capture_age_us: age(p.capture_time),
+                            capture_us: Some(p.capture_time),
+                            sent_us: Some(mono_now()),
+                            sample_rate: p.sample_rate,
+                            channels: p.channels,
+                        },
+                        p.data,
+                    ));
+                }
                 Some(RemoteCmd::Data { channel, binary, data, reply }) => {
                     next_id += 1;
                     replies.insert(next_id, reply);

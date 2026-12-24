@@ -27,17 +27,18 @@ pub fn measure(rate: u32, hz: f64) -> Point {
         })
         .collect();
     let mut out = vec![];
-    Converter::new(InputFormat {
+    let mut converter = Converter::new(InputFormat {
         format: SampleFormat::F32,
         channels: 2,
         rate,
-    })
-    .push(&input, &mut out);
+    });
+    converter.push(&input, &mut out);
     let left: Vec<f64> = out.iter().step_by(2).map(|&v| f64::from(v)).collect();
-    // The converter is one input sample late, and starts from silence.
-    let step = f64::from(rate) / 48_000.0;
-    let time = |m: usize| (m as f64 * step - 1.0) / f64::from(rate);
-    let skip = 16;
+    // The converter is late by its filter's delay, and starts from silence, which takes twice that
+    // to leave the filter.
+    let delay = converter.delay().as_secs_f64();
+    let time = |m: usize| m as f64 / 48_000.0 - delay;
+    let skip = (2.0 * delay * 48_000.0).ceil() as usize + 16;
     let body = &left[skip..];
     let power =
         |v: &mut dyn Iterator<Item = f64>| v.map(|v| v * v).sum::<f64>() / body.len() as f64;

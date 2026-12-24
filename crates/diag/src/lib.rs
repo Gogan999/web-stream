@@ -1,5 +1,7 @@
 //! An opt-in log (`WS_DIAG`) for chasing freezes and unexpected keyframes.
 
+pub mod audio_latency;
+
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::Write;

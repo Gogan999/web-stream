@@ -301,6 +301,11 @@ impl OpusFrameEncoder {
                 // and the next packet sent carries its own capture time.
                 let capture_time = self.stamp(wall, self.frame_samples);
                 if self.send(len) {
+                    // For the `audio_latency` line, which is about sound. Not `capture_time`: the
+                    // sample clock may be a little off real time.
+                    if ws_diag::enabled() && !is_silent(&self.pending) {
+                        ws_diag::audio_latency::captured(capture_time, wall);
+                    }
                     emit(AudioPacket {
                         direction: AudioDirection::Playback,
                         sequence: self.next_sequence,

@@ -171,9 +171,15 @@ fn init_client(device: &IMMDevice) -> Result<(IAudioClient, InputFormat)> {
         };
         return Ok((client, f));
     }
-    debug!("engine conversion unavailable, capturing the mix format");
     let client = activate(device)?;
     let (input, raw) = mix_format(&client)?;
+    // At info, so that logs show how often the fallback is in use (GOAL-50 D5). The converter says
+    // whether it also has to resample.
+    info!(
+        ?input,
+        error = ?converted.err(),
+        "Windows does not convert this output to 48 kHz stereo; capturing its own format"
+    );
     // SAFETY: `raw` holds the device's own mix format.
     unsafe {
         client.Initialize(
@@ -262,6 +268,8 @@ fn capture(
 ) -> Result<End> {
     let frame_bytes = stream.converter.input().frame_bytes();
     let rate = stream.converter.input().rate as f64;
+    // What the converter gives out was captured this much earlier than what went in with it.
+    let filter_delay = stream.converter.delay();
     let mut samples = Vec::with_capacity(SAMPLE_RATE as usize / 50 * 2);
     let mut current_bitrate = tuning.bitrate.load(Ordering::Relaxed);
     let mut current_frame_ms = tuning.frame_ms.load(Ordering::Relaxed);
@@ -336,7 +344,7 @@ fn capture(
             // SAFETY: releases exactly what GetBuffer returned.
             unsafe { stream.capture.ReleaseBuffer(frames)? };
             let captured_at = now
-                .checked_sub(Duration::from_secs_f64(queued as f64 / rate))
+                .checked_sub(Duration::from_secs_f64(queued as f64 / rate) + filter_delay)
                 .unwrap_or(now);
             pace.push(encoder, &samples, captured_at, now, send)?;
             got_data = true;
@@ -344,7 +352,7 @@ fn capture(
 
         let now = Instant::now();
         if !got_data {
-            pace.idle(encoder, now, send)?;
+            pace.idle(encoder, now, |tail| stream.converter.flush(tail), send)?;
         }
 
         if config.device.is_none() && now.duration_since(last_default_check) >= DEFAULT_DEVICE_CHECK

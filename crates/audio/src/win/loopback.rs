@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient,
-    IAudioClient, IMMDevice, WAVEFORMATEX,
+    AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
+    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient, IMMDevice,
+    WAVEFORMATEX,
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
 use ws_proto::AudioPacket;
@@ -24,8 +25,9 @@ use crate::convert::{Converter, InputFormat, SAMPLE_RATE, SampleFormat};
 use crate::encode::{FRAME_DURATION, FRAME_SAMPLES, OpusFrameEncoder};
 use crate::{AudioError, LoopbackConfig, Result};
 
-/// 20 ms of engine buffer.
-const BUFFER_HNS: i64 = 200_000;
+/// 100 ms of engine buffer. Windows delivers several periods at once when an idle device wakes, and
+/// loses what does not fit. Packets are read as they arrive, so the size adds no delay.
+const BUFFER_HNS: i64 = 1_000_000;
 /// Silence is sent after this long without packets.
 const SILENCE_AFTER: Duration = Duration::from_millis(30);
 /// At most 100 ms of silence per fill.
@@ -268,6 +270,8 @@ fn capture(
     let mut current_frame_ms = tuning.frame_ms.load(Ordering::Relaxed);
     let mut audio_end = Instant::now();
     let mut last_default_check = Instant::now();
+    let mut first_buffer = true;
+    let mut discontinuities = 0u64;
 
     while !stop.load(Ordering::Relaxed) {
         // SAFETY: valid event handle owned by `stream`.
@@ -310,6 +314,14 @@ fn capture(
                 };
                 (frames, flags, bytes)
             };
+            // Windows sets it on a stream's first buffer too, where it means nothing.
+            if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 && !first_buffer {
+                discontinuities += 1;
+                if discontinuities.is_power_of_two() {
+                    debug!(discontinuities, "captured audio has a gap");
+                }
+            }
+            first_buffer = false;
             samples.clear();
             if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
                 stream.converter.push_silence(frames as usize, &mut samples);

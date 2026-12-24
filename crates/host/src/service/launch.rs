@@ -839,3 +839,100 @@ impl Drop for SecurityDescriptor {
         unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::os::windows::io::{IntoRawHandle, OwnedHandle};
+    use std::os::windows::process::CommandExt;
+    use std::process::{ChildStdin, Command, Stdio};
+    use std::time::Instant;
+
+    use super::*;
+
+    /// Far longer than a wait takes that something ends.
+    const LONG: Duration = Duration::from_secs(60);
+    /// For a wait nothing ends. A failed wait returns after `SUPERVISE_POLL`, so this has to be
+    /// longer to tell the two apart.
+    const SHORT: Duration = Duration::from_secs(1);
+
+    /// A process that runs until its input is dropped: cmd, reading its commands from there.
+    fn child() -> (Child, ChildStdin) {
+        let mut process = Command::new("cmd.exe")
+            .args(["/d", "/q"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .spawn()
+            .unwrap();
+        let input = process.stdin.take().unwrap();
+        let pid = process.id();
+        let process = OwnedHandle::from(process).into_raw_handle();
+        let child = Child {
+            process: Owned(HANDLE(process)),
+            // None: only `kill` uses it.
+            job: Owned(HANDLE::default()),
+            session: 0,
+            pid,
+        };
+        (child, input)
+    }
+
+    /// How long `wait_or` took.
+    fn wait_or(child: &Child, signal: Signal, timeout: Duration) -> Duration {
+        let start = Instant::now();
+        child.wait_or(signal, timeout);
+        start.elapsed()
+    }
+
+    /// Whether a wait of [`SHORT`] ran its full time, give or take the timer's resolution.
+    fn timed_out(took: Duration) -> bool {
+        took >= SHORT - Duration::from_millis(100)
+    }
+
+    #[test]
+    fn a_signal_set_before_the_wait_ends_one_wait() {
+        let (child, _input) = child();
+        let signal = Signal::new().unwrap();
+        signal.set();
+        assert!(wait_or(&child, signal, LONG) < LONG / 2);
+        assert!(timed_out(wait_or(&child, signal, SHORT)), "used up");
+        assert!(!child.wait(Duration::ZERO), "still running");
+    }
+
+    #[test]
+    fn a_signal_from_another_thread_ends_the_wait() {
+        let (child, _input) = child();
+        let signal = Signal::new().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                signal.set();
+            });
+            assert!(wait_or(&child, signal, LONG) < LONG / 2);
+        });
+        assert!(!child.wait(Duration::ZERO), "still running");
+    }
+
+    #[test]
+    fn the_process_exiting_ends_the_wait() {
+        let (child, input) = child();
+        let signal = Signal::new().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                drop(input);
+            });
+            assert!(wait_or(&child, signal, LONG) < LONG / 2);
+        });
+        assert!(child.wait(Duration::ZERO), "exited");
+    }
+
+    #[test]
+    fn a_wait_nothing_ends_times_out() {
+        let (child, _input) = child();
+        let signal = Signal::new().unwrap();
+        assert!(timed_out(wait_or(&child, signal, SHORT)));
+        assert!(!child.wait(Duration::ZERO), "still running");
+    }
+}

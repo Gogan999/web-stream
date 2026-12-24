@@ -110,7 +110,10 @@ mod unseen {
             let wanted = WANTED.swap(false, Ordering::Relaxed);
             let now = (Instant::now(), win::window_thread_time());
             let used = self.last.replace(now).map(|(at, time)| {
-                let used = now.1.zip(time).map(|(now, before)| now.saturating_sub(before));
+                let used = now
+                    .1
+                    .zip(time)
+                    .map(|(now, before)| now.saturating_sub(before));
                 (used, now.0.duration_since(at))
             });
             let pass = wanted || needs_pass(used);

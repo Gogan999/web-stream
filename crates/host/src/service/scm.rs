@@ -411,8 +411,11 @@ enum Wake {
 
 fn run_service() -> anyhow::Result<()> {
     let (tx, rx) = mpsc::channel();
+    let polls = crate::footprint::wakeups_old();
+    // Not a diagnostic line, see `wakeups_old`.
+    tracing::info!("measurement switch WS_G50_WAKEUPS: old={polls}");
     // Without it the supervisor polls, as before.
-    let signal = if crate::footprint::wakeups_old() {
+    let signal = if polls {
         None
     } else {
         launch::Signal::new()

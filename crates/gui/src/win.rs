@@ -307,9 +307,8 @@ pub fn hide_window() {
 /// Whether the window is hidden or minimized, so Windows doesn't have it paint.
 pub fn is_unseen() -> bool {
     // SAFETY: only asks; a window that is gone counts as hidden.
-    window().is_some_and(|hwnd| unsafe {
-        !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool()
-    })
+    window()
+        .is_some_and(|hwnd| unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() })
 }
 
 /// Has the window paint once although nobody sees it, with the message Windows only sends to one
@@ -339,7 +338,9 @@ pub fn window_thread_time() -> Option<Duration> {
     got.ok()?;
     // In units of 100 ns.
     let units = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
-    Some(Duration::from_nanos((units(times[2]) + units(times[3])) * 100))
+    Some(Duration::from_nanos(
+        (units(times[2]) + units(times[3])) * 100,
+    ))
 }
 
 /// Puts the icon in the tray. What its handlers do runs inside a call from Windows, so a panic

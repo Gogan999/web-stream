@@ -106,8 +106,9 @@ fn open() -> Option<Sink> {
                 while let Ok(line) = rx.try_recv() {
                     let _ = writeln!(out, "{line}");
                 }
-                // Lines are dropped only while the queue is full, so there is always a line after
-                // them to bring the count here.
+                // Lines are dropped only while the queue is full, so the lines still in it usually
+                // bring the count here. One counted just after this waits for the next line, and is
+                // never reported if none comes.
                 if let Some(sink) = SINK.get().and_then(Option::as_ref) {
                     let dropped = sink.dropped.swap(0, Ordering::Relaxed);
                     if dropped > 0 {

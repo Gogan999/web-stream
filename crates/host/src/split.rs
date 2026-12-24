@@ -557,6 +557,7 @@ pub async fn serve_network_with(
     // process did all day (GOAL-50 E12). A connection announces itself with an event, which brings
     // the loop round, and by then a tick is overdue: the first look comes at once.
     let always_poll = footprint::wakeups_old();
+    ws_diag::diag!("g50_switch", "name=WS_G50_WAKEUPS old={always_poll}");
     let result = loop {
         let hold_end = reporter.due();
         tokio::select! {

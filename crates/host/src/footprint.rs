@@ -51,14 +51,13 @@ fn workers(old: bool, cores: usize) -> Option<usize> {
     (!old).then(|| cores.min(WORKERS))
 }
 
-/// Whether `WS_G50_WAKEUPS=old` asked for the idle polls from before GOAL-50.
+/// Whether `WS_G50_WAKEUPS=old` asked for the idle polls from before GOAL-50. The caller logs it:
+/// the network process to the diagnostic log, the service to its own. A diagnostic log of the
+/// service's would hold that one line, and a session host started in the same second would overwrite
+/// it.
 pub(crate) fn wakeups_old() -> bool {
     static OLD: OnceLock<bool> = OnceLock::new();
-    *OLD.get_or_init(|| {
-        let old = is_old(std::env::var("WS_G50_WAKEUPS").ok().as_deref());
-        ws_diag::diag!("g50_switch", "name=WS_G50_WAKEUPS old={old}");
-        old
-    })
+    *OLD.get_or_init(|| is_old(std::env::var("WS_G50_WAKEUPS").ok().as_deref()))
 }
 
 /// What a switch's value means; anything but `old` is the default.

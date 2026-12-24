@@ -763,6 +763,50 @@ mod tests {
         format!("http://127.0.0.1:{port}/setup.exe")
     }
 
+    /// GitHub answers `releases/latest/download/...` with a redirect to the release's own file.
+    #[test]
+    fn a_check_follows_the_redirect_to_the_newest_manifest() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let body = manifest("0.3.0", 5000, SHA);
+            let answers = [
+                "HTTP/1.1 302 Found\r\nLocation: /v0.3.0/manifest.json\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string(),
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+            ];
+            answers.map(|answer| {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut req = [0u8; 2048];
+                let n = s.read(&mut req).unwrap();
+                s.write_all(answer.as_bytes()).unwrap();
+                let head = String::from_utf8_lossy(&req[..n]).into_owned();
+                head.lines().next().unwrap_or_default().to_string()
+            })
+        });
+        let found = check_url(
+            &agent(false),
+            &format!("{base}/latest/manifest.json"),
+            "0.2.0",
+            TIMEOUT,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(found.version, "0.3.0");
+        assert_eq!(found.name, "web-stream-setup-0.3.0.exe");
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                "GET /latest/manifest.json HTTP/1.1",
+                "GET /v0.3.0/manifest.json HTTP/1.1"
+            ]
+        );
+    }
+
     #[test]
     fn a_manifest_that_stalls_after_its_headers_fails_the_check() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1003,7 +1047,8 @@ mod tests {
         assert!(Prefs::load(dir.path()).notify_on_start);
     }
 
-    /// Against the live release: `cargo test -p ws-host-gui live_manifest -- --ignored`.
+    /// Against the live release, for what a local server can't show: that GitHub serves a manifest
+    /// this app reads, over HTTPS. `cargo test -p ws-host-gui live_manifest -- --ignored`.
     #[test]
     #[ignore = "needs the internet"]
     fn live_manifest_parses() {

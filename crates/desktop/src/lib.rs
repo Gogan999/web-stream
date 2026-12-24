@@ -53,6 +53,13 @@ mod imp {
         Some(String::from_utf16_lossy(&buf[..len]))
     }
 
+    /// Whether a thread on the desktop `current` should move to `input`, the one with the input.
+    /// An input desktop without a readable name is not followed: nothing would tell it from the
+    /// one the thread is on, so every call would switch again.
+    fn should_follow(current: Option<&str>, input: Option<&str>) -> bool {
+        input.is_some() && current != input
+    }
+
     /// Attaches the calling thread to the desktop that receives input now, if it is on another one.
     pub fn follow_input_desktop() -> bool {
         // SAFETY: plain calls; the returned handle is closed or kept below.
@@ -74,7 +81,7 @@ mod imp {
             let _ = unsafe { CloseDesktop(input) };
             return false;
         };
-        if input_name.is_none() || name(current) == input_name {
+        if !should_follow(name(current).as_deref(), input_name.as_deref()) {
             // SAFETY: we opened `input` and nothing uses it.
             let _ = unsafe { CloseDesktop(input) };
             return false;
@@ -145,6 +152,46 @@ mod imp {
             let _ = unsafe { CloseHandle(self.0) };
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn follows_only_a_named_desktop_it_is_not_on() {
+            // The lock screen and UAC prompts are on Winlogon.
+            assert!(should_follow(Some("Default"), Some("Winlogon")));
+            assert!(should_follow(Some("Winlogon"), Some("Default")));
+            assert!(!should_follow(Some("Default"), Some("Default")));
+            assert!(should_follow(None, Some("Default")));
+            assert!(!should_follow(Some("Default"), None));
+            assert!(!should_follow(None, None));
+        }
+
+        #[test]
+        fn reads_a_desktops_name() {
+            // SAFETY: the current thread's desktop handle needs no closing.
+            let current = unsafe { GetThreadDesktop(GetCurrentThreadId()) }.unwrap();
+            assert!(name(current).is_some_and(|n| !n.is_empty()));
+            assert_eq!(name(HDESK::default()), None);
+        }
+
+        #[test]
+        fn a_followed_desktop_is_not_followed_again() {
+            // Whatever the first call did (nothing, unless the tests run on another desktop than
+            // the one with the input), the thread is where it should be afterwards.
+            follow_input_desktop();
+            assert!(!follow_input_desktop());
+        }
+
+        #[test]
+        fn only_localsystem_is_the_system() {
+            // LocalSystem's profile folder is in System32, nobody else's is.
+            let system = std::env::var("USERPROFILE")
+                .is_ok_and(|p| p.to_ascii_lowercase().ends_with(r"\config\systemprofile"));
+            assert_eq!(running_as_system(), system);
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -156,6 +203,17 @@ mod imp {
 
     pub fn running_as_system() -> bool {
         false
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn there_is_nothing_to_follow() {
+            assert!(!follow_input_desktop());
+            assert!(!running_as_system());
+        }
     }
 }
 

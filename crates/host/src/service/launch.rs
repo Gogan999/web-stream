@@ -200,14 +200,7 @@ fn spawn_as(
         .context("log handle")?;
     let job = kill_on_close_job()?;
 
-    let mut command_line: Vec<u16> = std::iter::once(exe.display().to_string())
-        .chain(args.iter().cloned())
-        .map(|a| quote_arg(&a))
-        .collect::<Vec<_>>()
-        .join(" ")
-        .encode_utf16()
-        .chain([0])
-        .collect();
+    let mut command_line = wide(&command_line(exe, args));
     let exe_w = wide(&exe.display().to_string());
     let dir_w = wide(
         &exe.parent()
@@ -284,6 +277,15 @@ fn spawn_as(
         session,
         pid: pi.dwProcessId,
     })
+}
+
+/// The command line that gives a program `exe` and `args` back as its arguments.
+fn command_line(exe: &Path, args: &[String]) -> String {
+    std::iter::once(exe.display().to_string())
+        .chain(args.iter().cloned())
+        .map(|a| quote_arg(&a))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The service's SYSTEM token, as a primary token in `session` without the privileges the host
@@ -675,6 +677,13 @@ pub fn label_file(path: &Path, sddl: &str) -> anyhow::Result<()> {
     set_label(path, sddl, false)
 }
 
+/// Whether something with these attributes is a folder (or file, without `want_dir`) itself, not a
+/// junction or link to one elsewhere: SYSTEM must not be led to change another's permissions.
+fn is_plain(attributes: FILE_FLAGS_AND_ATTRIBUTES, want_dir: bool) -> bool {
+    attributes.contains(FILE_ATTRIBUTE_DIRECTORY) == want_dir
+        && !attributes.contains(FILE_ATTRIBUTE_REPARSE_POINT)
+}
+
 fn set_label(path: &Path, sddl: &str, want_dir: bool) -> anyhow::Result<()> {
     let sd = SecurityDescriptor::new(sddl)?;
     let mut present = windows::core::BOOL::default();
@@ -703,10 +712,7 @@ fn set_label(path: &Path, sddl: &str, want_dir: bool) -> anyhow::Result<()> {
     unsafe { GetFileInformationByHandle(handle.0, &mut info) }
         .context("GetFileInformationByHandle")?;
     let attributes = FILE_FLAGS_AND_ATTRIBUTES(info.dwFileAttributes);
-    if attributes.contains(FILE_ATTRIBUTE_DIRECTORY) != want_dir
-        || attributes.contains(FILE_ATTRIBUTE_REPARSE_POINT)
-        || (!want_dir && info.nNumberOfLinks != 1)
-    {
+    if !is_plain(attributes, want_dir) || (!want_dir && info.nNumberOfLinks != 1) {
         anyhow::bail!(
             "{} is not a plain {}",
             path.display(),
@@ -755,9 +761,7 @@ fn set_dacl(path: &Path, sddl: &str, want_dir: bool) -> anyhow::Result<()> {
     unsafe { GetFileInformationByHandle(dir.0, &mut info) }
         .context("GetFileInformationByHandle")?;
     let attributes = FILE_FLAGS_AND_ATTRIBUTES(info.dwFileAttributes);
-    if attributes.contains(FILE_ATTRIBUTE_DIRECTORY) != want_dir
-        || attributes.contains(FILE_ATTRIBUTE_REPARSE_POINT)
-    {
+    if !is_plain(attributes, want_dir) {
         let what = if want_dir { "folder" } else { "file" };
         anyhow::bail!("{} is not a plain {what}", path.display());
     }
@@ -808,5 +812,124 @@ impl Drop for SecurityDescriptor {
     fn drop(&mut self) {
         // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
         unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::os::windows::io::FromRawHandle;
+
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_NORMAL};
+
+    use super::*;
+
+    #[test]
+    fn a_command_line_quotes_the_exe_and_each_argument_that_needs_it() {
+        let exe = Path::new(r"C:\Program Files\web-stream\ws-host.exe");
+        let args = ["service".to_string(), String::new(), r"D:\my data\".into()];
+        assert_eq!(
+            command_line(exe, &args),
+            r#""C:\Program Files\web-stream\ws-host.exe" service "" "D:\my data\\""#
+        );
+        assert_eq!(command_line(Path::new("a.exe"), &[]), "a.exe");
+    }
+
+    #[test]
+    fn wide_strings_end_with_a_nul() {
+        assert_eq!(wide("aé"), [0x61, 0xe9, 0]);
+        assert_eq!(wide(""), [0]);
+    }
+
+    #[test]
+    fn a_log_goes_on_until_it_is_large_and_then_starts_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.log");
+        let old = dir.path().join("host.log.old");
+        let write = |text: &str| {
+            let mut log = open_log(&path).unwrap();
+            log.write_all(text.as_bytes()).unwrap();
+        };
+        write("one ");
+        write("two");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one two");
+        assert!(!old.exists());
+
+        let log = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        log.set_len(MAX_LOG).unwrap();
+        drop(open_log(&path).unwrap());
+        assert!(!old.exists(), "not over the limit yet");
+        log.set_len(MAX_LOG + 1).unwrap();
+        drop(log);
+        write("three");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "three");
+        assert_eq!(std::fs::metadata(&old).unwrap().len(), MAX_LOG + 1);
+    }
+
+    /// A mistyped one would only fail on a PC with the service, as SYSTEM.
+    #[test]
+    fn the_security_descriptors_and_sids_are_valid() {
+        for sddl in [
+            DATA_DIR_SDDL,
+            DATA_FILE_SDDL,
+            NETWORK_DIR_SDDL,
+            NETWORK_DIR_LABEL_SDDL,
+            NETWORK_FILE_LABEL_SDDL,
+            LINK_SDDL,
+        ] {
+            assert!(SecurityDescriptor::new(sddl).is_ok(), "{sddl}");
+        }
+        assert!(SecurityDescriptor::new("D:P(A;;FA;;;nobody)").is_err());
+        for sid in [LOW_INTEGRITY_SID, EVERYONE_SID, RESTRICTED_SID] {
+            assert!(Sid::new(sid).is_ok(), "{sid}");
+        }
+        assert!(Sid::new("S-one").is_err());
+    }
+
+    #[test]
+    fn a_link_is_never_plain() {
+        let dir = FILE_ATTRIBUTE_DIRECTORY;
+        let link = FILE_ATTRIBUTE_REPARSE_POINT;
+        assert!(is_plain(dir, true));
+        assert!(!is_plain(dir, false));
+        for file in [FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_ARCHIVE] {
+            assert!(is_plain(file, false));
+            assert!(!is_plain(file, true));
+            assert!(!is_plain(file | link, false));
+        }
+        assert!(!is_plain(dir | link, true));
+        assert!(!is_plain(dir | link, false));
+    }
+
+    /// Refused before anything is changed.
+    #[test]
+    fn permissions_go_only_on_the_kind_of_thing_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a");
+        std::fs::write(&file, "x").unwrap();
+        for e in [
+            secure_dir(&file, DATA_DIR_SDDL),
+            secure_file(dir.path(), DATA_FILE_SDDL),
+            label_dir(&file, NETWORK_DIR_LABEL_SDDL),
+            label_file(dir.path(), NETWORK_FILE_LABEL_SDDL),
+        ] {
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains("is not a plain"), "{e}");
+        }
+        std::fs::write(&file, "still writable").unwrap();
+    }
+
+    #[test]
+    fn the_alive_pipe_tells_whether_anything_was_written() {
+        let (read, write) = alive_pipe().unwrap();
+        assert!(!pipe_has_data(&read));
+        // SAFETY: an open pipe handle that `file` owns from here on: `write` is forgotten.
+        let mut file = unsafe { File::from_raw_handle(write.0.0) };
+        std::mem::forget(write);
+        file.write_all(&[1]).unwrap();
+        assert!(pipe_has_data(&read));
+        // Still there once the writer has gone, which is when the service looks.
+        drop(file);
+        assert!(pipe_has_data(&read));
     }
 }

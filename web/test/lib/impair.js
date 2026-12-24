@@ -53,6 +53,19 @@ export function createShaper(seed = 1) {
   };
 }
 
+// A link rate that changes: `60000/68:8000/98:60000` is 60 Mb/s, 8 from second 68 and 60 again from
+// second 98. 0 is no limit. As [[second, kb/s], ...].
+export function parseRate(text) {
+  const steps = text.split('/').map((step, i) => {
+    const [at, kbps] = i ? step.split(':').map(Number) : [0, Number(step)];
+    return [at, kbps];
+  });
+  if (steps.some(([at, kbps], i) => !(kbps >= 0) || (i && !(at > steps[i - 1][0])))) throw new Error(`no such rate: ${text}`);
+  return steps;
+}
+
+export const rateAt = (steps, second) => steps.findLast(([at]) => at <= second)?.[1] ?? steps[0][1];
+
 export async function startImpairment({ port, host = '127.0.0.1', seed = 1 }) {
   const shaper = createShaper(seed);
   const stats = { down: { sent: 0, lost: 0, queueDrops: 0 }, up: { sent: 0, lost: 0, queueDrops: 0 } };

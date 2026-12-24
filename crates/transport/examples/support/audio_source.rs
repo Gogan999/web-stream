@@ -3,8 +3,8 @@
 
 use std::io::BufRead;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use ws_audio::encode::OpusFrameEncoder;
@@ -23,6 +23,8 @@ const VIDEO_FPS: u32 = 60;
 const BWE_HEADROOM: f64 = 0.75;
 const MIN_VIDEO_KBPS: u32 = 500;
 const NON_VIDEO_BPS: u64 = 500_000;
+/// A frame of a still picture, in bytes.
+const STILL_FRAME: usize = 200;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -39,19 +41,25 @@ pub struct Args {
     /// Samples per channel.
     lead: usize,
     video_cap: u32,
+    ceiling_bps: Option<u64>,
+    /// How long after sending starts the video is a still picture.
+    still: Duration,
 }
 
 impl Args {
-    /// `<port> <web root> <signal> <kb/s> <frame ms> <lead ms> [plain|red|auto [video kb/s]]`
+    /// `<port> <web root> <signal> <kb/s> <frame ms> <lead ms>
+    /// [plain|red|auto [video kb/s [ceiling b/s [still ms]]]]`
     pub fn parse(args: &[String]) -> Result<Self, Error> {
         let (args, rest) = args.split_at(args.len().min(6));
         let [port, web_root, signal, kbps, frame_ms, lead_ms] = args else {
             return Err(
                 "arguments: <port> <web root> <signal> <kb/s> <frame ms> <lead ms> \
-                 [mode [video kb/s]]"
+                 [mode [video kb/s [ceiling b/s [still ms]]]]"
                     .into(),
             );
         };
+        let ceiling_bps: u64 = rest.get(2).map_or(Ok(0), |v| v.parse())?;
+        let still_ms: u64 = rest.get(3).map_or(Ok(0), |v| v.parse())?;
         Ok(Self {
             port: port.parse()?,
             web_root: PathBuf::from(web_root),
@@ -70,13 +78,18 @@ impl Args {
             frame_ms: frame_ms.parse()?,
             lead: lead_ms.parse::<usize>()? * 48,
             video_cap: rest.get(1).map_or(Ok(0), |v| v.parse())?,
+            ceiling_bps: (ceiling_bps > 0).then_some(ceiling_bps),
+            still: Duration::from_millis(still_ms),
         })
     }
 
-    /// The bandwidth ceiling the host would set for this video; `None` without any.
+    /// The bandwidth ceiling: the one asked for (0 asks for none), or what the host would set for this
+    /// video. `None` without either.
     pub fn max_bitrate(&self) -> Option<u64> {
-        (self.video_cap > 0)
-            .then(|| (f64::from(self.video_cap) * 1000.0 / BWE_HEADROOM) as u64 + NON_VIDEO_BPS)
+        self.ceiling_bps.or_else(|| {
+            (self.video_cap > 0)
+                .then(|| (f64::from(self.video_cap) * 1000.0 / BWE_HEADROOM) as u64 + NON_VIDEO_BPS)
+        })
     }
 }
 
@@ -88,19 +101,31 @@ pub async fn run(
     mut events: Events,
     ended: impl FnOnce() + Send + 'static,
 ) {
-    let video = Arc::new(Video::default());
+    // Said back, as a build that does not know the argument would run without it.
+    match args.max_bitrate() {
+        Some(bps) => println!("CEILING {bps}"),
+        None => println!("CEILING default"),
+    }
+    let video = Arc::new(Video {
+        still: args.still,
+        ..Default::default()
+    });
     let video_cap = args.video_cap;
     video.follow(TransportConfig::default().initial_bitrate_bps, video_cap);
     // Off while the lead goes out, whatever the mode.
     transport.force_audio_redundancy(Some(false));
     let redundant = Arc::new(AtomicBool::new(false));
     let force = args.force;
+    let started = Instant::now();
     std::thread::spawn({
         let (transport, redundant) = (transport.clone(), redundant.clone());
+        let video = video.clone();
         move || {
             let mut line = String::new();
             let mut stdin = std::io::stdin().lock();
             if stdin.read_line(&mut line).unwrap_or(0) > 0 {
+                println!("PLAY t={:.2}", started.elapsed().as_secs_f32());
+                let _ = video.playing.set(Instant::now());
                 if let Err(e) = send(&transport, &args, redundant) {
                     println!("FAILED {e}");
                 }
@@ -110,7 +135,6 @@ pub async fn run(
         }
     });
 
-    let started = Instant::now();
     while let Some(ev) = events.recv().await {
         match ev {
             TransportEvent::Connected => {
@@ -120,7 +144,10 @@ pub async fn run(
                     std::thread::spawn(move || video.send(&transport));
                 }
             }
-            TransportEvent::TargetBitrate(bps) => video.follow(bps, video_cap),
+            TransportEvent::TargetBitrate(bps) => {
+                video.follow(bps, video_cap);
+                println!("TARGET t={:.2} bps={bps}", started.elapsed().as_secs_f32());
+            }
             TransportEvent::KeyframeNeeded(_) => video.keyframe.store(true, Ordering::Relaxed),
             TransportEvent::Stats(s) => {
                 // As the host does, which sizes the frames by it.
@@ -146,6 +173,9 @@ pub async fn run(
 struct Video {
     kbps: AtomicU32,
     keyframe: AtomicBool,
+    /// When the signal started.
+    playing: OnceLock<Instant>,
+    still: Duration,
 }
 
 impl Video {
@@ -157,13 +187,21 @@ impl Video {
         );
     }
 
+    fn is_still(&self) -> bool {
+        !self.still.is_zero() && self.playing.get().is_none_or(|t| t.elapsed() < self.still)
+    }
+
     fn send(&self, transport: &Transport) {
         let start = Instant::now();
         let mut seed = 1u32;
         for index in 0..=u64::MAX {
             let at = start + Duration::from_secs(1) * index as u32 / VIDEO_FPS;
             std::thread::sleep(at.saturating_duration_since(Instant::now()));
-            let len = (self.kbps.load(Ordering::Relaxed) * 1000 / 8 / VIDEO_FPS) as usize;
+            let len = if self.is_still() {
+                STILL_FRAME
+            } else {
+                (self.kbps.load(Ordering::Relaxed) * 1000 / 8 / VIDEO_FPS) as usize
+            };
             // One AV1 frame OBU with its size, then noise.
             let mut data = vec![0x32];
             let mut left = len;

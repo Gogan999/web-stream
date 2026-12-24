@@ -43,6 +43,7 @@ connect, reproduce, then Settings > Save diag log.
 | `browser_keyframe_request` | PLI/FIR from the browser |
 | `cap_cmd` | The capture thread got a keyframe, recover (invalidated or not) or bitrate command, or heard a frame was `lost` on the way out |
 | `bwe`, `encoder_bitrate`, `transport_stats`, `video_egress` | Bandwidth estimate, encoder rate changes, and once-a-second totals (NACKs, PLIs, loss, RTT) |
+| `probe_hold` | Bandwidth probes stopped because the estimate covers the ceiling, or started again |
 | `loop_timer_late` | The transport's timer fired more than 4 ms late (pool busy or coarse timer) |
 | `media_slow_event` | The media task took over 5 ms on one event, holding up those behind it |
 | `send_drop` | The socket refused a packet |

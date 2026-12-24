@@ -2,13 +2,18 @@
 //! encoder and transport, behind the embedded signaling server, sending a signal from a file
 //! instead of captured audio. Driven by `web/test/lib/audio.js`.
 //!
-//! `audio_path <port> <web root> <signal> <kb/s> <frame ms> <lead ms> [plain|red|auto [video kb/s]]`.
+//! `audio_path <port> <web root> <signal> <kb/s> <frame ms> <lead ms> [plain|red|auto [video kb/s
+//! [ceiling b/s [still ms]]]]`.
 //! With `red` every packet after the lead carries the frame before it too; `auto` leaves that to the
 //! transport's own loss policy, as the host does. It listens for media on UDP port `<port>`.
 //!
 //! Audio alone says nothing about the bandwidth estimate, which then only reaches what was sent.
 //! `video kb/s`, the host's video bitrate setting, adds a second stream that follows the estimate as
-//! the host's encoder does. It is noise in AV1 framing: it loads the link but does not decode.
+//! the host's encoder does. It is noise in AV1 framing: it loads the link but does not decode. For
+//! the first `still ms` after sending starts its frames are tiny, as for a picture that stands still.
+//!
+//! `ceiling b/s` is what the estimate is probed up to. Without it, or with 0, that is what the host
+//! would set for the video, and the transport's default without any: far more than the host asks for.
 //!
 //! The signal is interleaved stereo f32le at 48 kHz. Its first `lead ms` go out at 128 kb/s in
 //! 10 ms frames whatever is being measured, so the receiver can always line up with it. Sending

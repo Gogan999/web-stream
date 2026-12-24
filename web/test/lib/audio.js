@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
+import { createShaper, rateAt } from './impair.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const RATE = 48000;
@@ -42,6 +43,8 @@ async function freePort() {
 
 // Opus and RED, as the host offers them.
 const AUDIO_PTS = [111, 63];
+// Resends of AV1, which the sender's video is. The transport's bandwidth probes go out as these too.
+const RESEND_PT = 46;
 
 // Which packets are lost: each on its own, or with `burst` above 1 in runs of that mean length (a
 // two-state Gilbert chain), at the same overall rate. Seeded, so two runs lose the same ones.
@@ -62,16 +65,63 @@ export function lossPattern(rate, burst = 1, seed = 1) {
   };
 }
 
+// Sends each packet when it is due, in order. A timer is up to 16 ms late on Windows, as much as the
+// jitter it is to make, so while anything waits this spins between the relay's other events, and keeps
+// a core busy with it.
+function sendWhenDue() {
+  const waiting = [];
+  let closed = false;
+  const pump = () => {
+    if (closed) return;
+    while (waiting.length && waiting[0].at <= performance.now()) waiting.shift().send();
+    if (waiting.length) setImmediate(pump);
+  };
+  return {
+    push(at, send) {
+      waiting.push({ at, send });
+      if (waiting.length === 1) pump();
+    },
+    close() { closed = true; },
+  };
+}
+
 // Relays UDP between the browser and the host, dropping audio on its way to the browser once
 // `skip` audio packets have gone by. Everything else passes, so feedback reaches the host. `wire`
 // logs every audio packet as the host sent it, dropped or not: its RTP header is not encrypted.
-async function lossyRelay(hostPort, skip, lose) {
-  const stats = { packets: 0, bytes: 0, dropped: 0 };
+// `resends` logs the video resends and padding, bandwidth probes among them.
+//
+// With `link` ({ jitterMs, rate, seed }) everything is held up at random for 0 to `jitterMs`, both
+// ways and in order, and on its way to the browser goes through a link of `rate` (`parseRate` in
+// impair.js, its seconds counted from `start`) that drops what would wait over 200 ms. `at` is when a
+// packet came, `out` when it went on, and `stats.overdueMs` the most this was behind its time.
+async function lossyRelay(hostPort, skip, lose, link = null) {
+  const stats = { packets: 0, bytes: 0, dropped: 0, queueDrops: 0, audioQueueDrops: 0, overdueMs: 0 };
   const wire = [];
+  const resends = [];
   const front = dgram.createSocket('udp4');
   await new Promise((r) => front.bind(0, '127.0.0.1', r));
   const back = new Map();
   let audio = 0;
+  let startedAt = Infinity;
+  const shaper = link && createShaper(link.seed);
+  const lanes = { up: sendWhenDue(), down: sendWhenDue() };
+  // Sends it on, now or later; false if the link has no room for it. Without a link nothing waits.
+  const forward = (dir, size, now, send) => {
+    if (!shaper) {
+      send();
+      return true;
+    }
+    const half = (link.jitterMs ?? 0) / 2;
+    const rateKbps = link.rate ? rateAt(link.rate, Math.max(0, (now - startedAt) / 1000)) : 0;
+    shaper.set({ delayMs: half, jitterMs: half, rateKbps });
+    const { at, drop } = shaper.decide(dir, size, now);
+    if (drop) return false;
+    lanes[dir].push(at, () => {
+      stats.overdueMs = Math.max(stats.overdueMs, performance.now() - at);
+      send();
+    });
+    return true;
+  };
   front.on('message', (msg, from) => {
     const key = `${from.address}:${from.port}`;
     let socket = back.get(key);
@@ -79,9 +129,16 @@ async function lossyRelay(hostPort, skip, lose) {
       socket = dgram.createSocket('udp4');
       back.set(key, socket);
       socket.on('message', (m) => {
-        const isAudio = m.length > 12 && (m[0] & 0xc0) === 0x80 && AUDIO_PTS.includes(m[1] & 0x7f);
+        const now = performance.now();
+        const pt = m.length > 12 && (m[0] & 0xc0) === 0x80 ? m[1] & 0x7f : null;
+        const isAudio = AUDIO_PTS.includes(pt);
+        const packet = { at: now, out: now, dropped: false };
+        if (pt === RESEND_PT) {
+          packet.bytes = m.length;
+          resends.push(packet);
+        }
         if (isAudio) {
-          const packet = { seq: m.readUInt16BE(2), ts: m.readUInt32BE(4), pt: m[1] & 0x7f, at: performance.now(), dropped: false };
+          Object.assign(packet, { seq: m.readUInt16BE(2), ts: m.readUInt32BE(4), pt });
           wire.push(packet);
           if (++audio > skip) {
             stats.packets++;
@@ -93,18 +150,30 @@ async function lossyRelay(hostPort, skip, lose) {
             }
           }
         }
-        front.send(m, from.port, from.address);
+        const sent = forward('down', m.length, now, () => {
+          packet.out = performance.now();
+          front.send(m, from.port, from.address);
+        });
+        if (!sent) {
+          stats.queueDrops++;
+          if (isAudio) stats.audioQueueDrops++;
+          packet.dropped = true;
+        }
       });
       socket.on('error', () => {});
     }
-    socket.send(msg, hostPort, '127.0.0.1');
+    forward('up', msg.length, performance.now(), () => socket.send(msg, hostPort, '127.0.0.1'));
   });
   front.on('error', () => {});
   return {
     port: front.address().port,
     stats,
     wire,
+    resends,
+    start(at) { startedAt = at; },
     close() {
+      lanes.up.close();
+      lanes.down.close();
       for (const socket of back.values()) socket.close();
       front.close();
     },
@@ -221,21 +290,25 @@ async function receive({ bufferMs, recorder }) {
 // the media goes through a relay that drops audio packets after the lead; `relayed` counts them.
 // `relay` puts another relay there instead, made as `lossyRelay` is from the sender's port and the
 // audio packets in the lead, and `cleanRelay` puts one there that loses nothing. Either way `wire` is
-// every audio packet the host sent, in order of arrival at the relay (ms): { seq, ts, pt, at,
-// dropped }. `packetsFile` is where the sender writes its packets as encoded. `videoKbps` adds the
-// sender's synthetic video, and `onSample` is given the inbound audio statistics every second.
+// every audio packet the host sent, in order of arrival at the relay (ms): { seq, ts, pt, at, out,
+// dropped }, and `resends` the video resends and probes. `link` makes that relay's link a bad one (see
+// `lossyRelay`), its seconds counted from `startedAt`. `packetsFile` is where the sender writes its
+// packets as encoded. `videoKbps` adds the sender's synthetic video, a still picture for the first
+// `stillMs`; `ceilingBps` is what it probes the bandwidth up to, 0 for its own choice. A sender from
+// before either of these is refused when it is asked for one. `onSample` is given the inbound audio
+// statistics every second.
 // With `tailMs` the end's statistics are read that long before the signal ends, so that they leave
 // out the browser running dry after the last packet; audio still in its buffer then is not in them
 // either. `startedAt` is when sending began, on the clock
 // of `wire`. `recorder: 'track'` records what the receiver decoded with nothing in between, and returns
 // each block's [timestamp in us, frames, sample rate] as `blocks` (see `receive`).
-export async function playThroughBrowser(bin, signal, { kbps, frameMs, leadMs, bufferMs = 500, mode = 'plain', loss = null, relay: makeRelay = null, cleanRelay = false, packetsFile = null, videoKbps = 0, tailMs = 0, recorder = 'tap', onSample = null }) {
+export async function playThroughBrowser(bin, signal, { kbps, frameMs, leadMs, bufferMs = 500, mode = 'plain', loss = null, link = null, relay: makeRelay = null, cleanRelay = false, packetsFile = null, videoKbps = 0, ceilingBps = 0, stillMs = 0, tailMs = 0, recorder = 'tap', onSample = null }) {
   const dir = await mkdtemp(join(tmpdir(), 'ws-audio-'));
   const file = join(dir, 'signal.f32');
   await writeFile(file, Buffer.from(signal.buffer, signal.byteOffset, signal.byteLength));
   const port = await freePort();
   const root = fileURLToPath(new URL('./audio-page', import.meta.url));
-  const proc = spawn(bin, [String(port), root, file, String(kbps), String(frameMs), String(leadMs), mode, String(videoKbps)], {
+  const proc = spawn(bin, [String(port), root, file, String(kbps), String(frameMs), String(leadMs), mode, String(videoKbps), String(ceilingBps), String(stillMs)], {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: packetsFile ? { ...process.env, WS_AUDIO_PACKETS: packetsFile } : process.env,
   });
@@ -268,13 +341,19 @@ export async function playThroughBrowser(bin, signal, { kbps, frameMs, leadMs, b
     const status = await page.evaluate((code) => window.confirmPair(code), code);
     if (status !== 200) throw new Error(`pairing: ${status}`);
     if (makeRelay) relay = await makeRelay(port, leadMs / 10);
-    else if (loss) relay = await lossyRelay(port, leadMs / 10, lossPattern(loss.rate, loss.burst, loss.seed));
-    else if (cleanRelay) relay = await lossyRelay(port, leadMs / 10, () => false);
+    else if (loss) relay = await lossyRelay(port, leadMs / 10, lossPattern(loss.rate, loss.burst, loss.seed), link);
+    else if (cleanRelay || link) relay = await lossyRelay(port, leadMs / 10, () => false, link);
     await page.evaluate((relayPort) => window.connect(relayPort), relay?.port ?? null);
     await says(/CONNECTED/);
+    // It ignores arguments it does not know, and the run would pass for one with them.
+    const ceiling = out.match(/CEILING (\w+)/)?.[1];
+    if (ceilingBps ? ceiling !== String(ceilingBps) : stillMs && !ceiling) {
+      throw new Error(`${bin} is too old: it does not take a bandwidth ceiling or a still picture`);
+    }
     await sleep(500);
     proc.stdin.write('play\n');
     const started = performance.now();
+    relay?.start?.(started);
     if (onSample) sampler = setInterval(() => page.evaluate(() => window.stats()).then(onSample, () => {}), 1000);
     const seconds = signal.length / 2 / RATE;
     await sleep(leadMs + (bufferMs ?? 100));
@@ -295,7 +374,7 @@ export async function playThroughBrowser(bin, signal, { kbps, frameMs, leadMs, b
     }
     const bytes = Buffer.concat(pieces);
     const recording = new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length));
-    return { recording, blocks, startedAt: started, atLead, stats, sent: { packets: Number(packets), largest: Number(largest) }, relayed: relay?.stats, wire: relay?.wire, log: out, chrome: browser.version() };
+    return { recording, blocks, startedAt: started, atLead, stats, sent: { packets: Number(packets), largest: Number(largest) }, relayed: relay?.stats, wire: relay?.wire, resends: relay?.resends, log: out, chrome: browser.version() };
   } finally {
     clearInterval(sampler);
     relay?.close();

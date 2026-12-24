@@ -791,6 +791,142 @@ async fn bandwidth_estimate_climbs_past_the_timer_tick() {
     );
 }
 
+/// The most bytes that reached the peer within 50 ms, of `(when, bytes)` after `from`.
+fn largest_burst(got: &[(Instant, usize)], from: Instant) -> usize {
+    let got: Vec<_> = got.iter().filter(|(at, _)| *at >= from).collect();
+    (0..got.len())
+        .map(|i| {
+            got[i..]
+                .iter()
+                .take_while(|(at, _)| *at - got[i].0 < Duration::from_millis(50))
+                .map(|(_, n)| n)
+                .sum()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Once the estimate covers the ceiling str0m sends no more probes, which hold up game audio, and a
+/// raised ceiling brings them back. This leans on what str0m does with a desired bitrate of 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_covered_ceiling_is_not_probed_until_it_is_raised() {
+    let _alone = REAL_TIME.write().await;
+    const CEILING_BPS: u64 = 12_000_000;
+    const RAISED_BPS: u64 = 40_000_000;
+    // str0m probes for 15 ms at up to twice the ceiling: 45 kB. Half of that is one; the small frames
+    // and the keep-alive padding stay far below.
+    const PROBE: usize = 22_500;
+    const SETTLE: Duration = Duration::from_secs(7);
+    // From an estimate that lets probing go on: a second to the next one, and time for what it stops.
+    const RESETTLE: Duration = Duration::from_secs(3);
+    // Two of the 5 s between probes.
+    const QUIET: Duration = Duration::from_secs(11);
+    let (transport, mut events) = Transport::start(TransportConfig {
+        ips: vec![[127, 0, 0, 1].into()],
+        udp_port: 0,
+        tcp_port: None,
+        max_bitrate_bps: CEILING_BPS,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let offer = transport.offer().await.unwrap();
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let local = sock.local_addr().unwrap();
+    let mut rtc = Rtc::builder().build(Instant::now());
+    rtc.add_local_candidate(Candidate::host(local, "udp").unwrap());
+    let answer = rtc
+        .sdp_api()
+        .accept_offer(SdpOffer::from_sdp_string(&offer).unwrap())
+        .unwrap();
+    transport
+        .accept_answer(answer.to_sdp_string())
+        .await
+        .unwrap();
+
+    let mut buf = vec![0u8; 2048];
+    let mut connected_at = None;
+    let mut estimate = 0;
+    let mut covered = false;
+    // No probe may arrive from here on until the raise.
+    let mut quiet_from = None;
+    let mut index = 0u64;
+    let mut received = Vec::new();
+    let mut raised_at = None;
+    let (mut start_up, mut quiet) = (0, 0);
+    let deadline = Instant::now() + Duration::from_secs(40);
+    // Once raised it ends by itself, however late that was.
+    while raised_at.is_some() || Instant::now() < deadline {
+        let timeout = loop {
+            match rtc.poll_output().unwrap() {
+                Output::Timeout(t) => break t,
+                Output::Transmit(t) => {
+                    sock.send_to(&t.contents, t.destination).await.unwrap();
+                }
+                Output::Event(_) => {}
+            }
+        };
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                TransportEvent::Connected => {
+                    let now = Instant::now();
+                    connected_at = Some(now);
+                    quiet_from = Some(now + SETTLE);
+                }
+                TransportEvent::Stats(s) => {
+                    estimate = s.bwe.unwrap_or(estimate);
+                    // As the session has it. A busy machine can bring the estimate down, and then
+                    // probing is right.
+                    let share = if covered { 90 } else { 95 };
+                    covered = estimate >= CEILING_BPS / 100 * share;
+                    if !covered {
+                        quiet_from = quiet_from.max(Some(Instant::now() + RESETTLE));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(t) = connected_at {
+            if index < t.elapsed().as_millis() as u64 / 100 {
+                transport.send_video(frame(index, index == 0));
+                index += 1;
+            }
+            let from = quiet_from.expect("set on connecting");
+            if raised_at.is_none() && Instant::now() > from + QUIET {
+                start_up = largest_burst(&received, t);
+                quiet = largest_burst(&received, from);
+                assert!(
+                    estimate < RAISED_BPS / 100 * 90,
+                    "an estimate of {estimate} b/s covers the raised ceiling too"
+                );
+                transport.set_max_bitrate(RAISED_BPS);
+                raised_at = Some(Instant::now());
+            }
+            if raised_at.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
+                break;
+            }
+        }
+        let mut got = recv_until(&sock, &mut buf, timeout).await;
+        loop {
+            if let Some((n, _)) = got {
+                received.push((Instant::now(), n));
+            }
+            rtc.handle_input(input(got, &buf, local)).unwrap();
+            got = sock.try_recv_from(&mut buf).ok();
+            if got.is_none() {
+                break;
+            }
+        }
+    }
+    let raised_at = raised_at.unwrap_or_else(|| {
+        panic!("the estimate, last {estimate} b/s, never covered the ceiling for {QUIET:?}")
+    });
+    assert!(start_up > PROBE, "no start-up probe: {start_up} bytes");
+    assert!(quiet < PROBE, "probed a covered ceiling: {quiet} bytes");
+    let raised = largest_burst(&received, raised_at);
+    assert!(raised > PROBE, "no probe for the raise: {raised} bytes");
+}
+
 /// The second video stream is its own track: its frames reach the peer on the second video mid and
 /// never on the first, and each stream keeps its own frame numbers.
 #[tokio::test]

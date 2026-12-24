@@ -14,14 +14,29 @@
 // split-audio.exe: Cancel is fine, everything runs on this machine. Nothing is heard, captured or
 // injected, and the installed service is not touched.
 //
+// Seconds of the signal count from its start, 8 before the scored part. `late` packets are counted
+// twice: as they reached the relay, with how many of them came with a bandwidth probe, and as they left
+// its link. Node takes a probe in more slowly than it is sent, so some of the first kind are the relay's.
+//
 //   --path LIST      direct (encoder and transport in one process) and split (two processes and the
 //                    bridge between them, as in the Windows service); default split,direct
 //   --audio LIST     kb/s and frame ms; default 192/10,510/20
 //   --loss LIST      percent of audio packets the relay drops; default 0
 //   --video LIST     kb/s of synthetic video beside the audio; default 0
+//   --still N        the video is a still picture until this second of the signal; default 0
+//   --ceiling BPS    what the sender probes the bandwidth up to; default 27166666, as the host has it at
+//                    its 20 Mb/s setting; 0 leaves it to the sender (its default is nearly twice that),
+//                    as examples built before this option need
+//   --jitter LIST    ms each packet is held up at most, at random and in order, both ways; default 0
+//   --rate LIST      kb/s the link to the browser carries, 0 for no limit; default 0. It may change at
+//                    seconds of the signal: 60000/68:8000/98:60000
+//   --pauses         silences of 0.3, 1, 3 and 10 s in the signal, with the delay after each
 //   --seconds N      how much audio is scored in each run; default 60
 //   --runs N         default 3
-//   --buffer MS      the browser's jitterBufferTarget; default what the client leaves it at
+//   --buffer LIST    ms of the browser's jitterBufferTarget; default unset, what the client leaves it
+//                    at. Named twice, a value runs twice: how much do equal runs differ?
+//   --seed N         which packets the first run loses and holds up, the next ones by N + 1, ...;
+//                    default 1
 //   --bin-dir DIR    where the three examples are; default target/release/examples
 //   --out FILE       default target/crackle/<time>.jsonl
 import { execFile } from 'node:child_process';
@@ -31,7 +46,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { playThroughBrowser } from '../lib/audio.js';
-import { RATE, problems, score, scoreBlocks, scoreWire, statsDelta, testSignal, trace } from '../lib/crackle.js';
+import { RATE, estimates, lateness, linkTimes, pausePattern, problems, score, scoreBlocks, scoreWire, statsDelta, stretches, testSignal, trace } from '../lib/crackle.js';
+import { parseRate } from '../lib/impair.js';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const exe = process.platform === 'win32' ? '.exe' : '';
@@ -48,9 +64,15 @@ const { values: opts } = parseArgs({
     audio: { type: 'string', default: '192/10,510/20' },
     loss: { type: 'string', default: '0' },
     video: { type: 'string', default: '0' },
+    still: { type: 'string', default: '0' },
+    ceiling: { type: 'string', default: '27166666' },
+    jitter: { type: 'string', default: '0' },
+    rate: { type: 'string', default: '0' },
+    pauses: { type: 'boolean', default: false },
     seconds: { type: 'string', default: '60' },
     runs: { type: 'string', default: '3' },
-    buffer: { type: 'string' },
+    buffer: { type: 'string', default: 'unset' },
+    seed: { type: 'string', default: '1' },
     'bin-dir': { type: 'string', default: join(repo, 'target/release/examples') },
     out: { type: 'string', default: join(repo, 'target/crackle', `${new Date().toISOString().replace(/[:.]/g, '-')}.jsonl`) },
   },
@@ -58,24 +80,38 @@ const { values: opts } = parseArgs({
 const list = (s) => s.split(',').map((v) => v.trim());
 const bin = (name) => join(opts['bin-dir'], name + exe);
 const seconds = Number(opts.seconds);
-const bufferMs = opts.buffer == null ? null : Number(opts.buffer);
-const signal = testSignal(LEAD_S + seconds + TAIL_S);
+const ceilingBps = Number(opts.ceiling);
+const stillS = Number(opts.still);
+const pauses = opts.pauses ? pausePattern(LEAD_S, LEAD_S + seconds) : [];
+const signal = testSignal(LEAD_S + seconds + TAIL_S, pauses);
 // The lead's last packets are still playing when it ends.
-const range = { from: LEAD_S + 0.1, to: LEAD_S + seconds };
+const range = { from: LEAD_S + 0.1, to: LEAD_S + seconds, pauses };
 
-// The paths of each arm side by side.
-const groups = [];
-for (const video of list(opts.video).map(Number)) {
-  for (const loss of list(opts.loss).map(Number)) {
-    for (const audio of list(opts.audio)) {
-      const [kbps, frameMs] = audio.split('/').map(Number);
-      groups.push(list(opts.path).map((path) => {
-        if (!EXAMPLES[path] || !kbps || !frameMs) throw new Error(`no such arm: ${path} ${audio}`);
-        return { path, kbps, frameMs, loss, video };
-      }));
-    }
-  }
-}
+// Every combination of `lists`, { name: values }.
+const combinations = (lists) => Object.entries(lists).reduce(
+  (all, [name, values]) => all.flatMap((arm) => values.map((value) => ({ ...arm, [name]: value }))), [{}]);
+const buffers = list(opts.buffer).map((name, i, all) => {
+  const bufferMs = name === 'unset' ? null : Number(name);
+  if (Number.isNaN(bufferMs)) throw new Error(`no such buffer: ${name}`);
+  const before = all.slice(0, i).filter((n) => n === name).length;
+  return { buffer: before ? `${name}#${before + 1}` : name, bufferMs };
+});
+const paths = list(opts.path);
+for (const path of paths) if (!EXAMPLES[path]) throw new Error(`no such path: ${path}`);
+
+// The paths and buffers of each arm side by side.
+const groups = combinations({
+  video: list(opts.video).map(Number),
+  rate: list(opts.rate),
+  jitter: list(opts.jitter).map(Number),
+  loss: list(opts.loss).map(Number),
+  audio: list(opts.audio),
+}).map(({ audio, ...arm }) => {
+  const [kbps, frameMs] = audio.split('/').map(Number);
+  if (!kbps || !frameMs || Number.isNaN(arm.jitter)) throw new Error(`no such arm: ${audio}, jitter ${arm.jitter}`);
+  parseRate(arm.rate);
+  return combinations({ buffer: buffers, path: paths }).map(({ buffer, path }) => ({ path, kbps, frameMs, ...arm, ...buffer }));
+});
 
 const floats = (b) => new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.length));
 
@@ -95,6 +131,10 @@ async function encoderStep(file, frameMs) {
 }
 
 async function measure(arm, run) {
+  // Each run loses other packets, every arm the same ones.
+  const seed = Number(opts.seed) + run - 1;
+  const rate = parseRate(arm.rate);
+  const limited = rate.some(([, kbps]) => kbps);
   const dir = await mkdtemp(join(tmpdir(), 'ws-crackle-'));
   try {
     const packetsFile = join(dir, 'packets');
@@ -103,20 +143,27 @@ async function measure(arm, run) {
       kbps: arm.kbps,
       frameMs: arm.frameMs,
       leadMs: LEAD_S * 1000,
-      bufferMs,
+      bufferMs: arm.bufferMs,
       // The only one the split path has, and the host's own.
       mode: 'auto',
-      // Each run loses other packets, both paths the same ones.
-      loss: arm.loss ? { rate: arm.loss / 100, seed: run } : null,
+      loss: arm.loss ? { rate: arm.loss / 100, seed } : null,
+      link: arm.jitter || limited ? { jitterMs: arm.jitter, rate, seed } : null,
       cleanRelay: true,
       videoKbps: arm.video,
+      ceilingBps,
+      stillMs: Math.round(stillS * 1000),
       tailMs: TAIL_S * 1000,
       packetsFile,
       recorder: 'track',
       onSample: (s) => samples.push({ ...s, at: performance.now() }),
     });
     const last = r.log.match(/STATS .*/g)?.at(-1) ?? '';
+    const bandwidth = estimates(r.log);
+    const rows = trace(samples, r.wire, r.startedAt);
+    const late = (time) => lateness(r.wire, r.resends, { skip: LEAD_S * 100, frameMs: arm.frameMs, startedAt: r.startedAt, time });
     const result = {
+      ceiling: r.log.match(/CEILING (\w+)/)?.[1] ?? 'unknown',
+      seed,
       chrome: r.chrome,
       sent: r.sent,
       relayed: r.relayed,
@@ -127,7 +174,12 @@ async function measure(arm, run) {
       browser: score(signal, r.recording, range),
       recorder: scoreBlocks(r.blocks),
       stats: statsDelta(r.atLead, r.stats),
-      trace: trace(samples, r.wire, r.startedAt),
+      late: late('at'),
+      lateOut: late('out'),
+      ...bandwidth,
+      link: arm.video && limited ? linkTimes(bandwidth, rate, { videoAt: stillS, videoKbps: arm.video }) : null,
+      stretches: stretches(rows, range),
+      trace: rows,
     };
     return { invalid: problems(result), ...result };
   } finally {
@@ -135,6 +187,7 @@ async function measure(arm, run) {
   }
 }
 
+const signed = (ms) => (ms == null ? 'none' : `${ms > 0 ? '+' : ''}${ms}`);
 const sum = (gaps) => gaps.reduce((n, g) => n + g.ms, 0).toFixed(0);
 const COLUMNS = [
   ['run', (r) => r.run],
@@ -142,6 +195,9 @@ const COLUMNS = [
   ['audio', (r) => `${r.arm.kbps}/${r.arm.frameMs}`],
   ['loss%', (r) => r.arm.loss],
   ['video', (r) => r.videoKbps],
+  ['jitter', (r) => r.arm.jitter],
+  ['rate', (r) => r.arm.rate],
+  ['buffer', (r) => r.arm.buffer],
   ['RED', (r) => (r.redundant ? 'yes' : 'no')],
   ['enc ts!=', (r) => `${r.encoder.irregular}/${r.encoder.steps}`],
   ['enc clk/gap/bad/worst', (r) => `${r.encoder.clicks.length}/${r.encoder.gaps.length}/${r.encoder.badWindows}/${r.encoder.worst.db}`],
@@ -158,8 +214,17 @@ const COLUMNS = [
   ['silent smp', (r) => r.stats.silentConcealedSamples],
   ['events', (r) => r.stats.concealmentEvents],
   ['ins/rem smp', (r) => `${r.stats.insertedSamplesForDeceleration}/${r.stats.removedSamplesForAcceleration}`],
+  ['ins+rem', (r) => r.stats.stretchedSamples],
   ['discard', (r) => r.stats.packetsDiscarded],
-  ['jb ms', (r) => r.stats.jitterBufferMs?.toFixed(0) ?? '-'],
+  ['jb ms', (r) => r.stats.jitterBufferMs?.toFixed(1) ?? '-'],
+  ['target ms', (r) => r.stats.targetMs?.toFixed(1) ?? '-'],
+  ['late/with probe/max ms', (r) => `${r.late.late}/${r.late.afterBurst}/${r.late.maxMs}`],
+  ['late out/max ms', (r) => `${r.lateOut.late}/${r.lateOut.maxMs}`],
+  ['probes', (r) => r.late.bursts.filter((b) => b.at >= range.from).length],
+  ['relay behind ms', (r) => r.relayed.overdueMs.toFixed(1)],
+  ['link drops', (r) => `${r.relayed.queueDrops}(${r.relayed.audioQueueDrops})`],
+  ['cut/recover s', (r) => (r.link ? `${r.link.cutS ?? 'never'}/${r.link.recoverS ?? 'never'}` : '-')],
+  ['lowest Mb/s', (r) => (r.link?.lowestBps == null ? '-' : (r.link.lowestBps / 1e6).toFixed(2))],
   ['valid', (r) => (r.invalid.length ? `INVALID: ${r.invalid.join('; ')}` : 'yes')],
 ];
 // Past this the list says no more than the counts do.
@@ -172,22 +237,34 @@ const concealments = ({ trace, arm }) => {
   }
   if (rows.length > LISTED) console.log(`  ... and in ${rows.length - LISTED} more seconds`);
 };
+const stretched = ({ stretches }) => {
+  for (const s of stretches.slice(0, LISTED)) console.log(`  slowed down by ${s.inserted} samples, sped up by ${s.removed} at ${s.from}-${s.to} s`);
+  if (stretches.length > LISTED) console.log(`  ... and in ${stretches.length - LISTED} more seconds`);
+};
+const returned = ({ browser }) => {
+  if (!browser.returns.length) return;
+  console.log(`  after pauses (s: change of delay, ms until undamaged): ${browser.returns.map((p) => `${p.pauseS}: ${signed(p.byMs)}, ${p.cleanMs ?? 'over 200'}`).join('; ')}`);
+};
 const row = (cells) => console.log(`| ${cells.join(' | ')} |`);
 
 await mkdir(dirname(resolve(opts.out)), { recursive: true });
-console.log(`${groups.flat().length} arms, ${opts.runs} runs of ${seconds} s each; every number: ${resolve(opts.out)}\n`);
+console.log(`${groups.flat().length} arms, ${opts.runs} runs of ${seconds} s each; bandwidth ceiling ${ceilingBps || 'left to the sender'}` +
+  `${ceilingBps ? ' b/s' : ''}${stillS ? `; still picture until ${stillS} s` : ''}${pauses.length ? `; ${pauses.length} pauses` : ''}; every number: ${resolve(opts.out)}\n`);
 row(COLUMNS.map(([name]) => name));
 row(COLUMNS.map(() => '---'));
 for (let run = 1; run <= Number(opts.runs); run++) {
-  // Neither path always goes first, in case what ran before matters.
-  for (const arm of groups.flatMap((paths, i) => ((run + i) % 2 ? paths : paths.toReversed()))) {
+  // None of a group always goes first, in case what ran before matters.
+  const turned = (arms, by) => [...arms.slice(by % arms.length), ...arms.slice(0, by % arms.length)];
+  for (const arm of groups.flatMap((arms, i) => turned(arms, run - 1 + i))) {
     const at = new Date().toISOString();
     let result;
     try {
-      result = { at, run, arm, seconds, bufferMs, ...(await measure(arm, run)) };
+      result = { at, run, arm, seconds, bufferMs: arm.bufferMs, stillS, ...(await measure(arm, run)) };
       row(COLUMNS.map(([, cell]) => cell(result)));
       if (result.invalid.length) process.exitCode = 1;
       concealments(result);
+      stretched(result);
+      returned(result);
     } catch (e) {
       result = { at, run, arm, error: e.message };
       row([run, arm.path, `${arm.kbps}/${arm.frameMs}`, arm.loss, arm.video, `FAILED ${e.message.split('\n')[0]}`]);

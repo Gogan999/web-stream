@@ -3,9 +3,10 @@
 //! between them, and a signal from a file in place of captured audio. Nothing is captured, injected
 //! or played. Driven by `web/test/lib/audio.js`.
 //!
-//! `split-audio <port> <web root> <signal> <kb/s> <frame ms> <lead ms> auto [video kb/s]`: the same
-//! arguments, output and stdin as `crates/transport/examples/audio_path.rs`, which has the same path
-//! without the bridge. Only `auto`: the redundancy override does not cross the bridge.
+//! `split-audio <port> <web root> <signal> <kb/s> <frame ms> <lead ms> auto [video kb/s
+//! [ceiling b/s [still ms]]]`: the same arguments, output and stdin as
+//! `crates/transport/examples/audio_path.rs`, which has the same path without the bridge. Only
+//! `auto`: the redundancy override does not cross the bridge.
 //!
 //! Unlike the service, both processes run as this user, unsandboxed. As in the host, signaling
 //! listens on every address; media only on 127.0.0.1.

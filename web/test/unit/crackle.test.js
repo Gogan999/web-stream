@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { RATE, problems, score, scoreBlocks, scoreWire, statsDelta, testSignal, trace } from '../lib/crackle.js';
+import { RATE, estimates, findBursts, lateness, linkTimes, pausePattern, problems, score, scoreBlocks, scoreWire, statsDelta, stretches, testSignal, trace } from '../lib/crackle.js';
+import { parseRate, rateAt } from '../lib/impair.js';
 
 const SECONDS = 6;
 const RANGE = { from: 3, to: 5.5 };
@@ -9,11 +10,11 @@ const signal = testSignal(SECONDS);
 
 // The signal as a browser records it, starting `late` samples in, with frames [from, to) of it
 // replaced by `middle` (interleaved).
-function recorded({ late = 1234, from = AT, to = from, middle = [] } = {}) {
-  const out = new Float32Array(2 * late + 2 * from + middle.length + signal.length - 2 * to);
-  out.set(signal.subarray(0, 2 * from), 2 * late);
+function recorded({ late = 1234, from = AT, to = from, middle = [], sent = signal } = {}) {
+  const out = new Float32Array(2 * late + 2 * from + middle.length + sent.length - 2 * to);
+  out.set(sent.subarray(0, 2 * from), 2 * late);
   out.set(middle, 2 * late + 2 * from);
-  out.set(signal.subarray(2 * to), 2 * late + 2 * from + middle.length);
+  out.set(sent.subarray(2 * to), 2 * late + 2 * from + middle.length);
   return out;
 }
 
@@ -145,6 +146,116 @@ test('timestamp steps are measured against the frame, across both wraparounds', 
 
   const lost = scoreWire(even.toSpliced(8, 2), { skip: 0, samples: 480 });
   assert.deepEqual([lost.missing, lost.irregular], [2, 0]);
+});
+
+test('pauses come in every length and leave sound around them', () => {
+  const pauses = pausePattern(8, 68);
+  assert.deepEqual(pauses.map((p) => Number((p.to - p.from).toFixed(3))), [0.3, 1, 3, 10, 0.3, 1, 3, 10, 0.3]);
+  assert.equal(pauses[0].from, 11);
+  for (const [i, p] of pauses.entries()) if (i) assert.ok(p.from - pauses[i - 1].to > 2.999);
+  assert.ok(pauses.at(-1).to <= 67);
+  assert.deepEqual(pausePattern(8, 12), []);
+});
+
+const PAUSE = { from: 4, to: 4.5 };
+const QUIET = { ...RANGE, pauses: [PAUSE] };
+const paused = testSignal(SECONDS, [PAUSE]);
+
+test('a pause is silent, fades without a click and is no gap', () => {
+  assert.ok(paused.subarray(2 * 4 * RATE, 2 * 4.5 * RATE).every((v) => Math.abs(v) === 0));
+  assert.deepEqual(paused.subarray(0, 2 * 3.9 * RATE), signal.subarray(0, 2 * 3.9 * RATE));
+  const s = score(paused, recorded({ sent: paused }), QUIET);
+  assert.deepEqual([s.clicks, s.gaps, s.moves, s.badWindows], [[], [], [], 0]);
+  assert.equal(s.returns.length, 1);
+  assert.deepEqual([s.returns[0].pauseS, s.returns[0].byMs], [0.5, 0]);
+  assert.ok(s.returns[0].cleanMs <= 10, `${s.returns[0].cleanMs} ms`);
+});
+
+test('delay that changes in a pause is told apart from a move', () => {
+  const middle = Math.round(4.2 * RATE);
+  const later = score(paused, recorded({ sent: paused, from: middle, middle: new Float32Array(2 * 960) }), QUIET);
+  assert.deepEqual([later.returns[0].byMs, later.moves, later.gaps, later.badWindows], [20, [], [], 0]);
+  assert.ok(later.returns[0].cleanMs <= 10, `${later.returns[0].cleanMs} ms`);
+  const sooner = score(paused, recorded({ sent: paused, from: middle, to: middle + 960 }), QUIET);
+  assert.deepEqual([sooner.returns[0].byMs, sooner.moves, sooner.badWindows], [-20, [], 0]);
+  assert.ok(sooner.returns[0].cleanMs <= 10, `${sooner.returns[0].cleanMs} ms`);
+});
+
+test('a lost start of the sound after a pause shows', () => {
+  const from = Math.round(4.49 * RATE);
+  const to = Math.round(4.54 * RATE);
+  const s = score(paused, recorded({ sent: paused, from, to, middle: new Float32Array(2 * (to - from)) }), QUIET);
+  assert.equal(s.returns[0].byMs, 0);
+  assert.ok(s.returns[0].cleanMs >= 30 && s.returns[0].cleanMs <= 50, `${s.returns[0].cleanMs} ms`);
+  const never = score(paused, recorded({ sent: paused, from, to: 5 * RATE, middle: new Float32Array(2 * (5 * RATE - from)) }), QUIET);
+  assert.deepEqual([never.returns[0].byMs, never.returns[0].cleanMs], [null, null]);
+  assert.ok(never.badWindows > 20);
+});
+
+// 40 packets of a probe, 2 ms between steps of 8.
+const probe = (from) => Array.from({ length: 40 }, (_, i) => ({ at: from + 2 * Math.floor(i / 8), out: from + 2 * Math.floor(i / 8), bytes: 280, dropped: false }));
+
+test('a probe is a burst, resends and keep-alives are not', () => {
+  const alive = Array.from({ length: 30 }, (_, i) => ({ at: 4 * i, bytes: 60 }));
+  const lone = Array.from({ length: 30 }, (_, i) => ({ at: 200 + 6 * i, bytes: 1200 }));
+  const few = Array.from({ length: 19 }, () => ({ at: 500, bytes: 1200 }));
+  assert.deepEqual(findBursts([...alive, ...lone, ...few, ...probe(1000)]), [{ from: 1000, to: 1008, packets: 40, bytes: 11200 }]);
+});
+
+test('late packets are found, and those a probe held up', () => {
+  // Every 10 ms from 1000 ms on, across the sequence number's wraparound.
+  const held = { 50: 2, 51: 0.5, 100: 3 };
+  const wire = Array.from({ length: 200 }, (_, i) => {
+    const at = 1000 + 10 * i + (held[i] ?? 0);
+    return { seq: (65500 + i) % 65536, at, out: at + (i === 150 ? 40 : 5), dropped: false };
+  });
+  const s = lateness(wire, probe(1495), { skip: 10, frameMs: 10, startedAt: 1000 });
+  assert.deepEqual([s.late, s.afterBurst, s.maxMs], [2, 1, 3]);
+  assert.deepEqual(s.packets, [{ at: 0.502, ms: 2, burst: true }, { at: 1.003, ms: 3, burst: false }]);
+  assert.deepEqual(s.bursts, [{ at: 0.495, ms: 8, packets: 40, bytes: 11200 }]);
+  const out = lateness(wire, [], { skip: 10, frameMs: 10, startedAt: 1000, time: 'out' });
+  assert.deepEqual([out.late, out.maxMs], [3, 35]);
+  // What the relay dropped never came late.
+  assert.equal(lateness(wire.with(50, { ...wire[50], dropped: true }), [], { skip: 10, frameMs: 10, startedAt: 1000 }).late, 1);
+});
+
+test('a link rate may change', () => {
+  assert.deepEqual(parseRate('0'), [[0, 0]]);
+  const steps = parseRate('60000/68:8000/98:60000');
+  assert.deepEqual([0, 67.9, 68, 97, 200].map((s) => rateAt(steps, s)), [60000, 60000, 8000, 8000, 60000]);
+  for (const bad of ['x', '1000/5', '1000/5:x', '1000/5:1/5:2']) assert.throws(() => parseRate(bad), /no such rate/, bad);
+});
+
+test('the time to follow a link is read from the log', () => {
+  const log = 'CEILING 27166666\nTARGET t=1.00 bps=27000000\nPLAY t=2.00\nTARGET t=81.50 bps=7000000\nSTATS t=91.0 loss=None bwe=Some(6500000) video_kbps=500\nTARGET t=101.25 bps=20000000\nTARGET t=103.50 bps=25000000\n';
+  const { targets, reported } = estimates(log);
+  assert.deepEqual(targets[0], { at: -1, bps: 27000000 });
+  assert.equal(targets.length, 4);
+  assert.deepEqual(reported, [{ at: 89, bps: 6500000 }]);
+  const rate = parseRate('60000/68:8000/98:60000');
+  const times = (targets, reported = []) => linkTimes({ targets, reported }, rate, { videoAt: 78, videoKbps: 20000 });
+  assert.deepEqual(times(targets, reported), { cutS: 1.5, recoverS: 3.5, lowestBps: 6500000 });
+  assert.deepEqual(times(targets.slice(0, 2)), { cutS: 1.5, recoverS: null, lowestBps: 7000000 });
+  assert.deepEqual(times(targets.slice(0, 1)), { cutS: null, recoverS: 0, lowestBps: 27000000 });
+  assert.deepEqual(linkTimes({ targets, reported }, parseRate('0'), { videoAt: 0, videoKbps: 20000 }), { cutS: null, recoverS: null, lowestBps: null });
+});
+
+test('recovery from a hiccup on a still picture counts from when the video returns', () => {
+  const rate = parseRate('60000/28:250/30:60000');
+  const targets = [[5, 27e6], [28.8, 3e6], [31, 5e6], [37.5, 26e6]].map(([at, bps]) => ({ at, bps }));
+  // An estimate from before the hiccup is not its lowest.
+  const reported = [[2, 100e3], [27, 27e6], [29, 200e3], [38, 26e6]].map(([at, bps]) => ({ at, bps }));
+  const times = (videoAt) => linkTimes({ targets, reported }, rate, { videoAt, videoKbps: 20000 });
+  assert.deepEqual([times(32).recoverS, times(32).lowestBps], [5.5, 200e3]);
+  assert.equal(times(45).recoverS, 0, 'recovered before the video needed it');
+});
+
+test('speeding up and slowing down add up, and are listed by when', () => {
+  const s = statsDelta({}, { insertedSamplesForDeceleration: 300, removedSamplesForAcceleration: 200, jitterBufferEmittedCount: 1000, jitterBufferTargetDelay: 30 });
+  assert.deepEqual([s.stretchedSamples, s.targetMs], [500, 30]);
+  const second = (from, inserted, removed) => ({ from, to: from + 1, insertedSamplesForDeceleration: inserted, removedSamplesForAcceleration: removed });
+  const rows = [second(6, 9, 9), second(8, 0, 0), second(9, 0, 200), second(10, 300, 0), second(12, 9, 9)];
+  assert.deepEqual(stretches(rows, { from: 8, to: 12 }), [{ from: 9, to: 10, inserted: 0, removed: 200 }, { from: 10, to: 11, inserted: 300, removed: 0 }]);
 });
 
 test('statistics count from the end of the lead', () => {

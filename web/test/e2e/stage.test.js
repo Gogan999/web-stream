@@ -483,6 +483,8 @@ test('pair form: the next step is marked, and disabled buttons look it', { timeo
   assert.deepEqual(await look(), [[true, false, '1', 'default'], [false, true, '0.4', 'not-allowed']]);
   await client.tap('#pair-start');
   await host.waitForFunction(() => window.mockPairingCode);
+  // The PC has the code before this page has its answer.
+  await client.waitForFunction(() => !document.getElementById('pair-confirm').disabled);
   assert.deepEqual(await look(), [[false, false, '1', 'default'], [true, false, '1', 'default']]);
   assert.equal(await client.locator('#pair-msg.failed').count(), 0);
   const code = await host.evaluate(() => window.mockPairingCode);

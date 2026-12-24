@@ -576,13 +576,11 @@ impl RateBudget {
         self.bits_per_sec = f64::from(kbps.max(1)) * 1000.0;
     }
 
-    /// Takes a higher rate from `now` on, for what is already owed too.
-    fn raise_rate(&mut self, now: Instant, kbps: u32) {
-        if f64::from(kbps) * 1000.0 > self.bits_per_sec {
-            self.owed = self.owed_at(now);
-            self.at = Some(now);
-            self.set_rate(kbps);
-        }
+    /// Takes a new rate from `now` on: what is owed drains at the old one up to now.
+    fn change_rate(&mut self, now: Instant, kbps: u32) {
+        self.owed = self.owed_at(now);
+        self.at = Some(now);
+        self.set_rate(kbps);
     }
 
     fn owed_at(&self, now: Instant) -> f64 {
@@ -736,11 +734,12 @@ impl Scheduler {
         self
     }
 
-    /// A new bitrate was asked for. The encoder gets it with the next encode; a higher one counts
-    /// from now, since what is owed at the old one may be what that encode waits for.
+    /// A new bitrate was asked for. The encoder gets it with the next encode, but what is owed at
+    /// the old one may be what that encode waits for, so the budget takes it now. Lower ones too:
+    /// a raise taken back before an encode never reaches the encoder, and so not `set_bitrate`.
     pub(crate) fn bitrate_asked(&mut self, now: Instant, kbps: u32) {
         if let Some(b) = &mut self.budget {
-            b.raise_rate(now, kbps);
+            b.change_rate(now, kbps);
         }
     }
 
@@ -1942,6 +1941,28 @@ mod tests {
         let t2 = t1 + Duration::from_millis(50);
         s.new_image(t2);
         assert!(s.poll(t2).is_some());
+    }
+
+    /// The encoder is never told of a raise that is taken back before it encodes again, so the
+    /// budget has to come back down by itself.
+    #[test]
+    fn a_raise_taken_back_leaves_the_budget_where_it_was() {
+        let t0 = Instant::now();
+        let mut s = Scheduler::with_modes(60, Modes::DEFAULT).pace_by_bitrate(500);
+        s.new_image(t0);
+        let job = s.poll(t0).expect("the first picture");
+        s.encoded(t0, job, true);
+        s.frame_done(t0, 62_500);
+        // 500 kbit owed at 500 kb/s: a second, less the slack.
+        let t1 = t0 + Duration::from_millis(100);
+        s.bitrate_asked(t1, 2_000);
+        s.bitrate_asked(t1, 500);
+        let t2 = t0 + Duration::from_millis(900);
+        s.new_image(t2);
+        assert_eq!(s.poll(t2), None);
+        let t3 = t0 + Duration::from_millis(1_000);
+        s.new_image(t3);
+        assert!(s.poll(t3).is_some());
     }
 
     #[test]

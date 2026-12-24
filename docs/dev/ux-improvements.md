@@ -91,8 +91,6 @@ first within each group.
 3. **The first seconds of a session.** Loss does not count for the first 8
    seconds, while a slow link settles, so sound on a lossy link is unprotected for
    about 11.
-4. **Fallback resampler.** It has no anti-alias filter, so 96 kHz devices can
-   alias. It is used only when Windows cannot convert the format itself.
 
 ### Browser and phones
 

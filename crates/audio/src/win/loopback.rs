@@ -8,13 +8,14 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_E_DEVICE_INVALIDATED,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient,
     IAudioClient, IMMDevice, WAVEFORMATEX,
 };
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::WaitForSingleObject;
-use ws_proto::AudioPacket;
+use ws_proto::{AudioPacket, MicrosMono, mono_now};
 
 use super::{
     AudioThread, Event, activate, device_id, find_render_device, friendly_name, is_mic_cable,
@@ -172,9 +173,15 @@ fn init_client(device: &IMMDevice) -> Result<(IAudioClient, InputFormat)> {
         };
         return Ok((client, f));
     }
-    debug!("engine conversion unavailable, capturing the mix format");
     let client = activate(device)?;
     let (input, raw) = mix_format(&client)?;
+    // At info, so that logs show how often the fallback is in use (GOAL-50 D5). The converter says
+    // whether it also has to resample.
+    info!(
+        ?input,
+        error = ?converted.err(),
+        "Windows does not convert this output to 48 kHz stereo; capturing its own format"
+    );
     // SAFETY: `raw` holds the device's own mix format.
     unsafe {
         client.Initialize(
@@ -187,6 +194,24 @@ fn init_client(device: &IMMDevice) -> Result<(IAudioClient, InputFormat)> {
         )?;
     }
     Ok((client, input))
+}
+
+/// When a capture buffer's first frame was at the device, from the QPC time WASAPI gives with it
+/// (in 100 ns units), on the clock of the diagnostic log. `None` if the clock can't be read.
+fn device_time(qpc: u64) -> Option<MicrosMono> {
+    let (mut count, mut frequency) = (0i64, 0i64);
+    // SAFETY: both pointers are valid for the calls.
+    unsafe {
+        QueryPerformanceCounter(&mut count).ok()?;
+        QueryPerformanceFrequency(&mut frequency).ok()?;
+    }
+    if frequency <= 0 {
+        return None;
+    }
+    let now = i128::from(count) * 10_000_000 / i128::from(frequency);
+    // Signed: nothing promises that the device's time is not a little ahead of ours.
+    let age_us = (now - i128::from(qpc)) / 10;
+    u64::try_from(i128::from(mono_now()) - age_us).ok()
 }
 
 enum End {
@@ -263,6 +288,8 @@ fn capture(
 ) -> Result<End> {
     let frame_bytes = stream.converter.input().frame_bytes();
     let rate = stream.converter.input().rate as f64;
+    // What the converter gives out was captured this much earlier than what went in with it.
+    let filter_delay = stream.converter.delay();
     let mut samples = Vec::with_capacity(SAMPLE_RATE as usize / 50 * 2);
     let mut current_bitrate = tuning.bitrate.load(Ordering::Relaxed);
     let mut current_frame_ms = tuning.frame_ms.load(Ordering::Relaxed);
@@ -288,7 +315,7 @@ fn capture(
         loop {
             // SAFETY: COM calls on a started capture client; the buffer is valid for `frames *
             // frame_bytes` bytes until ReleaseBuffer.
-            let (frames, flags, buffer) = unsafe {
+            let (frames, flags, qpc, buffer) = unsafe {
                 let next = match stream.capture.GetNextPacketSize() {
                     Ok(n) => n,
                     Err(e) if e.code() == AUDCLNT_E_DEVICE_INVALIDATED => return Ok(End::Reopen),
@@ -298,9 +325,10 @@ fn capture(
                     break;
                 }
                 let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
+                let mut qpc = 0u64;
                 stream
                     .capture
-                    .GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                    .GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
                 // A null buffer with frames > 0 is treated as silence.
                 let bytes: &[u8] = if data.is_null() {
                     flags |= AUDCLNT_BUFFERFLAGS_SILENT.0 as u32;
@@ -308,7 +336,7 @@ fn capture(
                 } else {
                     std::slice::from_raw_parts(data, frames as usize * frame_bytes)
                 };
-                (frames, flags, bytes)
+                (frames, flags, qpc, bytes)
             };
             samples.clear();
             if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
@@ -320,9 +348,21 @@ fn capture(
             unsafe { stream.capture.ReleaseBuffer(frames)? };
             let now = Instant::now();
             let captured_at = now
-                .checked_sub(Duration::from_secs_f64(frames as f64 / rate))
+                .checked_sub(Duration::from_secs_f64(frames as f64 / rate) + filter_delay)
                 .unwrap_or(now);
-            encoder.push(&samples, captured_at, &mut *send)?;
+            // Only for the `audio_latency` diagnostic line.
+            let timed = flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0 && qpc != 0;
+            let device = if timed && ws_diag::enabled() {
+                device_time(qpc).map(|t| t.saturating_sub(filter_delay.as_micros() as u64))
+            } else {
+                None
+            };
+            encoder.push_stamped(&samples, captured_at, device, |packet, device| {
+                if let Some(device) = device {
+                    ws_diag::audio_latency::captured(packet.capture_time, device);
+                }
+                send(packet);
+            })?;
             audio_end = now;
             got_data = true;
         }
@@ -334,8 +374,13 @@ fn capture(
             let capped = frames.min(MAX_SILENCE_FRAMES);
             if capped > 0 {
                 samples.clear();
-                samples.resize(capped * FRAME_SAMPLES * 2, 0.0);
-                encoder.push(&samples, audio_end, &mut *send)?;
+                // Through the converter, so that a resampler gives out the end of the sound before
+                // the gap now, not in front of whatever plays next.
+                stream
+                    .converter
+                    .push_gap(capped * FRAME_SAMPLES, &mut samples);
+                let captured_at = audio_end.checked_sub(filter_delay).unwrap_or(audio_end);
+                encoder.push(&samples, captured_at, &mut *send)?;
                 audio_end = if capped < frames {
                     now
                 } else {

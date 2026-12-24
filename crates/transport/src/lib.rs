@@ -1022,6 +1022,7 @@ impl Driver {
                         if s.write_audio(&pkt, Instant::now()) {
                             self.audio_sent.0 += 1;
                             self.audio_sent.1 += pkt.data.len() as u64;
+                            ws_diag::audio_latency::handed(pkt.capture_time, "rtp");
                         }
                     }
                 }

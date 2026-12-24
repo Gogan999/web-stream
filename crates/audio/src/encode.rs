@@ -127,6 +127,9 @@ pub struct OpusFrameEncoder {
     next_frame_samples: usize,
     pending: Vec<f32>,
     pending_start: Option<Instant>,
+    /// When the device had the first pending sample, where the capture knows it; see
+    /// [`Self::push_stamped`].
+    pending_device: Option<MicrosMono>,
     next_sequence: u64,
     /// Capture time of the first sample of the next packet, when known.
     next_capture: Option<MicrosMono>,
@@ -176,6 +179,7 @@ impl OpusFrameEncoder {
             next_frame_samples: FRAME_SAMPLES,
             pending: Vec::with_capacity(FRAME_SAMPLES * CHANNELS * 4),
             pending_start: None,
+            pending_device: None,
             next_sequence: 0,
             next_capture: None,
             redundant: Arc::default(),
@@ -239,6 +243,20 @@ impl OpusFrameEncoder {
         captured_at: Instant,
         mut emit: impl FnMut(AudioPacket),
     ) -> Result<(), AudioError> {
+        self.push_stamped(samples, captured_at, None, |p, _| emit(p))
+    }
+
+    /// Like [`Self::push`], but `device` is when the audio device had the first frame, by its own
+    /// timestamp, and `emit` also gets that time for each packet's first sample. Packet timestamps
+    /// don't use it: it is for the `audio_latency` diagnostic line, which needs the capture time
+    /// before our thread woke up to read it.
+    pub(crate) fn push_stamped(
+        &mut self,
+        samples: &[f32],
+        captured_at: Instant,
+        device: Option<MicrosMono>,
+        mut emit: impl FnMut(AudioPacket, Option<MicrosMono>),
+    ) -> Result<(), AudioError> {
         let samples = &samples[..samples.len() - samples.len() % CHANNELS];
         let mut at = 0;
         while at < samples.len() {
@@ -246,6 +264,7 @@ impl OpusFrameEncoder {
             if self.pending.is_empty() {
                 let offset = Duration::from_secs_f64((at / CHANNELS) as f64 / 48_000.0);
                 self.pending_start = Some(captured_at + offset);
+                self.pending_device = device.map(|d| d + offset.as_micros() as u64);
             }
             let take = (frame_len - self.pending.len()).min(samples.len() - at);
             self.pending.extend_from_slice(&samples[at..at + take]);
@@ -265,14 +284,15 @@ impl OpusFrameEncoder {
                 // and the next packet sent carries its own capture time.
                 let capture_time = self.stamp(wall, self.frame_samples);
                 if self.send(len) {
-                    emit(AudioPacket {
+                    let packet = AudioPacket {
                         direction: AudioDirection::Playback,
                         sequence: self.next_sequence,
                         capture_time,
                         sample_rate: SAMPLE_RATE,
                         channels: CHANNELS as u8,
                         data: Bytes::copy_from_slice(&self.packet[..len]),
-                    });
+                    };
+                    emit(packet, self.pending_device);
                     self.next_sequence += 1;
                 } else {
                     self.dtx_skipped += 1;
@@ -363,6 +383,27 @@ mod tests {
                 .iter()
                 .all(|f| !f.data.is_empty() && f.data.len() < 1275)
         );
+    }
+
+    #[test]
+    fn packets_carry_the_device_time_of_their_first_sample() {
+        let mut enc = OpusFrameEncoder::new(DEFAULT_BITRATE).unwrap();
+        let start = Instant::now();
+        let mut times = vec![];
+        // 7 ms with a device time, 18 ms with one, then 5 ms without.
+        for (frames, device) in [(336, Some(1_000)), (864, Some(8_500)), (240, None)] {
+            enc.push_stamped(&vec![0.1f32; frames * CHANNELS], start, device, |_, d| {
+                times.push(d)
+            })
+            .unwrap();
+        }
+        // The second starts 3 ms into the second buffer, the third 13 ms into it.
+        assert_eq!(times, [Some(1_000), Some(11_500), Some(21_500)]);
+        enc.push_stamped(&[0.1; FRAME_SAMPLES * CHANNELS], start, None, |_, d| {
+            times.push(d)
+        })
+        .unwrap();
+        assert_eq!(times.last(), Some(&None));
     }
 
     #[test]

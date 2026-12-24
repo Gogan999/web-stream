@@ -1,0 +1,523 @@
+// The page (js/main.js) as a paired desktop browser: what it asks the host for, and what it shows
+// for what the host says. One page, whose tests run in order, each from a live stream.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { makeChunk } from '../../js/files.js';
+import { hidUsage } from '../../js/keymap.js';
+import { DISPLAYS, HOME, openPage } from '../lib/fake-page.js';
+
+const page = await openPage({ url: `${HOME}/?diag` });
+
+const config = () => page.last('setVideoConfig')?.config;
+const size = () => `${config().width}x${config().height}@${config().fps}`;
+const settings = () => page.saved('ws-stream-settings');
+const focusedSection = () => page.document.activeElement.dataset.jump;
+
+test('a paired page connects by itself and asks for the stream its settings describe', async () => {
+  assert.equal(page.socket.url, 'wss://pc.local:8443/ws');
+  assert.equal(page.socket.protocols, undefined, 'its cookie is enough');
+  assert.equal(page.$('pair').hidden, true);
+  assert.equal(page.text('stage-title'), 'Connecting to pc.local:8443…');
+  assert.equal(page.text('connect'), 'Disconnect');
+
+  await page.accept();
+  assert.deepEqual(page.socket.sent.map((m) => m.type), ['answer', 'handoff']);
+  assert.equal(page.text('status'), 'Connected');
+  assert.equal(page.text('stage-title'), 'Connected. Waiting for the picture…');
+  assert.equal(page.wakeLocks.at(-1).held, true);
+  assert.equal(page.sent('listDisplays').length, 1);
+  assert.deepEqual(page.last('setAudioConfig'), { type: 'setAudioConfig', bitrateKbps: null, frameMs: null });
+  assert.deepEqual(page.last('setMicEnabled'), { type: 'setMicEnabled', enabled: false });
+  assert.deepEqual(page.last('setCursorPositions'), { type: 'setCursorPositions', enabled: true });
+  assert.deepEqual(page.last('decoders'), {
+    type: 'decoders',
+    decoders: [{ codec: 'h264', smooth: true, powerEfficient: false }, { codec: 'h265', smooth: true, powerEfficient: true }],
+    auto: true,
+  });
+
+  await page.picture();
+  assert.equal(page.$('stage-connect').hidden, true);
+  assert.equal(page.text('announce'), 'Connected to pc.local:8443');
+
+  await page.host({ type: 'displays', displays: DISPLAYS, active: 0, second: null });
+  assert.deepEqual(page.$('display').options.map((o) => o.textContent), ['1: Main 2560x1440@144 (primary)', '2: Side 1920x1080']);
+  assert.equal(page.$('display-quick').hidden, false);
+  assert.equal(config(), undefined, 'not before the host has said what it streams');
+  await page.host({
+    type: 'displayChanged', id: 0, autoCodec: true,
+    config: { codec: 'h265', width: 2560, height: 1440, fps: 60, bitrateKbps: 30000 },
+  });
+  assert.deepEqual(config(), {
+    codec: 'h265', width: 1920, height: 1080, fps: 60, bitrateKbps: 20000, quality: 'balanced',
+    keyframeScale: 2, recoverDrops: true, minScalePercent: 0,
+  });
+  assert.equal(page.$('codec').options[0].textContent, 'Auto (H.265 (HEVC), picked for this browser)');
+});
+
+test('a changed setting is sent and saved', async () => {
+  await page.choose('fps', '120');
+  assert.equal(size(), '1920x1080@120');
+  assert.equal(settings().fps, 120);
+  assert.deepEqual(page.$('codec').options.map((o) => o.value), ['auto', 'h264', 'h265'], 'only what this browser plays');
+  await page.choose('codec', 'h264');
+  assert.equal(config().codec, 'h264');
+  assert.equal(page.last('decoders').auto, false);
+  await page.choose('recover-drops', false);
+  assert.equal(config().recoverDrops, false);
+  await page.choose('priority', 'source');
+  assert.equal(size(), '2560x1440@60', 'Source brings its own size and rate');
+  assert.equal(config().quality, 'source');
+  assert.equal(config().minScalePercent, 100);
+  await page.choose('audio-kbps', '128');
+  await page.choose('audio-frame', '10');
+  assert.deepEqual(page.last('setAudioConfig'), { type: 'setAudioConfig', bitrateKbps: 128, frameMs: 10 });
+  await page.choose('autoconnect', false);
+  assert.equal(settings().autoconnect, false);
+});
+
+test('reset puts every setting back, once confirmed', async () => {
+  page.answer = false;
+  await page.click('reset-settings');
+  assert.equal(settings().priority, 'source');
+  page.answer = true;
+  await page.click('reset-settings');
+  assert.equal(size(), '1920x1080@60');
+  assert.equal(config().codec, 'h265', 'Auto keeps what the host streams');
+  assert.equal(config().recoverDrops, true);
+  assert.equal(settings().autoconnect, true);
+  assert.deepEqual(page.last('setAudioConfig'), { type: 'setAudioConfig', bitrateKbps: null, frameMs: null });
+  assert.equal(page.$('fps').value, '60');
+});
+
+test('matching the host resolution holds the video settings back until the host answers', async () => {
+  await page.choose('match-host', true);
+  assert.deepEqual(page.last('setHostResolution'), { type: 'setHostResolution', width: 1920, height: 1080 });
+  await page.choose('fps', '90');
+  assert.equal(config().fps, 60, 'waits');
+  await page.host({ type: 'displays', displays: DISPLAYS, active: 0, second: null });
+  assert.equal(config().fps, 90);
+  await page.choose('match-host', false);
+  assert.equal(page.sent('restoreHostResolution').length, 1);
+
+  // A host that does not allow it answers with an error only.
+  await page.choose('match-host', true);
+  await page.choose('fps', '60');
+  assert.equal(config().fps, 90);
+  await page.host({ type: 'error', message: 'resolution changes are off' });
+  assert.equal(page.text('status'), 'Host: resolution changes are off');
+  assert.equal(config().fps, 60);
+  await page.choose('match-host', false);
+});
+
+test('shortcuts switch displays, mouse mode and stats, and send Esc', async () => {
+  await page.hotkey('Digit2');
+  assert.deepEqual(page.last('selectDisplay'), { type: 'selectDisplay', id: 1 });
+  assert.equal(page.$('display-quick').value, '1');
+  await page.host({ type: 'displayChanged', id: 0 });
+  assert.equal(page.$('display').value, '0');
+
+  assert.equal(page.text('mouse-label'), 'Game');
+  await page.hotkey('KeyM');
+  assert.equal(page.text('mouse-label'), 'Desktop');
+  assert.equal(page.last('setCursorPositions').enabled, false);
+  assert.equal(settings().mouseMode, 'absolute');
+  await page.hotkey('KeyM');
+  assert.equal(page.last('setCursorPositions').enabled, true);
+
+  await page.hotkey('KeyL');
+  assert.equal(page.$('stats-level').value, 'detailed');
+  assert.equal(page.$('stats').hidden, false);
+  await page.hotkey('KeyS');
+  assert.equal(page.$('stats').hidden, true);
+  await page.choose('stats-level', 'essential');
+
+  page.takeInput();
+  await page.hotkey('KeyE');
+  const usage = hidUsage('Escape');
+  assert.deepEqual(page.takeInput(), [{ type: 'key', usage, down: true }, { type: 'key', usage, down: false }]);
+});
+
+test('an open settings panel takes the keyboard from the host until Esc', async () => {
+  page.takeInput();
+  await page.hotkey('KeyO');
+  assert.deepEqual(page.takeInput(), [{ type: 'release-all' }], 'a key held as it opens is not seen coming up');
+  assert.equal(page.has('more-open'), true);
+  assert.equal(focusedSection(), 'set-display');
+  page.window.fire('keydown', { code: 'KeyA', key: 'a' });
+  page.window.fire('keyup', { code: 'KeyA', key: 'a' });
+  assert.deepEqual(page.takeInput(), []);
+  // Tab goes round inside the panel.
+  page.$('reset-settings').focus();
+  page.$('reset-settings').fire('keydown', { key: 'Tab' });
+  assert.equal(focusedSection(), 'set-display');
+  page.document.activeElement.fire('keydown', { key: 'Tab', shiftKey: true });
+  assert.equal(page.document.activeElement.id, 'reset-settings');
+  const esc = page.document.activeElement.fire('keydown', { key: 'Escape' });
+  assert.equal(esc.defaultPrevented, true);
+  assert.equal(page.has('more-open'), false);
+  assert.equal(page.document.activeElement.id, 'stage');
+});
+
+test('fullscreen takes the settings along and shows their button near the top edge', async () => {
+  await page.click('fullscreen');
+  assert.equal(page.text('fullscreen'), 'Exit fullscreen');
+  assert.equal(page.$('stage').contains(page.$('more')), true);
+  page.$('stage').fire('pointermove', { pointerType: 'mouse', clientY: 300 });
+  assert.equal(page.$('fs-settings').hidden, true);
+  page.$('stage').fire('pointermove', { pointerType: 'mouse', clientY: 10 });
+  assert.equal(page.$('fs-settings').hidden, false);
+  await page.clock.advance(2500);
+  assert.equal(page.$('fs-settings').hidden, true);
+  await page.click('fullscreen');
+  assert.equal(page.text('fullscreen'), 'Fullscreen');
+  assert.equal(page.$('bar').contains(page.$('more')), true);
+});
+
+test('the browser taking the mouse back is explained once; the shortcut needs no words', async () => {
+  const capture = async () => {
+    page.$('video').fire('mousedown', { button: 0 });
+    await page.settle();
+    assert.ok(page.document.pointerLockElement === page.$('video'));
+  };
+  await capture();
+  await page.hotkey('KeyQ');
+  assert.equal(page.document.pointerLockElement, null);
+  assert.doesNotMatch(page.text('status'), /Esc frees/);
+  await capture();
+  page.document.exitPointerLock();
+  assert.match(page.text('status'), /^Esc frees the mouse/);
+});
+
+// Half-second steps of a healthy 1080p60 stream at 20 Mb/s.
+let step = 0;
+const healthy = async (steps) => {
+  for (let i = 0; i < steps; i++) {
+    step++;
+    page.peer.stats = new Map([
+      ['v', {
+        type: 'inbound-rtp', kind: 'video', frameWidth: 1920, frameHeight: 1080, framesReceived: step * 30, framesDecoded: step * 30,
+        bytesReceived: step * 1_250_000, packetsReceived: step * 1000,
+      }],
+      ['p', { type: 'candidate-pair', nominated: true, state: 'succeeded', currentRoundTripTime: 0.004 }],
+    ]);
+    await page.clock.advance(500);
+  }
+};
+
+test('the stats overlay shows the stream and what is wrong with it; the host hears once a second', async () => {
+  await page.click('stats-toggle');
+  assert.equal(page.text('stats'), 'waiting for stream…');
+  const before = page.sent('clientStats').length;
+  await healthy(8);
+  const [worst] = page.$('stats').children;
+  assert.equal(worst.textContent, '! Reduced resolution 1920x1080 (asked 2560x1440): host scaled down for the network\n');
+  assert.equal(worst.className, 'warn');
+  assert.match(page.text('stats'), /1920x1080 {2}fps 60 \/ 60 {2}bitrate 20\.0 Mb\/s/);
+  assert.match(page.text('stats'), /rtt 4 ms {2}direct UDP/);
+  assert.equal(page.sent('clientStats').length - before, 4);
+  assert.deepEqual(page.last('clientStats'), { type: 'clientStats', fps: 60, decodeMs: 0, dropped: 0, freezes: 0, hidden: false });
+  await page.click('stats-toggle');
+  assert.equal(page.$('stats').hidden, true);
+});
+
+test('a stream that arrives but stops decoding gets a keyframe asked for', async () => {
+  await healthy(2);
+  assert.equal(page.sent('requestKeyframe').length, 0);
+  const video = page.peer.stats.get('v');
+  const stall = async () => {
+    video.framesReceived += 15;
+    video.bytesReceived += 600_000;
+    await page.clock.advance(250);
+  };
+  page.document.hidden = true;
+  for (let i = 0; i < 8; i++) await stall();
+  assert.equal(page.sent('requestKeyframe').length, 0, 'a hidden tab is not judged');
+  page.document.hidden = false;
+  for (let i = 0; i < 8; i++) await stall();
+  assert.equal(page.sent('requestKeyframe').length, 1);
+});
+
+test('the diagnostics log can be saved', async () => {
+  await page.host({ type: 'videoStats', fps: 60, encodeMs: 2 });
+  await page.host({ type: 'bottleneck', limiter: 'none' });
+  assert.equal(page.$('diag-save').hidden, false);
+  await page.click('diag-save');
+  assert.match(page.document.downloads.at(-1).name, /^ws-diag-browser-\d+\.log$/);
+});
+
+test('the second monitor shows beside the first when the host says so', async () => {
+  assert.equal(page.$('display2').options.length, 3);
+  await page.choose('display2', '1');
+  assert.deepEqual(page.last('selectSecondDisplay'), { type: 'selectSecondDisplay', id: 1 });
+  assert.equal(page.has('dual'), false);
+  await page.host({ type: 'secondDisplay', id: 1 });
+  assert.equal(page.has('dual'), true);
+  assert.equal(page.$('video2').hidden, false);
+  await page.choose('display2', 'off');
+  assert.deepEqual(page.last('selectSecondDisplay'), { type: 'selectSecondDisplay', id: null });
+  await page.host({ type: 'secondDisplay', id: null });
+  assert.equal(page.has('dual'), false);
+});
+
+test('pop out moves the second monitor to its own window, and closing that brings it back', async () => {
+  page.window.popupsBlocked = true;
+  const asked = page.sent('selectSecondDisplay').length;
+  await page.click('popout');
+  assert.match(page.text('status'), /blocked the pop-up/);
+  assert.equal(page.sent('selectSecondDisplay').length, asked);
+
+  page.window.popupsBlocked = false;
+  const stream = page.$('video2').srcObject;
+  assert.notEqual(stream, null);
+  await page.click('popout');
+  const popup = page.window.popups.at(-1);
+  assert.ok(popup.document.documentElement.querySelector('video').srcObject === stream);
+  assert.equal(page.text('popout'), 'Pop in');
+  assert.deepEqual(page.last('selectSecondDisplay'), { type: 'selectSecondDisplay', id: 1 });
+  await page.host({ type: 'secondDisplay', id: 1 });
+  assert.equal(page.has('dual'), false, 'not in the page as well');
+  await page.hotkey('KeyM', popup);
+  assert.equal(page.text('mouse-label'), 'Desktop', 'its keys are the page shortcuts too');
+  await page.hotkey('KeyM', popup);
+  const video = popup.document.documentElement.querySelector('video');
+  video.fire('mousedown', { button: 0 });
+  await page.settle();
+  assert.ok(popup.document.pointerLockElement === video, 'a click captures the mouse there, not in the page');
+  popup.document.exitPointerLock();
+
+  popup.close();
+  await page.settle();
+  assert.equal(page.text('popout'), 'Pop out');
+  assert.equal(page.has('dual'), true);
+  assert.ok(page.$('video2').srcObject === stream);
+  await page.host({ type: 'secondDisplay', id: null });
+});
+
+test('a second monitor the host refuses takes its window with it', async () => {
+  await page.click('popout');
+  const popup = page.window.popups.at(-1);
+  assert.equal(popup.closed, false);
+  await page.host({ type: 'error', message: 'could not stream the second monitor' });
+  assert.equal(popup.closed, true);
+  assert.equal(page.$('display2').value, 'off');
+  assert.equal(page.text('status'), 'Host: could not stream the second monitor');
+});
+
+test('what the host can do decides what is offered', async () => {
+  assert.equal(page.$('sas').hidden, true);
+  assert.equal(page.$('clipboard').hidden, true);
+  await page.host({ type: 'capabilities', clipboard: true, sas: true, hostName: 'DEN-PC', version: '1.2.3' });
+  assert.equal(page.document.title, 'DEN-PC - web-stream');
+  assert.equal(page.text('version'), 'Host version 1.2.3');
+  assert.equal(page.saved('ws-host-local-name'), 'DEN-PC');
+  await page.click('sas');
+  assert.equal(page.sent('secureAttention').length, 1);
+
+  await page.host({ type: 'clipboard', text: 'from the PC' });
+  assert.equal(page.clipboard, 'from the PC');
+  page.clipboard = 'from here';
+  await page.click('clipboard');
+  assert.deepEqual(page.last('setClipboard'), { type: 'setClipboard', text: 'from here' });
+  await page.host({ type: 'clipboardSet', ok: true });
+  assert.equal(page.text('status'), 'Sent the clipboard to the host');
+});
+
+test('the host is updated only when it allows it and the user agrees', async () => {
+  assert.equal(page.$('update-host').disabled, true);
+  await page.host({ type: 'remoteUpdate', enabled: true });
+  page.answer = false;
+  await page.click('update-host');
+  assert.equal(page.sent('updateHost').length, 0);
+  page.answer = true;
+  await page.click('update-host');
+  assert.equal(page.sent('updateHost').length, 1);
+  await page.host({ type: 'updateStatus', state: 'started', message: 'building' });
+  assert.equal(page.text('update-host'), 'Updating host…');
+  assert.equal(page.$('update-host').disabled, true);
+  assert.equal(page.text('status'), 'Host update: building');
+});
+
+test('a file the host shares is saved from the Files panel', async () => {
+  await page.host({ type: 'fileOffer', id: 5, name: 'notes.txt', size: 3 });
+  assert.match(page.text('status'), /^Host shared notes\.txt \(3 B\)/);
+  await page.clock.advance(16);
+  assert.equal(page.text('files-toggle'), 'Files (1)');
+  await page.click('files-toggle');
+  assert.equal(page.has('files-open'), true);
+  const button = page.$('file-list').querySelector('button');
+  assert.equal(button.textContent, 'Save');
+  button.click();
+  await page.settle();
+  assert.deepEqual(page.last('requestFile'), { type: 'requestFile', id: 5 });
+  page.peer.channels.file.receive(makeChunk(5, 0, new Uint8Array([1, 2, 3])));
+  await page.clock.advance(16);
+  assert.equal(page.document.downloads.at(-1).name, 'notes.txt');
+  assert.deepEqual(page.last('fileAck'), { type: 'fileAck', id: 5, received: 3 });
+  assert.equal(button.textContent, 'Save again');
+  await page.click('files-toggle');
+  assert.equal(page.has('files-open'), false);
+  assert.equal(page.document.activeElement.id, 'files-toggle');
+});
+
+test('files dropped on the page are sent when the host takes them', async () => {
+  const dataTransfer = { types: ['Files'], files: [{ name: 'up.txt', size: 10 }, { name: 'big.bin', size: 5000 }] };
+  page.$('stage').fire('drop', { dataTransfer });
+  assert.equal(page.sent('uploadFile').length, 0);
+  await page.host({ type: 'uploads', enabled: true, maxSize: 1000 });
+  page.$('stage').fire('dragover', { dataTransfer });
+  assert.equal(page.has('drop-target'), true);
+  assert.equal(dataTransfer.dropEffect, 'copy');
+  page.$('stage').fire('drop', { dataTransfer });
+  assert.equal(page.has('drop-target'), false);
+  assert.equal(page.has('files-open'), true);
+  assert.deepEqual(page.sent('uploadFile'), [{ type: 'uploadFile', id: 1, name: 'up.txt', size: 10 }]);
+  await page.clock.advance(16);
+  const rows = page.$('upload-list').children;
+  assert.match(rows[0].textContent, /10 B · waiting/);
+  assert.match(rows[1].textContent, /too big for the host/);
+  rows[0].querySelector('button').click();
+  assert.deepEqual(page.last('cancelUpload'), { type: 'cancelUpload', id: 1 });
+  page.$('stage').fire('pointerdown', { pointerId: 1, pointerType: 'mouse' });
+  assert.equal(page.has('files-open'), false, 'a click elsewhere closes the panel');
+});
+
+test('the mic is sent while it is on; a refused one turns itself off', async () => {
+  const sending = () => page.peer.transceivers[1].sender.track;
+  await page.click('mic-toggle');
+  assert.ok(sending() === page.mic);
+  assert.equal(page.last('setMicEnabled').enabled, true);
+  assert.equal(page.$('mic').checked, true);
+  await page.click('mic-toggle');
+  assert.equal(page.mic.stopped, true);
+  assert.equal(sending(), null);
+  assert.equal(page.last('setMicEnabled').enabled, false);
+  page.micRefused = true;
+  await page.choose('mic', true);
+  assert.equal(page.text('status'), 'Mic unavailable: Permission denied');
+  assert.equal(page.$('mic').checked, false);
+  assert.equal(settings().mic, false);
+  assert.equal(page.last('setMicEnabled').enabled, false);
+});
+
+test('auto-tune keeps the best that streams cleanly, for good only when asked', async () => {
+  await page.click('autotune');
+  assert.equal(page.$('fps').disabled, true);
+  // This network loses packets above 20 Mb/s.
+  for (let s = 0; s < 60 && page.text('autotune') === 'Stop auto-tune'; s++) {
+    await page.host({ type: 'videoStats', fps: 60, encodeMs: 2, loss: config().bitrateKbps > 20000 ? 0.1 : 0 });
+    await page.clock.advance(1000);
+  }
+  assert.match(page.text('status'), /^Auto-tune: 17 Mb\/s, clarity \(30 Mb\/s failed: 10\.0% packet loss\)/);
+  assert.equal(config().bitrateKbps, 17000);
+  assert.equal(config().quality, 'clarity');
+  assert.equal(page.$('fps').disabled, false);
+  assert.equal(settings().bitrate, 'auto');
+  await page.click('autotune-keep');
+  assert.equal(settings().bitrate, '17000');
+  assert.equal(settings().priority, 'sharp');
+  assert.equal(page.$('autotune-keep').hidden, true);
+  await page.click('reset-settings');
+});
+
+test('auto-tune can be stopped', async () => {
+  await page.click('autotune');
+  await page.click('autotune');
+  await page.clock.advance(3000);
+  assert.equal(page.text('status'), 'Auto-tune stopped');
+  assert.equal(page.text('autotune'), 'Auto-tune (test)');
+  assert.equal(config().bitrateKbps, 20000, 'back to the settings');
+});
+
+test('a short interruption goes unmentioned on the stage; a longer one does not', async () => {
+  page.takeInput();
+  page.peer.setState('disconnected');
+  await page.clock.advance(1000);
+  page.peer.setState('connected');
+  await page.clock.advance(3000);
+  assert.equal(page.$('stage-connect').hidden, true, 'nothing comes up late over a live picture');
+  assert.deepEqual(page.takeInput(), []);
+
+  page.peer.setState('disconnected');
+  await page.clock.advance(1999);
+  assert.equal(page.$('stage-connect').hidden, true);
+  await page.clock.advance(1);
+  assert.match(page.text('stage-title'), /^Connection interrupted/);
+  assert.equal(page.takeInput().at(-1).type, 'release-all', 'nothing stays held on the host');
+  page.peer.setState('connected');
+  await page.settle();
+  assert.equal(page.$('stage-connect').hidden, true);
+});
+
+test('a lost connection comes back by itself with the same settings', async () => {
+  const before = page.sockets.length;
+  page.peer.setState('failed');
+  await page.settle();
+  assert.equal(page.sockets.length, before + 1);
+  assert.equal(page.text('stage-title'), 'Connection lost. Trying again…');
+  assert.equal(page.$('kbd-toggle').disabled, true);
+  await page.goLive();
+  assert.equal(page.$('stage-connect').hidden, true);
+  assert.equal(page.last('decoders').auto, true);
+  assert.equal(page.sent('listDisplays').length, 1);
+});
+
+test('Disconnect stays disconnected, also when the page is shown again', async () => {
+  const before = page.sockets.length;
+  page.micRefused = false;
+  await page.choose('mic', true);
+  assert.equal(page.mic.stopped, false);
+  assert.equal(page.$('clipboard').hidden, false);
+  await page.click('connect');
+  assert.equal(page.mic.stopped, true);
+  assert.equal(page.$('clipboard').hidden, true);
+  assert.equal(page.peer.connectionState, 'closed');
+  assert.equal(page.wakeLocks.at(-1).held, false);
+  assert.equal(page.text('status'), 'Not connected');
+  assert.equal(page.text('stage-title'), 'Not connected');
+  assert.equal(page.text('connect'), 'Connect');
+  assert.equal(page.$('sas').hidden, true);
+  page.document.fire('visibilitychange');
+  await page.settle();
+  assert.equal(page.sockets.length, before);
+  await page.choose('mic', false);
+});
+
+test('a failed connection asks the PC why and offers the way on', async () => {
+  await page.click('connect-big');
+  page.socket.refuse();
+  await page.settle();
+  assert.equal(page.text('stage-title'), "Couldn't open the connection to DEN-PC", 'it answers and knows this browser');
+  assert.equal(page.text('connect-big'), 'Connect again');
+
+  delete page.pcs[HOME];
+  await page.click('connect-big');
+  page.socket.refuse();
+  await page.settle();
+  assert.equal(page.text('stage-title'), "Can't reach DEN-PC");
+  assert.equal(page.text('connect-big'), 'Try again');
+
+  page.pcs[HOME] = { paired: true };
+  await page.click('connect-big');
+  await page.goLive();
+  assert.equal(page.$('stage-connect').hidden, true);
+});
+
+test('a session the host ended says why, and a page shown again connects again', async () => {
+  await page.click('autotune');
+  await page.host({ type: 'bye', reason: 'replaced' });
+  assert.equal(page.text('stage-title'), 'Another browser took over');
+  assert.equal(page.text('connect-big'), 'Connect again');
+  assert.equal(page.text('stage-raw'), 'Disconnected: another browser took over the session');
+  const before = page.sockets.length;
+  page.document.fire('visibilitychange');
+  await page.settle();
+  assert.equal(page.sockets.length, before + 1);
+  await page.goLive();
+  await page.clock.advance(3000);
+  assert.equal(page.text('autotune'), 'Auto-tune (test)', 'a tuning run ends with its session');
+});
+
+test('leaving the page ends the session at once', async () => {
+  page.window.fire('pagehide', { persisted: false });
+  assert.equal(page.peer.connectionState, 'closed');
+});

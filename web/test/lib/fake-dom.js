@@ -7,6 +7,9 @@ const VOID_TAGS = new Set(['meta', 'link', 'input', 'img', 'br']);
 const BOOLEAN = new Set(['hidden', 'disabled', 'checked']);
 const REFLECTED = new Set(['id', 'value', 'type', 'title', 'src', 'href']);
 const NOT_BUBBLING = new Set(['focus', 'blur', 'mouseenter', 'mouseleave', 'playing', 'emptied', 'resize', 'scroll', 'pagehide', 'pageshow']);
+// Browsers take listeners for these on the window, the document, <html> or <body> as passive
+// unless told otherwise.
+const PASSIVE = new Set(['wheel', 'touchstart', 'touchmove']);
 const EMPTY_PAGE = '<html><head></head><body></body></html>';
 
 const datasetKey = (name) => name.slice('data-'.length).replace(/-(.)/g, (_, c) => c.toUpperCase());
@@ -19,9 +22,12 @@ export class FakeTarget {
   }
 
   addEventListener(type, fn, options = {}) {
-    const { capture = false, once = false, signal = null } = typeof options === 'object' ? options : { capture: options };
-    this.listeners.push({ type, fn, capture, once, signal });
+    const { capture = false, once = false, signal = null, passive = PASSIVE.has(type) && this.wholePage } =
+      typeof options === 'object' ? options : { capture: options };
+    this.listeners.push({ type, fn, capture, once, signal, passive });
   }
+
+  get wholePage() { return true; }
 
   dispatchEvent(event) {
     let stopped = false;
@@ -44,7 +50,10 @@ export class FakeTarget {
     for (const l of [...this.listeners]) {
       if (l.type !== event.type || l.capture !== capture || l.signal?.aborted) continue;
       if (l.once) this.listeners.splice(this.listeners.indexOf(l), 1);
+      // A passive listener can't keep the browser from scrolling or zooming.
+      if (l.passive) Object.defineProperty(event, 'preventDefault', { configurable: true, value: () => {} });
       l.fn.call(this, event);
+      if (l.passive) delete event.preventDefault;
     }
   }
 
@@ -96,6 +105,8 @@ export class FakeElement extends FakeTarget {
     Object.assign(this, { clientWidth: 1280, clientHeight: 720, offsetLeft: 0, offsetTop: 0, offsetHeight: 40, scrollTop: 0, scrollHeight: 720 });
     if (tag === 'video') Object.assign(this, { videoWidth: 0, videoHeight: 0, paused: true, muted: false, srcObject: null, autoplayBlocked: false });
   }
+
+  get wholePage() { return this === this.ownerDocument.documentElement || this === this.ownerDocument.body; }
 
   get className() { return [...this.classList].join(' '); }
   set className(names) {
@@ -335,9 +346,11 @@ export class FakeWindow extends FakeTarget {
     this.visualViewport = Object.assign(new FakeTarget(), { scale: 1, height: 720, offsetTop: 0 });
     Object.assign(this, { isSecureContext: true, innerHeight: 720, scrollY: 0, closed: false, popupsBlocked: false });
     this.popups = [];
+    this.opens = []; // what open() was called with, blocked or not
   }
 
-  open() {
+  open(url, name, features) {
+    this.opens.push({ url, name, features });
     if (this.popupsBlocked) return null;
     const popup = new FakeWindow();
     this.popups.push(popup);

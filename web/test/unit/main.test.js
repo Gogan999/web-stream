@@ -138,10 +138,11 @@ test('shortcuts switch displays, mouse mode and stats, and send Esc', async () =
 });
 
 test('an open settings panel takes the keyboard from the host until Esc', async () => {
+  page.takeInput();
   await page.hotkey('KeyO');
+  assert.deepEqual(page.takeInput(), [{ type: 'release-all' }], 'a key held as it opens is not seen coming up');
   assert.equal(page.has('more-open'), true);
   assert.equal(focusedSection(), 'set-display');
-  page.takeInput();
   page.window.fire('keydown', { code: 'KeyA', key: 'a' });
   page.window.fire('keyup', { code: 'KeyA', key: 'a' });
   assert.deepEqual(page.takeInput(), []);
@@ -278,6 +279,11 @@ test('pop out moves the second monitor to its own window, and closing that bring
   await page.hotkey('KeyM', popup);
   assert.equal(page.text('mouse-label'), 'Desktop', 'its keys are the page shortcuts too');
   await page.hotkey('KeyM', popup);
+  const video = popup.document.documentElement.querySelector('video');
+  video.fire('mousedown', { button: 0 });
+  await page.settle();
+  assert.ok(popup.document.pointerLockElement === video, 'a click captures the mouse there, not in the page');
+  popup.document.exitPointerLock();
 
   popup.close();
   await page.settle();
@@ -423,6 +429,14 @@ test('auto-tune can be stopped', async () => {
 });
 
 test('a short interruption goes unmentioned on the stage; a longer one does not', async () => {
+  page.takeInput();
+  page.peer.setState('disconnected');
+  await page.clock.advance(1000);
+  page.peer.setState('connected');
+  await page.clock.advance(3000);
+  assert.equal(page.$('stage-connect').hidden, true, 'nothing comes up late over a live picture');
+  assert.deepEqual(page.takeInput(), []);
+
   page.peer.setState('disconnected');
   await page.clock.advance(1999);
   assert.equal(page.$('stage-connect').hidden, true);
@@ -449,7 +463,13 @@ test('a lost connection comes back by itself with the same settings', async () =
 
 test('Disconnect stays disconnected, also when the page is shown again', async () => {
   const before = page.sockets.length;
+  page.micRefused = false;
+  await page.choose('mic', true);
+  assert.equal(page.mic.stopped, false);
+  assert.equal(page.$('clipboard').hidden, false);
   await page.click('connect');
+  assert.equal(page.mic.stopped, true);
+  assert.equal(page.$('clipboard').hidden, true);
   assert.equal(page.peer.connectionState, 'closed');
   assert.equal(page.wakeLocks.at(-1).held, false);
   assert.equal(page.text('status'), 'Not connected');
@@ -459,6 +479,7 @@ test('Disconnect stays disconnected, also when the page is shown again', async (
   page.document.fire('visibilitychange');
   await page.settle();
   assert.equal(page.sockets.length, before);
+  await page.choose('mic', false);
 });
 
 test('a failed connection asks the PC why and offers the way on', async () => {
@@ -482,6 +503,7 @@ test('a failed connection asks the PC why and offers the way on', async () => {
 });
 
 test('a session the host ended says why, and a page shown again connects again', async () => {
+  await page.click('autotune');
   await page.host({ type: 'bye', reason: 'replaced' });
   assert.equal(page.text('stage-title'), 'Another browser took over');
   assert.equal(page.text('connect-big'), 'Connect again');
@@ -491,6 +513,8 @@ test('a session the host ended says why, and a page shown again connects again',
   await page.settle();
   assert.equal(page.sockets.length, before + 1);
   await page.goLive();
+  await page.clock.advance(3000);
+  assert.equal(page.text('autotune'), 'Auto-tune (test)', 'a tuning run ends with its session');
 });
 
 test('leaving the page ends the session at once', async () => {

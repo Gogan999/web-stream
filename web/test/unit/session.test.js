@@ -236,8 +236,46 @@ test('a connection that fails after the handoff opens a new socket', async (t) =
   assert.deepEqual(s.now, ['connecting', 'reconnecting']);
   await s.offer('video');
   await s.connect();
+  assert.deepEqual(s.socket.sent.at(-1), { type: 'handoff' }, 'the new socket is handed off too');
   assert.deepEqual(s.now, ['connected', null]);
   assert.equal(s.session.restarts, 0, 'the next drop has all its tries again');
+});
+
+test('a socket that was replaced has no more say', async (t) => {
+  const s = startSession(t);
+  await s.offer('video');
+  await s.connect();
+  const old = s.socket;
+  s.peer.setState('failed');
+  assert.notEqual(s.socket, old);
+  s.socket.accept();
+  await settled();
+  // The new one is open and has no offer yet, so nothing else hides what the old one does.
+  old.receive({ type: 'offer', sdp: offerSdp('video') });
+  await settled();
+  assert.equal(FakePeer.all.length, 1);
+  old.drop();
+  assert.equal(s.session.closed, false);
+  assert.deepEqual(s.now, ['connecting', 'reconnecting']);
+});
+
+test('a socket lost before the handoff does not end a stream that is up', async (t) => {
+  const s = startSession(t);
+  await s.offer('video');
+  s.peer.setState('connected');
+  await settled();
+  s.socket.drop();
+  assert.equal(s.session.closed, false);
+  assert.deepEqual(s.now, ['connected', null]);
+});
+
+test('an offer that comes after the session ended is not answered', async (t) => {
+  const s = startSession(t);
+  await s.offer('video');
+  s.session.close();
+  s.socket.receive({ type: 'offer', sdp: offerSdp('video') });
+  await settled();
+  assert.equal(FakePeer.all.length, 1);
 });
 
 test('a host that stays away is tried three times, a second apart, then given up', async (t) => {
@@ -314,6 +352,7 @@ test('only control messages with a type and file data as bytes reach the page', 
   const control = await s.connect();
   const file = s.peer.channel('file');
   file.open();
+  assert.equal(file.binaryType, 'arraybuffer', 'a browser may hand over Blobs otherwise');
   s.events.length = 0;
   for (const bad of ['not json', 'null', '{"type":1}', new ArrayBuffer(2)]) control.receive(bad);
   file.receive('text');

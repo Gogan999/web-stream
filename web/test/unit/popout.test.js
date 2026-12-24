@@ -10,13 +10,17 @@ function popOut(t) {
   t.after(replaceGlobals({ window: page }));
   const log = [];
   const input = { locked: false, mode: 'absolute', stageFocused: false, releaseAll: () => log.push('release') };
-  for (const name of ['onMouseDown', 'onMouseUp', 'onMouseMove', 'onWheel']) input[name] = () => log.push(name);
+  for (const name of ['onMouseDown', 'onMouseUp', 'onMouseMove']) input[name] = () => log.push(name);
+  input.onWheel = (e) => {
+    e.preventDefault();
+    log.push('onWheel');
+  };
   input.onKey = (e, down) => log.push(`${e.code} ${down ? 'down' : 'up'}`);
   let closes = 0;
   const popout = openPopout({ input, onClose: () => { closes++; } });
   // What was logged since the last call.
   const took = () => log.splice(0);
-  return { popout, input, took, win: page.popups[0], doc: page.popups[0].document, closes: () => closes };
+  return { page, popout, input, took, win: page.popups[0], doc: page.popups[0].document, closes: () => closes };
 }
 
 test('a blocked pop-up is reported, not half set up', (t) => {
@@ -24,6 +28,15 @@ test('a blocked pop-up is reported, not half set up', (t) => {
   page.popupsBlocked = true;
   t.after(replaceGlobals({ window: page }));
   assert.equal(openPopout({ input: {}, onClose: () => assert.fail('nothing was open') }), null);
+});
+
+test('it asks for a window of its own, and for the same one every time', (t) => {
+  const { page } = popOut(t);
+  assert.equal(page.opens.length, 1);
+  const [{ url, name, features }] = page.opens;
+  assert.equal(url, '');
+  assert.equal(name, 'ws-second-monitor', 'without a name every open makes another window');
+  assert.match(features, /^popup=yes,width=\d+,height=\d+$/, 'without these it is a tab');
 });
 
 test('the window holds the video with the pointer drawn over it, hidden until there is one', (t) => {
@@ -45,13 +58,19 @@ test('the mouse goes to the host over the video, and from anywhere while capture
   doc.body.fire('mousedown');
   assert.deepEqual(took(), ['onMouseDown']);
   assert.equal(popout.video.fire('contextmenu').defaultPrevented, true);
+  assert.equal(popout.video.fire('wheel').defaultPrevented, true, 'Ctrl+wheel must not zoom the window');
 });
 
 test('keys go to the host from this window too', (t) => {
-  const { win, took } = popOut(t);
+  const { win, doc, took } = popOut(t);
   win.fire('keydown', { code: 'KeyA' });
   win.fire('keyup', { code: 'KeyA' });
   assert.deepEqual(took(), ['KeyA down', 'KeyA up']);
+  // Before anything in the window can take them.
+  for (const type of ['keydown', 'keyup']) doc.body.addEventListener(type, (e) => e.stopPropagation());
+  doc.body.fire('keydown', { code: 'KeyB' });
+  doc.body.fire('keyup', { code: 'KeyB' });
+  assert.deepEqual(took(), ['KeyB down', 'KeyB up']);
 });
 
 test('nothing stays held when the pointer or the focus leaves', (t) => {

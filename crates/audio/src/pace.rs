@@ -194,10 +194,17 @@ mod tests {
         /// What a resampler would still hold when silence starts, and how often it was asked for.
         tail: Vec<f32>,
         flushes: usize,
+        /// What the card's buffers go through; holds nothing back at 48 kHz.
+        converter: Converter,
     }
 
     impl Rig {
         fn new() -> Self {
+            Self::with_card(48_000)
+        }
+
+        /// A card that runs at `rate`, for [`Self::read_card`].
+        fn with_card(rate: u32) -> Self {
             // Timestamps count from the first use of the clock.
             let _ = micros_mono(Instant::now());
             let start = Instant::now();
@@ -214,6 +221,11 @@ mod tests {
                 lead: vec![],
                 tail: vec![],
                 flushes: 0,
+                converter: Converter::new(InputFormat {
+                    format: SampleFormat::F32,
+                    channels: CHANNELS,
+                    rate,
+                }),
             }
         }
 
@@ -229,6 +241,7 @@ mod tests {
                 let flush = |out: &mut Vec<f32>| {
                     self.flushes += 1;
                     out.extend_from_slice(&self.tail);
+                    self.converter.flush(out);
                 };
                 self.pace
                     .idle(&mut self.encoder, self.start + self.now, flush, &mut emit)
@@ -266,6 +279,45 @@ mod tests {
             while self.now + period <= end {
                 self.now += period;
                 self.read(1, level);
+            }
+        }
+
+        /// How long the card takes for `frames` of its own.
+        fn period(&self, frames: usize) -> Duration {
+            Duration::from_secs_f64(frames as f64 / f64::from(self.converter.input().rate))
+        }
+
+        /// The loop finds `buffers` of `frames` at once and converts them; the last was captured up
+        /// to now.
+        fn read_card(&mut self, frames: usize, buffers: u32, level: f32) {
+            let period = self.period(frames);
+            let delay = self.converter.delay();
+            let bytes: Vec<u8> = (0..frames * CHANNELS)
+                .map(|i| ((i / CHANNELS) as f32 / 48.0 * std::f32::consts::TAU).sin() * level)
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            let mut samples = vec![];
+            for left in (1..=buffers).rev() {
+                samples.clear();
+                self.converter.push(&bytes, &mut samples);
+                self.give(&samples, period * left + delay);
+                let pending = self.encoder.pending_samples();
+                assert!(pending < FRAME_SAMPLES, "{pending} samples wait");
+                if level != 0.0 {
+                    let at = self.start + self.now;
+                    let real = micros_mono(at - period * (left - 1) - delay) as i64;
+                    let end = self.encoder.clock_end().unwrap() as i64;
+                    self.lead.push((self.now, end - real));
+                }
+            }
+        }
+
+        /// Buffers of `frames` from the card, one at a time, until `end`.
+        fn run_card(&mut self, end: Duration, frames: usize, level: f32) {
+            let period = self.period(frames);
+            while self.now + period <= end {
+                self.now += period;
+                self.read_card(frames, 1, level);
             }
         }
 
@@ -652,6 +704,53 @@ mod tests {
         converter.push_silence(441, &mut samples);
         assert_eq!(samples.len(), FRAME_SAMPLES * CHANNELS);
         assert!(samples.iter().all(|s| *s == 0.0));
+    }
+
+    /// Sound with 40 pauses from a card at `rate` that hands over `frames` at a time. The same times
+    /// for every card, and no silence so long that Opus leaves packets out.
+    fn pauses_on_a_card(rate: u32, frames: usize) -> Rig {
+        let mut rig = Rig::with_card(rate);
+        let mut end = ms(503);
+        rig.wait(end);
+        for i in 0..40 {
+            end += ms(300 + i % 7 * 13);
+            rig.run_card(end, frames, 0.1);
+            // Without silence from Windows the end of the sound is still in the resampler; a short
+            // one keeps the device awake.
+            let silence = [0, 80, 300][i as usize % 3];
+            end += ms(silence);
+            rig.run_card(end, frames, 0.0);
+            if silence != 80 {
+                end += ms(200 + i * 37 % 900);
+                rig.wait(end - rig.now);
+                rig.read_card(frames, 1 + i as u32 / 3 % 3, 0.1);
+            }
+        }
+        rig.wait(ms(500));
+        rig
+    }
+
+    #[test]
+    fn a_resampled_card_keeps_time_through_many_pauses_as_one_at_48_khz_does() {
+        let native = pauses_on_a_card(48_000, 480);
+        // 448 frames are 487.6 samples, so part of a packet is always waiting there.
+        for (rate, frames) in [(48_000, 480), (44_100, 441), (44_100, 448)] {
+            let rig = pauses_on_a_card(rate, frames);
+            assert_eq!(rig.steps(), [], "{rate} Hz, {frames}");
+            assert!(rig.flushes > 20, "{} flushes", rig.flushes);
+            let (low, high) = rig.worst_lead();
+            assert!(
+                low >= -10_000 && high <= 20_000,
+                "{rate} Hz, {frames}: {low} to {high} us"
+            );
+            let packets = (rig.sent.len(), native.sent.len());
+            assert!(packets.0.abs_diff(packets.1) <= 1, "{packets:?} packets");
+            // These buffers are whole packets, and so is the silence, whatever the resampler still
+            // gave out at the start of it.
+            if frames != 448 {
+                assert_eq!(rig.encoder.pending_samples(), 0, "{rate} Hz, {frames}");
+            }
+        }
     }
 
     /// The clock well ahead of real time, in silence.

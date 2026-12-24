@@ -33,24 +33,53 @@
 //                       instead of headless; it opens small, low on the left of the first display
 //   --settings JSON     client settings merged over the defaults below, e.g. '{"codec":"h264","minScale":100}'
 //                       (without a codec the host picks one from what the browser decodes, and can change it)
+//   --query Q           added to the client page's address, e.g. 'WS_G50_WATCHDOG=old'. With diag in it,
+//                       the page's log is saved beside the report, as <report>.client-diag.log
+//   --latency-keys N    press N more keys in the input phase, for enough input latency samples (see below).
+//                       Default 0, so that a run keeps the timing of the stored baselines
 //   --synthetic[=N]     development: stream the host's synthetic source (needs a host built with
 //                       --features synthetic) and skip the pages, input and mic
-import { mkdir, writeFile } from 'node:fs/promises';
-import { execSync } from 'node:child_process';
+//
+// Several runs, to compare settings:
+//   --arms LIST         named settings, as soak.mjs takes them: "name=<host args>[|ENV=V ...[|<query>]];..."
+//                       e.g. "new=;old=|WS_G50_PASSES=old WS_G50_PACER=old". Every other option here goes
+//                       to each run; an arm's host args come after --host-arg's, and where its query and
+//                       --query set the same thing, the arm's counts
+//   --out DIR           where the runs go (required with --arms; must not already hold a runs.jsonl)
+//   --runs N            repetitions of the whole list (default 1)
+//   --gap S             pause between runs, for the GPU to settle (default 10)
+// Each run is this program again, started without these four, with the arm's environment. Every
+// repetition starts one arm further on, so that no arm always goes first. DIR gets a folder per run,
+// <rep>-<arm>/, with report.json, the host's diagnostic log (ws-diag.log, unless the arm sets WS_DIAG),
+// conditions.json and gpu.csv (common.mjs), and runs.jsonl: one line per run, written as it ends, with the
+// arm, its settings, the exit code, the problems and the report's phases. A run that failed has its
+// line too, and the next one starts. The displays are held on until the last run ends.
+//
+// The input phase also times the clicks and keys (B6, inputLatency), from the client browser's event to
+// the page on the streamed display. Both are on this PC, so no real network is in it. The phase itself has one
+// click and two keys, too few for a percentile: --latency-keys 20 adds enough, and about 1.5 s to the run
+// before the mic and later phases. Compare such a run only with others that had the same.
+//
+// Importing this file runs nothing: resources.mjs uses runArms, and test/unit/run.test.js the pure parts.
+import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { execSync, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { chromium } from 'playwright';
-import { collect, connect, now, startHost } from '../lib/host.js';
-import { summarize } from '../lib/metrics.js';
+import { percentile, summarize } from '../lib/metrics.js';
+import { armOrder, parseArms, queryFor } from './soak.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '../../..');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function parseArgs(argv) {
-  const o = { hostArgs: [], displays: '0,0', size: '1920x1080', fps: 60, kbps: 20000, seconds: 20, gpuLoad: false, skip: [], report: 'hardware-report.json' };
+// The options of a call with --arms that its runs don't get: runArgs is the command line without them.
+export const ARMS_OPTIONS = ['--arms', '--out', '--runs', '--gap'];
+
+export function parseArgs(argv) {
+  const o = { runArgs: [], hostArgs: [], displays: '0,0', size: '1920x1080', fps: 60, kbps: 20000, seconds: 20, gpuLoad: false, skip: [], latencyKeys: 0, report: 'hardware-report.json' };
   for (let i = 0; i < argv.length; i++) {
+    const first = i;
     const [flag, inline] = argv[i].split(/=(.*)/s);
     const val = () => inline ?? argv[++i];
     switch (flag) {
@@ -68,10 +97,25 @@ function parseArgs(argv) {
       case '--report': o.report = val(); break;
       case '--settings': o.settings = JSON.parse(val()); break;
       case '--headed-client': o.headedClient = true; break;
+      case '--latency-keys': o.latencyKeys = Number(val()); break;
       case '--synthetic': o.synthetic = Number(inline || 2); break;
+      case '--query': o.query = val(); break;
+      case '--arms': o.arms = val(); break;
+      case '--out': o.out = val(); break;
+      case '--runs': o.runs = Number(val()); break;
+      case '--gap': o.gap = Number(val()); break;
       default: throw new Error(`unknown option ${argv[i]}`);
     }
+    if (!ARMS_OPTIONS.includes(flag)) o.runArgs.push(...argv.slice(first, i + 1));
   }
+  if (o.arms == null && [o.out, o.runs, o.gap].some((v) => v != null)) throw new Error('--out, --runs and --gap go with --arms');
+  if (o.arms != null) {
+    if (!o.out) throw new Error('--arms needs --out DIR');
+    if (o.runs != null && !(Number.isInteger(o.runs) && o.runs >= 1)) throw new Error('--runs is a whole number, at least 1');
+    if (o.gap != null && !(o.gap >= 0)) throw new Error('--gap is a number of seconds');
+    o.armList = parseArms(o.arms);
+  }
+  if (!(Number.isInteger(o.latencyKeys) && o.latencyKeys >= 0)) throw new Error('--latency-keys is a whole number, 0 or more');
   const [w, h] = o.size.split('x').map(Number);
   if (!w || !h) throw new Error('--size is WxH');
   o.height = h;
@@ -80,10 +124,12 @@ function parseArgs(argv) {
   return o;
 }
 
-const opts = parseArgs(process.argv.slice(2));
+// Set by main(): Playwright and what lib/host.js exports are loaded for a run only, so that the unit tests
+// work without them.
+let chromium, collect, connect, now, saveDiag, startHost, wantsDiag;
+let opts, report;
 const cleanups = [];
 const t = { after: (fn) => cleanups.push(fn) }; // the shape lib/host.js wants
-const report = { startedAt: new Date().toISOString(), options: { ...opts }, problems: [], phases: {} };
 const problem = (msg) => { report.problems.push(msg); console.log(`PROBLEM: ${msg}`); };
 const say = (msg) => console.log(msg);
 
@@ -176,10 +222,115 @@ async function switching(client, order) {
   return out;
 }
 
-async function run() {
-  const synthetic = opts.synthetic != null;
+function hostExe() {
   const exe = opts.hostBin ?? resolve(repo, 'target/release/examples', process.platform === 'win32' ? 'test-host.exe' : 'test-host');
   if (!existsSync(exe)) throw new Error(`host not found at ${exe}: build it (cargo build --release -p ws-host --example test-host) or pass --host-bin`);
+  return exe;
+}
+
+// The runs of a call with --arms, in order. `own(dir)` is what the harness itself gives the run in `dir`:
+// `args`, which come last because the last of a repeated option counts, and `env`, which the arm's own
+// environment wins over.
+export function armRuns(o, own) {
+  return armOrder(o.armList, o.runs ?? 1).map(({ rep, arm }) => {
+    const name = `${rep}-${arm.name}`;
+    const dir = join(resolve(o.out), name);
+    const query = queryFor(o.query, arm);
+    const { args, env = {} } = own(dir);
+    return {
+      rep, arm, name, dir, query, env: { ...env, ...arm.env },
+      args: [...o.runArgs, ...arm.args.map((a) => `--host-arg=${a}`), ...(query ? [`--query=${query}`] : []), ...args],
+    };
+  });
+}
+
+// --arms, for this harness and resources.mjs: every run in turn, each `script` started again as a child
+// of this process, and a line for it in runs.jsonl (see the header). `own` is armRuns'; `begin(run, awake)`
+// may record conditions beside the run, as startConditions does; `report` is the file in the run's folder
+// that `figures` turns into the line's own fields. Returns the exit code.
+export async function runArms(o, { script, own, begin = async () => null, report: file, figures, keepAwake = true }) {
+  const out = resolve(o.out);
+  const lines = join(out, 'runs.jsonl');
+  if (existsSync(lines)) throw new Error(`${lines} exists: pick a new --out so that runs of two calls don't mix`);
+  const runs = armRuns(o, own);
+  await mkdir(out, { recursive: true });
+
+  // common.mjs imports Playwright, which the unit tests do without.
+  const awake = keepAwake ? (await import('./common.mjs')).keepDisplaysAwake() : null;
+  let child = null, exited = null, cond = null, stopping = false;
+  // Ctrl+C reaches the run too (it shares this console), and it needs a moment to stop its samplers,
+  // host and browsers; the children without a console are stopped here. A second signal exits at once.
+  const interrupt = async (signal) => {
+    if (stopping) process.exit(130);
+    stopping = true;
+    say(`\ninterrupted (${signal})`);
+    await Promise.race([exited, sleep(15000)]);
+    if (child && child.exitCode == null) child.kill();
+    await cond?.finish().catch(() => {});
+    await awake?.stop();
+    process.exit(130);
+  };
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGBREAK', 'SIGHUP']) process.on(signal, interrupt);
+
+  let failures = 0;
+  for (const [i, run] of runs.entries()) {
+    const { rep, arm, name, dir, query, env, args } = run;
+    say(`\n[${i + 1}/${runs.length}] ${name}`);
+    cond = await begin(run, awake);
+    if (stopping) return new Promise(() => {}); // interrupt() ends the process: start nothing more
+    const startedAt = new Date().toISOString();
+    child = spawn(process.execPath, [script, ...args], { stdio: 'inherit', env: { ...process.env, ...env } });
+    exited = new Promise((r) => {
+      child.once('exit', (code, signal) => r(code ?? signal));
+      child.once('error', (e) => r(String(e.message ?? e)));
+    });
+    const exit = await exited;
+    if (stopping) return new Promise(() => {});
+    await cond?.finish();
+    cond = null;
+    const result = await readFile(join(dir, file), 'utf8').then(JSON.parse).catch(() => null);
+    if (exit !== 0) failures++;
+    await appendFile(lines, `${JSON.stringify({
+      rep, arm: arm.name, hostArgs: arm.args, env: arm.env, ...(query ? { query } : {}), dir: name, startedAt, finishedAt: new Date().toISOString(), exit,
+      ...(result ? figures(result) : { problems: ['no report'] }),
+    })}\n`);
+    if (i < runs.length - 1) await sleep((o.gap ?? 10) * 1000);
+  }
+  await awake?.stop();
+  say(`\n${runs.length} runs, ${failures} with problems: ${lines}`);
+  return failures ? 1 : 0;
+}
+
+// Input latency (B6), from what probe.js saw leave the client page and what source.html received:
+//   clientMs  the browser's event to the send in the page
+//   hostMs    the send to the event in the page on the streamed display: network, host, SendInput,
+//             Windows, and the wait for that page, which draws a busy picture, to take the event
+//   totalMs   the two together
+// Both clocks are Date.now(), so a figure is good to about a millisecond. The messages carry no number, so
+// each is paired with an event by order alone. That holds only when every one arrived and nobody else touched
+// the mouse or keyboard: a type whose counts differ is left out and listed in `unmatched`.
+export function inputLatency(sends, events) {
+  const pairs = [];
+  const unmatched = {};
+  for (const [type, kind, down] of [['mousedown', 'button', true], ['mouseup', 'button', false], ['keydown', 'key', true], ['keyup', 'key', false]]) {
+    const left = sends.filter((s) => s.kind === kind && s.down === down);
+    const came = events.filter((e) => e.type === type);
+    if (left.length !== came.length) unmatched[type] = { sent: left.length, arrived: came.length };
+    else for (const [i, s] of left.entries()) pairs.push({ client: s.age, host: came[i].t - s.t });
+  }
+  const figures = (xs) => {
+    const ys = xs.filter((x) => x != null).map((x) => Math.round(x * 10) / 10);
+    return { n: ys.length, p50: percentile(ys, 50), p95: percentile(ys, 95), max: percentile(ys, 100) };
+  };
+  return {
+    clientMs: figures(pairs.map((p) => p.client)), hostMs: figures(pairs.map((p) => p.host)),
+    totalMs: figures(pairs.map((p) => (p.client == null ? null : p.client + p.host))), unmatched,
+  };
+}
+
+async function run() {
+  const synthetic = opts.synthetic != null;
+  const exe = hostExe();
   const [w, h] = opts.size.split('x').map(Number);
   const hostArgs = ['--size', opts.size, '--fps', String(opts.fps), '--kbps', String(opts.kbps), ...(synthetic ? [`--synthetic=${opts.synthetic}`] : []), ...opts.hostArgs];
 
@@ -199,7 +350,7 @@ async function run() {
     ? await launch(['--use-fake-device-for-media-stream', `--window-position=${x0},${y0 + 900}`, '--window-size=640,400'])
     : await launch(['--use-fake-device-for-media-stream'], { headless: true });
   const settings = { resolution: String(opts.height), fps: opts.fps, bitrate: String(opts.kbps), mouseMode: 'absolute', mic: false, ...opts.settings };
-  const { page: client, errors } = await connect(clientBrowser, host, { settings });
+  const { page: client, errors } = await connect(clientBrowser, host, { settings, query: opts.query });
   const [, config] = host.out.match(/streaming display=\d+ config=(.*)/) ?? [];
   report.streamingConfig = config ?? null;
   say(`connected; host says: ${config ?? '(no streaming line yet)'}`);
@@ -237,6 +388,7 @@ async function run() {
     // (The display dropdown is in the collapsed settings panel, so selectOption could not click it.)
     await sleep(1500);
     await sources[0].evaluate(() => { window.__events.length = 0; });
+    const sentBefore = await client.evaluate(() => window.__probe.sends.length);
     const box = await client.locator('#video').boundingBox();
     await client.mouse.move(box.x + box.width * 0.2, box.y + box.height * 0.5);
     await client.mouse.move(box.x + box.width * 0.8, box.y + box.height * 0.6, { steps: 40 });
@@ -252,6 +404,19 @@ async function run() {
     if (!report.phases.input.mousemoves) problem('no mouse movement reached the page on display 0 (is it under another window?)');
     if (!report.phases.input.mousedown) problem('no mouse click reached the page');
     if (!keys.has('KeyQ') || !keys.has('KeyW')) problem(`keys did not reach the page (got ${[...keys].join(',') || 'none'})`);
+    else {
+      // More of the key that is known to land on this page, for enough samples (B6). Only when asked for:
+      // it delays every later phase.
+      for (let i = 0; i < opts.latencyKeys; i++) {
+        await client.keyboard.press('w');
+        await sleep(50);
+      }
+      if (opts.latencyKeys) await sleep(500);
+      const sends = await client.evaluate((n) => window.__probe.sends.slice(n), sentBefore);
+      const latency = report.phases.input.latency = inputLatency(sends, await sources[0].evaluate(() => window.__events));
+      say(`  input latency p50 ${latency.totalMs.p50} / p95 ${latency.totalMs.p95} ms over ${latency.totalMs.n} clicks and keys (${latency.hostMs.p50} ms of it after the send)`);
+      for (const [type, c] of Object.entries(latency.unmatched)) say(`  ${type} left out: ${c.sent} sent, ${c.arrived} arrived`);
+    }
   }
 
   // 6. Mic: the client's fake microphone into the host's virtual cable, listened to at its other end.
@@ -303,23 +468,55 @@ async function run() {
     await load.context().browser().close().catch(() => {});
   }
 
+  if (wantsDiag(opts.query)) {
+    const file = `${resolve(opts.report).replace(/\.json$/i, '')}.client-diag.log`;
+    await mkdir(dirname(file), { recursive: true });
+    await saveDiag(client, file).catch((e) => problem(`the client's diag log was not saved: ${e.message}`));
+  }
   if (errors.length) problem(`client page errors: ${errors.join('; ')}`);
   report.hostLog = host.out.split('\n').filter((l) => /WARN|ERROR/.test(l)).slice(0, 40);
   for (const l of report.hostLog) if (/ERROR/.test(l)) problem(`host: ${l.trim()}`);
 }
 
-let failed = false;
-try {
-  await run();
-} catch (e) {
-  failed = true;
-  problem(`run aborted: ${e.stack ?? e}`);
-} finally {
+async function main() {
+  opts = parseArgs(process.argv.slice(2));
+  if (opts.arms != null) {
+    const hostBin = hostExe();
+    const { startConditions } = await import('./common.mjs');
+    return runArms(opts, {
+      script: fileURLToPath(import.meta.url),
+      own: (dir) => ({ args: [`--report=${join(dir, 'report.json')}`], env: { WS_DIAG: join(dir, 'ws-diag.log') } }),
+      begin: ({ rep, arm, dir, args, env }, awake) => startConditions(dir, {
+        harness: 'run', hostBin, hostArgs: [...opts.hostArgs, ...arm.args], env, rep, arm: arm.name, args, keepAwake: awake.active,
+      }),
+      report: 'report.json',
+      figures: (r) => ({ problems: r.problems, streamingConfig: r.streamingConfig ?? null, gpuBeforeMeasure: r.gpuBeforeMeasure ?? null, phases: r.phases }),
+    });
+  }
+  ({ chromium } = await import('playwright'));
+  ({ collect, connect, now, saveDiag, startHost, wantsDiag } = await import('../lib/host.js'));
+  const { runArgs, ...options } = opts;
+  report = { startedAt: new Date().toISOString(), options, problems: [], phases: {} };
+
+  let failed = false;
+  try {
+    await run();
+  } catch (e) {
+    failed = true;
+    problem(`run aborted: ${e.stack ?? e}`);
+  }
   report.finishedAt = new Date().toISOString();
   await mkdir(dirname(resolve(opts.report)), { recursive: true });
   await writeFile(opts.report, JSON.stringify(report, null, 2));
   say(`\nreport: ${resolve(opts.report)}`);
   say(report.problems.length ? `${report.problems.length} problem(s):\n- ${report.problems.join('\n- ')}` : 'no problems found');
   for (const fn of cleanups.reverse()) await Promise.resolve(fn()).catch(() => {});
-  process.exit(failed || report.problems.length ? 1 : 0);
+  return failed || report.problems.length ? 1 : 0;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  process.exit(await main().catch((e) => {
+    console.error(e.stack ?? e);
+    return 1;
+  }));
 }

@@ -190,7 +190,12 @@ function pacerAge(entries) {
 }
 
 // A frame's submit_at_us comes this soon after the gpu_time line's slot_cpu_us of the same frame, us.
+// Not with in_slot=true, where the frame can be held in between.
 const SUBMIT_US = 50000;
+// The parts of a frame's time up to submit_at_us, and how far off their sum can be, us: each is
+// rounded to 0.01 ms.
+const TO_SUBMIT = ['held_ms', 'pre_ms', 'slot_ms', 'submit_ms'];
+const SUM_US = 50;
 // How far around a frame to look for the quickest starts of a slot copy, us: long enough for some of
 // them to find the GPU free, short enough that the two clocks drift apart at a steady rate.
 const CLOCK_US = 5e6;
@@ -200,7 +205,8 @@ const OTHER_CLOCK_US = 1e6;
 // What the GPU did in the window [from, to) against how long its frames took (A1, A2), from the
 // sampled `gpu_time` lines (crates/capture/src/win/gputime.rs). All in ms:
 //   copy, blt, slot, work: the passes, and the three together
-//   wait: between the end of the Blt and the start of the slot copy, on the GPU's clock
+//   wait: between the end of the Blt and the start of the slot copy, on the GPU's clock (about 0
+//     with in_slot=true: the Blt wrote into the slot, and there is no copy)
 //   total: capture to encoded (held + pre + slot + submit + event + bits), of the same frames
 //   notWork: total - work, the part these passes can't explain
 //   queue: from handing over the slot copy to the GPU starting it, beyond the quickest of the frames
@@ -209,18 +215,28 @@ const OTHER_CLOCK_US = 1e6;
 //     same rate either (50 ppm is 0.25 ms in 5 s), so a frame is held against the lowest line from
 //     one before it to one after it. No steady drift can lift that line above the starts that didn't
 //     wait, so queue is never too high. A frame with none on one side gets 0. It
-//     includes a Blt still running from the same frame.
+//     includes a Blt still running from the same frame. With in_slot=true it is the wait of the
+//     first pass instead, as they are all handed over together.
 //   encode: from the end of the slot copy to the completion event: the encoder, with any wait for it
-//     and the quickest start above
+//     and the quickest start above. With in_slot=true the picture can be ready long before the frame
+//     goes into the encoder (it is held for pacing), so from that if it is later.
 // `unmatched` counts the samples with no `frame` line, `disjoint` those whose clock changed. Frames
 // are matched by index and time, since each capture pipeline counts from 0.
 export function gpuTimes(entries, from, to) {
   const lines = cutWindow(entries, from, to).filter((e) => e.kind === 'gpu_time');
-  const timed = lines.filter((e) => num(e.f.work_us) != null).map((e) => ({
-    idx: e.f.idx,
-    work: num(e.f.work_us), wait: num(e.f.wait_us), copy: num(e.f.copy_us), blt: num(e.f.blt_us), slot: num(e.f.slot_us),
-    at: num(e.f.slot_cpu_us), start: num(e.f.slot_gpu_us) - num(e.f.slot_cpu_us),
-  })).sort((a, b) => a.at - b.at);
+  const timed = lines.filter((e) => num(e.f.work_us) != null).map((e) => {
+    const s = {
+      idx: e.f.idx, inSlot: e.f.in_slot === 'true',
+      work: num(e.f.work_us), wait: num(e.f.wait_us), copy: num(e.f.copy_us), blt: num(e.f.blt_us), slot: num(e.f.slot_us),
+      at: num(e.f.slot_cpu_us),
+    };
+    // What was handed over at `at`: the slot copy, or every pass. How long that took, and when it
+    // started, on the GPU's clock less the host's.
+    const before = s.inSlot ? s.copy + s.blt + s.wait : 0;
+    s.took = before + s.slot;
+    s.start = num(e.f.slot_gpu_us) - before - s.at;
+    return s;
+  }).sort((a, b) => a.at - b.at);
 
   const wanted = new Set(timed.map((s) => s.idx));
   const frames = new Map();
@@ -229,6 +245,7 @@ export function gpuTimes(entries, from, to) {
     if (!frames.has(e.f.idx)) frames.set(e.f.idx, []);
     frames.get(e.f.idx).push(e);
   }
+  const us = (e, keys) => 1000 * keys.reduce((sum, k) => sum + (num(e.f[k]) ?? 0), 0);
   timed.forEach((s, i) => {
     // The samples on one side of this one, on the same clock.
     const near = (step) => {
@@ -245,12 +262,16 @@ export function gpuTimes(entries, from, to) {
     }
     s.queue = s.start - quickest;
     const after = (e) => num(e.f.submit_at_us) - s.at;
-    const frame = (frames.get(s.idx) ?? []).filter((e) => num(e.f.submit_at_us) != null && after(e) >= 0 && after(e) <= SUBMIT_US)
+    // An image converted into the slot was captured just before that, however long it was held then.
+    const fits = (e) => (s.inSlot ? after(e) <= us(e, TO_SUBMIT) + SUM_US : after(e) <= SUBMIT_US);
+    const frame = (frames.get(s.idx) ?? []).filter((e) => num(e.f.submit_at_us) != null && after(e) >= 0 && fits(e))
       .sort((a, b) => after(a) - after(b))[0];
     if (!frame) return;
-    s.total = 1000 * ['held_ms', 'pre_ms', 'slot_ms', 'submit_ms', 'event_ms', 'bits_ms'].reduce((sum, k) => sum + (num(frame.f[k]) ?? 0), 0);
+    s.total = us(frame, [...TO_SUBMIT, 'event_ms', 'bits_ms']);
     s.notWork = s.total - s.work;
-    s.encode = num(frame.f.completed_at_us) - s.at - s.queue - s.slot;
+    const ready = s.at + s.queue + s.took;
+    const into = num(frame.f.submit_at_us) - us(frame, ['submit_ms']);
+    s.encode = num(frame.f.completed_at_us) - (s.inSlot ? Math.max(ready, into) : ready);
   });
   const ms = (key) => spread(timed.map((s) => s[key]).filter((v) => v != null).map((v) => v / 1000));
   return {

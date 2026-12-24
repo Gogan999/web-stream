@@ -59,7 +59,11 @@ export async function launchBrowser(t) {
 // `ready` is what counts as the stream being there: 'stamps' (30 readable stamps) or 'decoded'
 // (30 decoded frames), for a link so slow that the host may shrink the stream, and with it the
 // stamps, below what can be read before 30 of them arrive.
-export async function connect(browser, host, { proxyPort, settings, ready = 'stamps' } = {}) {
+// `query` is added to the page's address: 'diag' (the page's diagnostic log, see saveDiag), or a
+// switch the page reads there, such as 'WS_G50_WATCHDOG=old'; several are joined with &.
+// `onPage(page)` is called before the page opens, so a caller can add scripts of its own, and can
+// still ask the page what went wrong when this throws.
+export async function connect(browser, host, { proxyPort, settings, ready = 'stamps', query = '', onPage } = {}) {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, ignoreHTTPSErrors: true });
   const page = await ctx.newPage();
   const errors = [];
@@ -72,7 +76,8 @@ export async function connect(browser, host, { proxyPort, settings, ready = 'sta
   await page.addInitScript((c) => { window.__probeConfig = c; }, { mediaPort: host.port, proxyPort });
   await page.addInitScript({ content: await readFile(new URL('./stamp.js', import.meta.url), 'utf8') });
   await page.addInitScript({ content: await readFile(new URL('./probe.js', import.meta.url), 'utf8') });
-  await page.goto(`https://127.0.0.1:${host.port}/?autoconnect`);
+  await onPage?.(page);
+  await page.goto(`https://127.0.0.1:${host.port}/?autoconnect${query ? `&${query}` : ''}`);
   const from = host.out.length;
   host.type('pair');
   await page.click('#pair-start');
@@ -85,6 +90,22 @@ export async function connect(browser, host, { proxyPort, settings, ready = 'sta
     await page.waitForFunction(() => window.__probe.frames.filter((f) => !f.bad).length > 30, null, { timeout: 30000 });
   }
   return { ctx, page, errors };
+}
+
+// Whether a page opened with this `query` keeps its diagnostic log (diagEnabled in js/diag.js).
+export function wantsDiag(query) {
+  const params = new URLSearchParams(query ?? '');
+  return params.has('diag') && params.get('diag') !== '0';
+}
+
+// Writes the page's diagnostic log to `file`, through the page's own button: nothing else reaches it.
+// The button sits in the collapsed settings panel, so it is not clickable.
+export async function saveDiag(page, file) {
+  const [download] = await Promise.all([
+    page.waitForEvent('download', { timeout: 10000 }),
+    page.evaluate(() => document.getElementById('diag-save').click()),
+  ]);
+  await download.saveAs(file);
 }
 
 // Everything the probe has collected so far.

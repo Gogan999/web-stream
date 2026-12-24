@@ -1,7 +1,12 @@
 //! WASAPI loopback capture of an output device, encoded to Opus.
+//!
+//! Diagnostic switch: `WS_G50_AUTOCONVERT=off`, read once per process and only while diagnostics are
+//! on, captures the device's own format without asking Windows to convert it first. Otherwise our
+//! resampler only runs where Windows refuses, which a test cannot bring about. The device has to be
+//! set to another rate than 48 kHz, or there is still nothing to resample.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, mpsc as std_mpsc};
+use std::sync::{Arc, OnceLock, mpsc as std_mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -147,39 +152,73 @@ impl Drop for Stream {
     }
 }
 
+/// Whether `WS_G50_AUTOCONVERT=off` asks for the device's own format (see the module docs). Read
+/// once.
+fn autoconvert_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let off = off_from_switch(ws_diag::enabled(), || {
+            std::env::var("WS_G50_AUTOCONVERT").ok()
+        });
+        ws_diag::diag!("g50_switch", "name=WS_G50_AUTOCONVERT off={off}");
+        off
+    })
+}
+
+/// Windows converts unless the switch says `off`, which is not even looked at without diagnostics.
+fn off_from_switch(diagnostics: bool, value: impl FnOnce() -> Option<String>) -> bool {
+    diagnostics && value().is_some_and(|v| v.trim().eq_ignore_ascii_case("off"))
+}
+
 /// Asks the engine to convert to 48 kHz stereo float; falls back to the mix format.
 fn init_client(device: &IMMDevice) -> Result<(IAudioClient, InputFormat)> {
     let flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-    let native = native_format();
-    let client = activate(device)?;
-    // SAFETY: the format pointer is valid for the call.
-    let converted = unsafe {
-        client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            BUFFER_HNS,
-            0,
-            &native.Format,
-            None,
-        )
-    };
-    if converted.is_ok() {
-        let f = InputFormat {
-            format: SampleFormat::F32,
-            channels: 2,
-            rate: SAMPLE_RATE,
+    // Why Windows refused, or `None` if it was not asked.
+    let refused = if autoconvert_off() {
+        None
+    } else {
+        let native = native_format();
+        let client = activate(device)?;
+        // SAFETY: the format pointer is valid for the call.
+        let converted = unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                flags
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                BUFFER_HNS,
+                0,
+                &native.Format,
+                None,
+            )
         };
-        return Ok((client, f));
-    }
+        match converted {
+            Ok(()) => {
+                let f = InputFormat {
+                    format: SampleFormat::F32,
+                    channels: 2,
+                    rate: SAMPLE_RATE,
+                };
+                return Ok((client, f));
+            }
+            Err(e) => Some(e),
+        }
+    };
     let client = activate(device)?;
     let (input, raw) = mix_format(&client)?;
     // At info, so that logs show how often the fallback is in use (GOAL-50 D5). The converter says
     // whether it also has to resample.
-    info!(
-        ?input,
-        error = ?converted.err(),
-        "Windows does not convert this output to 48 kHz stereo; capturing its own format"
-    );
+    match refused {
+        Some(error) => info!(
+            ?input,
+            ?error,
+            "Windows does not convert this output to 48 kHz stereo; capturing its own format"
+        ),
+        None => info!(
+            ?input,
+            "WS_G50_AUTOCONVERT=off: capturing this output's own format"
+        ),
+    }
     // SAFETY: `raw` holds the device's own mix format.
     unsafe {
         client.Initialize(
@@ -366,4 +405,23 @@ fn capture(
         }
     }
     Ok(End::Stopped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_off_and_only_with_diagnostics_captures_the_devices_own_format() {
+        let off = |diagnostics, value: Option<&str>| {
+            off_from_switch(diagnostics, || value.map(String::from))
+        };
+        assert!(off(true, Some("off")));
+        assert!(off(true, Some(" Off")));
+        for value in [None, Some(""), Some("on"), Some("old"), Some("0")] {
+            assert!(!off(true, value), "{value:?}");
+        }
+        assert!(!off(false, Some("off")));
+        assert!(!off_from_switch(false, || panic!("it was read")));
+    }
 }

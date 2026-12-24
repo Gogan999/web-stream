@@ -644,6 +644,10 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
         let slot = &mut self.slots[index];
         if !slot.mapped.is_null() {
             if let Some(f) = self.api.nvEncUnmapInputResource {
+                // SAFETY: the mapping came from nvEncMapInputResource on this session, which is
+                // still open, and is cleared below so it is given back once. Its frame has come out
+                // of the encoder or was refused; only after a failure can one still be in there,
+                // and then this is `drop`, which closes the session next.
                 unsafe { f(self.encoder, slot.mapped) };
             }
             slot.mapped = ptr::null_mut();
@@ -858,6 +862,9 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
             registeredResource: self.slots[index].registered,
             ..Default::default()
         };
+        // SAFETY: the session is open and `map` is live with its version set. The slot's buffer is
+        // registered with it, and not mapped: `take_slot`, or `input` or `take_drawn` for a picture
+        // drawn into it, unmapped it.
         let status = unsafe { call!(self.api, nvEncMapInputResource(self.encoder, &mut map)) };
         self.check(status, "nvEncMapInputResource")?;
         self.slots[index].mapped = map.mappedResource;
@@ -897,8 +904,8 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
             ..Default::default()
         };
         // SAFETY: the session is open and `pic` is live with its version set. The input was mapped
-        // above, and the bitstream buffer and event belong to a free slot, so no frame in the
-        // encoder uses them.
+        // above, and the bitstream buffer and event belong to the slot taken for this frame, which
+        // is not in the encoder.
         let status = unsafe { call!(self.api, nvEncEncodePicture(self.encoder, &mut pic)) };
         if big_keyframe {
             // `rate` again, not `self.kbps()`: a refused keyframe budget left the old rate.
@@ -1017,28 +1024,32 @@ impl<D: Device, M: Send + 'static> Drop for NvEncoder<D, M> {
         for index in 0..self.slots.len() {
             self.unregister(index);
             let slot = &self.slots[index];
-            unsafe {
-                if !slot.bitstream.is_null() {
-                    if let Some(f) = api.nvEncDestroyBitstreamBuffer {
-                        f(self.encoder, slot.bitstream);
-                    }
+            if !slot.bitstream.is_null() {
+                if let Some(f) = api.nvEncDestroyBitstreamBuffer {
+                    // SAFETY: the buffer came from nvEncCreateBitstreamBuffer on this session, which
+                    // is still open, and is destroyed only here. The output thread, which reads it,
+                    // has been joined.
+                    unsafe { f(self.encoder, slot.bitstream) };
                 }
-                if !slot.event.is_null() {
-                    // SAFETY: plain data; zero is every reserved field's value.
-                    let mut params: nv::NV_ENC_EVENT_PARAMS = std::mem::zeroed();
-                    params.version = nv::NV_ENC_EVENT_PARAMS_VER;
-                    params.completionEvent = slot.event;
-                    if let Some(f) = api.nvEncUnregisterAsyncEvent {
-                        f(self.encoder, &mut params);
-                    }
-                    D::close_event(slot.event);
+            }
+            if !slot.event.is_null() {
+                // SAFETY: plain data; zero is every reserved field's value.
+                let mut params: nv::NV_ENC_EVENT_PARAMS = unsafe { std::mem::zeroed() };
+                params.version = nv::NV_ENC_EVENT_PARAMS_VER;
+                params.completionEvent = slot.event;
+                if let Some(f) = api.nvEncUnregisterAsyncEvent {
+                    // SAFETY: the session is open and `params` is live with its version set. The
+                    // event was registered with this session (`add_slot` clears one that was
+                    // refused) and is closed only below.
+                    unsafe { f(self.encoder, &mut params) };
                 }
+                D::close_event(slot.event);
             }
         }
-        unsafe {
-            if let Some(f) = api.nvEncDestroyEncoder {
-                f(self.encoder);
-            }
+        if let Some(f) = api.nvEncDestroyEncoder {
+            // SAFETY: the session is open until this call, and nothing uses it after: the output
+            // thread has been joined, and `self` is going away.
+            unsafe { f(self.encoder) };
         }
     }
 }

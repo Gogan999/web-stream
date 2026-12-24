@@ -220,6 +220,30 @@ test('the stats overlay shows the stream and what is wrong with it; the host hea
   assert.equal(page.$('stats').hidden, true);
 });
 
+test('the overlay and the host get the main monitor\'s figures, wherever the idle track is listed', async () => {
+  const [main, second] = page.peer.transceivers.filter((t) => t.receiver.track.kind === 'video');
+  const byTrack = (t) => ({ trackIdentifier: t.receiver.track.id });
+  const byMid = (t) => ({ mid: t.mid });
+  for (const [names, mainFirst] of [[byTrack, true], [byTrack, false], [byMid, true], [byMid, false]]) {
+    const which = `${names.name}, main first: ${mainFirst}`;
+    await page.click('stats-toggle');
+    let decoded = 0;
+    for (let i = 0; i < 8; i++) {
+      decoded += 30;
+      const both = [
+        ['v', { type: 'inbound-rtp', kind: 'video', ...names(main), frameWidth: 1920, frameHeight: 1080, framesReceived: decoded, framesDecoded: decoded }],
+        ['w', { type: 'inbound-rtp', kind: 'video', ...names(second), framesReceived: 0, framesDecoded: 0 }],
+      ];
+      page.peer.stats = new Map(mainFirst ? both : both.reverse());
+      await page.clock.advance(500);
+    }
+    assert.match(page.text('stats'), /1920x1080 {2}fps 60 /, which);
+    assert.equal(page.last('clientStats').fps, 60, which);
+    await page.click('stats-toggle');
+  }
+  assert.equal(page.sent('requestKeyframe').length, 0);
+});
+
 test('a stream that arrives but stops decoding gets a keyframe asked for', async () => {
   await healthy(2);
   assert.equal(page.sent('requestKeyframe').length, 0);

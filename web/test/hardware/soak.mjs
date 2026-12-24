@@ -35,7 +35,8 @@
 // runs finish), and a folder per run, <rep>-<profile>-<arm>/, holding run.json (everything below,
 // plus per-second samples), conditions.json and gpu.csv (common.mjs), ws-diag.log and host.log.
 // Per run: the window [from, to] (wall-clock ms); the client's getStats deltas over it (video:
-// frames decoded and dropped, freezes, PLI/FIR/NACK, packets, bytes, keyframes, jitter buffer;
+// frames decoded and dropped, freezes, PLI/FIR/NACK, packets, bytes, keyframes, jitter buffer, and the
+// gaps between pictures (interFrame);
 // audio: concealed, silent concealed, time-stretch, packets lost, and the jitter buffer's delay and
 // NetEq's target for it: the mean over the window, and the p95 of the per-second means (ajbP95,
 // ajbTargetP95), which a short spell of high delay moves and the mean hides); each second's frame
@@ -69,9 +70,13 @@
 //                       and the last rate high enough: 1080p60 needs an estimate of about 10 Mb/s. e.g.
 //                       --profiles 20000:0:20 --capacity 2000@20,20000@50 --seconds 140
 //                       --settings '{"minScale":0}'
-//   --arms LIST         "name=<host args>[|ENV=V ...];name2=..." host args separated by spaces, then
-//                       optional environment for that host after a |. Default one arm, "base=".
-//                       e.g. "base=;rt=|WS_GPU_PRIORITY=realtime"
+//   --arms LIST         "name=<host args>[|ENV=V ...[|<query>]];name2=..." host args separated by
+//                       spaces, then optional environment for that host after a |, then what to add
+//                       to the client page's address after another. Default one arm, "base=".
+//                       e.g. "base=;rt=|WS_GPU_PRIORITY=realtime;page=||WS_G50_WATCHDOG=old"
+//   --query Q           added to the client page's address in every run, after the arm's own, which
+//                       counts where both set the same thing. With diag in either, the page's log is
+//                       saved as client-diag.log in the run's folder
 //   --runs N            repetitions of the whole profile x arm set (default 1)
 //   --seconds S         the impaired window measured (default 50)
 //   --lead S            clean link before the impairment, not measured (default 15)
@@ -145,6 +150,7 @@ export function parseArgs(argv) {
       case '--profiles': o.profiles = val(); break;
       case '--capacity': o.capacity = val(); break;
       case '--arms': o.arms = val(); break;
+      case '--query': o.query = val(); break;
       case '--runs': o.runs = number(); break;
       case '--seconds': o.seconds = number(); break;
       case '--lead': o.lead = number(); break;
@@ -204,24 +210,40 @@ function parseProfiles(s) {
 }
 
 // "base=;p3=--preset p3|WS_X=1 WS_Y=2" -> [{ name: 'base', args: [], env: {} }, { name: 'p3', args: [...], env: {...} }].
-function parseArms(s) {
+// `query` is there only for an arm that has one. run.mjs and connects.mjs take the same list.
+export function parseArms(s) {
   const list = s.split(';').map((a) => a.trim()).filter(Boolean).map((a) => {
     const eq = a.indexOf('=');
-    if (eq <= 0) throw new Error(`--arms: "${a}" is not name=<host args>[|ENV=V ...]`);
+    if (eq <= 0) throw new Error(`--arms: "${a}" is not name=<host args>[|ENV=V ...[|<query>]]`);
     const name = a.slice(0, eq).trim();
     if (!/^[\w.]+$/.test(name)) throw new Error(`--arms: the name "${name}" must be letters, digits, _ or . (it names folders)`);
-    const [args = '', envs = ''] = a.slice(eq + 1).split('|');
+    const [args = '', envs = '', query = '', ...more] = a.slice(eq + 1).split('|');
+    if (more.length) throw new Error(`--arms: arm ${name} has more than three parts between |`);
     const env = {};
     for (const kv of envs.split(/\s+/).filter(Boolean)) {
       const i = kv.indexOf('=');
       if (i <= 0) throw new Error(`--arms: "${kv}" in arm ${name} is not ENV=V`);
       env[kv.slice(0, i)] = kv.slice(i + 1);
     }
-    return { name, args: args.split(/\s+/).filter(Boolean), env };
+    return { name, args: args.split(/\s+/).filter(Boolean), env, ...(query.trim() ? { query: query.trim() } : {}) };
   });
   if (!list.length) throw new Error('--arms is empty');
   if (new Set(list.map((a) => a.name)).size !== list.length) throw new Error('--arms names an arm twice');
   return list;
+}
+
+// What the client page's address gets in a run of `arm`: its own, then `common` (--query). In that
+// order because the page takes the first of a repeated parameter, and an arm must be able to differ.
+export const queryFor = (common, arm) => [arm.query, common].filter(Boolean).join('&');
+
+// `runs` repetitions of `arms` for the harnesses without link profiles, each starting one arm
+// further on (A B C, B C A, C A B, ...), so that no arm always goes first.
+export function armOrder(arms, runs) {
+  const order = [];
+  for (let rep = 1; rep <= runs; rep++) {
+    for (let i = 0; i < arms.length; i++) order.push({ rep, arm: arms[(rep - 1 + i) % arms.length] });
+  }
+  return order;
 }
 
 // Every run in the order it happens (see Order in the header).
@@ -244,7 +266,7 @@ async function pageStats() {
   const KEEP = ['packetsReceived', 'packetsLost', 'bytesReceived', 'framesReceived', 'framesDecoded', 'framesDropped', 'keyFramesDecoded',
     'freezeCount', 'totalFreezesDuration', 'pauseCount', 'totalPausesDuration', 'pliCount', 'firCount', 'nackCount',
     'jitterBufferDelay', 'jitterBufferEmittedCount', 'jitterBufferTargetDelay', 'jitterBufferMinimumDelay', 'totalDecodeTime',
-    'totalInterFrameDelay', 'concealedSamples', 'silentConcealedSamples', 'concealmentEvents', 'insertedSamplesForDeceleration',
+    'totalInterFrameDelay', 'totalSquaredInterFrameDelay', 'framesRendered', 'concealedSamples', 'silentConcealedSamples', 'concealmentEvents', 'insertedSamplesForDeceleration',
     'removedSamplesForAcceleration', 'totalSamplesReceived', 'totalSamplesDuration', 'retransmittedPacketsReceived',
     'frameWidth', 'frameHeight', 'decoderImplementation', 'codecId'];
   const t = performance.timeOrigin + performance.now();
@@ -274,6 +296,25 @@ const delta = (a, b, k) => (typeof a?.[k] === 'number' && typeof b?.[k] === 'num
 const ratioMs = (num, den) => (num != null && den ? (num / den) * 1000 : null);
 const perSec = (n, secs) => (n != null && secs > 0 ? n / secs : null);
 
+// How evenly the pictures followed each other between two readings of the video (B13), from the
+// browser's running sum of the gaps between them: that sum, the mean gap, and where the browser also
+// sums the squares, the gaps' standard deviation (0 is perfectly even). The gaps are counted by the frames
+// rendered, or by the frames decoded in a browser that doesn't count those; `interFrameCount` says
+// which. Empty without the sum.
+export function interFrame(v0, v1) {
+  const sum = delta(v0, v1, 'totalInterFrameDelay');
+  if (sum == null) return {};
+  const count = delta(v0, v1, 'framesRendered') == null ? 'framesDecoded' : 'framesRendered';
+  const n = delta(v0, v1, count);
+  const squares = delta(v0, v1, 'totalSquaredInterFrameDelay');
+  const variance = squares != null && n > 0 ? Math.max(0, squares / n - (sum / n) ** 2) : null;
+  return {
+    interFrameMs: round(sum * 1000), interFrameSquaredMs2: squares == null ? null : round(squares * 1e6),
+    interFrameCount: count, interFrames: n,
+    interFrameMeanMs: round(ratioMs(sum, n), 2), interFrameSdMs: variance == null ? null : round(Math.sqrt(variance) * 1000, 2),
+  };
+}
+
 // The client figures over [s0, s1]: counter deltas and the means a jitter buffer reports.
 function clientDeltas(s0, s1) {
   const secs = (s1.t - s0.t) / 1000;
@@ -295,6 +336,7 @@ function clientDeltas(s0, s1) {
     vjbTargetMs: round(ratioMs(dv('jitterBufferTargetDelay'), dv('jitterBufferEmittedCount')), 2),
     decodeMsPerFrame: round(ratioMs(dv('totalDecodeTime'), dv('framesDecoded')), 2),
     fps: round(perSec(dv('framesDecoded'), secs)),
+    ...interFrame(v0, v1),
     decoder: v1.decoderImplementation ?? null,
     codec: v1.mimeType ?? null,
     codecAtStart: v0.mimeType ?? null,
@@ -389,7 +431,7 @@ const proxyDelta = (a, b) => Object.fromEntries(['down', 'up'].map((dir) => [dir
 
 // One run, start to finish. Never throws: a failure is recorded in the run and the soak goes on.
 async function oneRun(o, item, ctx) {
-  const { browsers, collect, connect, startConditions, startHost } = harness;
+  const { browsers, collect, connect, saveDiag, startConditions, startHost, wantsDiag } = harness;
   const dir = join(o.out, item.dir);
   await mkdir(dir, { recursive: true });
   const { profile, arm, rep, seed } = item;
@@ -397,17 +439,18 @@ async function oneRun(o, item, ctx) {
   const hostArgs = ['--size', o.size, '--fps', String(o.fps), '--kbps', String(o.kbps), '--codec', 'h264', '--display', String(o.display), ...arm.args];
   const diagFile = join(dir, 'ws-diag.log');
   const env = { WS_DIAG: diagFile, ...arm.env };
+  const query = queryFor(o.query, arm);
   const shape = { delayMs: profile.rttMs / 2, loss: profile.lossPct / 100, rateKbps: profile.rateKbps, queueMs: profile.queueMs };
   const rec = {
     rep, profile: profile.label, profileSpec: profile, arm: arm.name, seed, dir: item.dir, valid: false, reasons: [], warnings: [],
-    window: null, shape, hostArgs, env: arm.env, settings,
+    window: null, shape, hostArgs, env: arm.env, settings, ...(query ? { query } : {}),
   };
   const chrome = browsers({ chrome: o.chrome, onProblem: (m) => rec.warnings.push(m) });
   const cleanups = [];
   const t = { after: (fn) => cleanups.push(fn) }; // the shape lib/host.js wants
   // Conditions first, so the GPU sampler covers the whole run, start-up included.
   const cond = await startConditions(dir, { harness: 'soak', hostBin: o.hostBin, hostArgs, env: arm.env, diagFile, rep, arm: arm.name, profile, seed, shape,
-    settings, quality: settings.priority ?? 'balanced (client default)', leadSeconds: o.lead, shapedLead: !!o.shapedLead, windowSeconds: o.seconds, keepAwake: ctx.awake?.active ?? false,
+    settings, ...(query ? { query } : {}), quality: settings.priority ?? 'balanced (client default)', leadSeconds: o.lead, shapedLead: !!o.shapedLead, windowSeconds: o.seconds, keepAwake: ctx.awake?.active ?? false,
   }).catch((e) => {
     rec.warnings.push(`no conditions.json: ${e.message}`);
     return null;
@@ -447,7 +490,7 @@ async function oneRun(o, item, ctx) {
     const client = await chrome.launch(['--use-fake-device-for-media-stream', '--allow-loopback-in-peer-connection'], { headless: true });
     rec.chrome = client.version();
     if (o.shapedLead) net.set(shape);
-    const session = await connect(client, host, { proxyPort: net.port, settings, ready: 'decoded' });
+    const session = await connect(client, host, { proxyPort: net.port, settings, query, ready: 'decoded' });
     errors = session.errors;
     rec.streamingConfig = (host.out.match(/streaming display=\d+ config=(.*)/) ?? [])[1] ?? null;
 
@@ -471,6 +514,7 @@ async function oneRun(o, item, ctx) {
     rec.resolutionSteps = m.perSecond.reduce((n, s, i) => n + (i > 0 && s.h != null && m.perSecond[i - 1].h != null && s.h !== m.perSecond[i - 1].h ? 1 : 0), 0);
     rec.stamps = summarize(await collect(session.page), m.from, m.to);
     rec.proxy = { window: proxyDelta(p0, p1), total: p1 };
+    if (wantsDiag(query)) await saveDiag(session.page, join(dir, 'client-diag.log')).catch((e) => rec.warnings.push(`no client diag log: ${e.message}`));
     // Still running here unless it died on its own (the teardown below is what stops it).
     if (host.proc.exitCode != null) rec.hostExit = host.proc.exitCode;
     if (rec.client.video && rec.client.video.codecAtStart !== rec.client.video.codec) rec.warnings.push(`video codec changed in the window: ${rec.client.video.codecAtStart} -> ${rec.client.video.codec}`);
@@ -588,6 +632,9 @@ export function summaryLines(rows) {
       ['recovery IDRs/1000 frames', col((r) => per1000(r.host?.frames.idrRecovery, r.host?.frames.encoded))],
       ['videoKbps', col((r) => r.client?.videoKbps)],
       ['fps', col((r) => r.client?.video?.fps)],
+      // Only where a run has them, so a soak from before they were kept prints as it did.
+      ...[['picture gap mean ms', 'interFrameMeanMs'], ['picture gap sd ms', 'interFrameSdMs']]
+        .map(([name, k]) => [name, col((r) => r.client?.video?.[k])]).filter(([, xs]) => xs.some((x) => x != null)),
       ['stamp latency p50 ms', col((r) => (scaledDown(r) ? null : r.stamps?.latencyMs?.p50))],
       ['holds/run', col((r) => r.host?.holds.starts)],
       ['bwe p50 kb/s', col((r) => r.host?.bweKbps.p50)],

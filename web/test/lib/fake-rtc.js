@@ -84,9 +84,12 @@ export class FakeChannel {
   }
 }
 
+let trackCount = 0;
+
 export class FakeTrack {
   constructor(kind) {
     this.kind = kind;
+    this.id = `track-${++trackCount}`;
     this.stopped = false;
   }
 
@@ -123,21 +126,27 @@ export class FakePeer {
     this.connectionState = 'new';
     this.transceivers = [];
     this.channels = {};
-    // What getStats() reports, by id; the video receiver reports the same.
+    // What getStats() reports, by id. A receiver leaves out what names another track or mid.
     this.stats = new Map();
     FakePeer.all.push(this);
   }
 
   async setRemoteDescription(description) {
     this.remoteDescription = description;
-    this.transceivers = [...description.sdp.matchAll(/^m=(\w+)/gm)].map(([, kind]) => ({
-      direction: 'recvonly',
-      receiver: { track: new FakeTrack(kind), getStats: async () => this.stats },
-      sender: {
-        track: null,
-        async replaceTrack(track) { this.track = track; },
-      },
-    }));
+    this.transceivers = [...description.sdp.matchAll(/^m=(\w+)/gm)].map(([, kind], index) => {
+      const track = new FakeTrack(kind);
+      const mid = String(index);
+      const own = ([, s]) => (s.trackIdentifier ?? track.id) === track.id && (s.mid ?? mid) === mid;
+      return {
+        mid,
+        direction: 'recvonly',
+        receiver: { track, getStats: async () => new Map([...this.stats].filter(own)) },
+        sender: {
+          track: null,
+          async replaceTrack(sent) { this.track = sent; },
+        },
+      };
+    });
   }
 
   async createAnswer() {

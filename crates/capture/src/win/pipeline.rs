@@ -233,9 +233,9 @@ struct Session {
     intra_next: bool,
     /// Recent GPU/encoder rebuilds, to give up on a persistently broken device instead of looping.
     faults: Faults,
-    /// The encoder is broken, but the display was not listed when it was to be rebuilt: the next
-    /// [`Self::switch_to`] that finds its display opens a new one. Never set with
-    /// `WS_G50_RECOVER=old`.
+    /// The encoder is broken or has the wrong size, but could not be rebuilt yet, as a rule because
+    /// the display was not listed: the next [`Self::switch_to`] that finds its display opens a new
+    /// one, and until then nothing may use this one. Never set with `WS_G50_RECOVER=old`.
     rebuild_next: bool,
     /// Tries to reopen duplication since it last delivered an image, for the wait before the next.
     tries: u32,
@@ -470,15 +470,22 @@ impl Session {
                 }
                 Rebuild::AwaitDisplay => {
                     tracing::debug!("rebuilding once the display is back: {e}");
-                    self.dup = None;
-                    // Nothing may go into the broken encoder meanwhile.
-                    self.sched.reset();
-                    self.rebuild_next = true;
+                    self.rebuild_later();
                     return Ok(());
                 }
                 Rebuild::GiveUp => return Err(e),
             }
         }
+    }
+
+    /// Leaves the rebuild to [`Self::reacquire`].
+    fn rebuild_later(&mut self) {
+        // A resize can be the first to notice the fault, with no recovery timed yet.
+        self.recovery.get_or_insert_with(|| Recovery::new("fault"));
+        self.dup = None;
+        // Nothing may go into the old encoder meanwhile.
+        self.sched.reset();
+        self.rebuild_next = true;
     }
 
     /// Opens a new device, converter and encoder for the display being captured, and closes
@@ -555,7 +562,7 @@ impl Session {
         if from >= next {
             return;
         }
-        let invalidated = self.enc.encoder.can_invalidate()
+        let invalidated = self.can_invalidate()
             && next - from <= MAX_INVALIDATE
             && self.settle_for_invalidate()
             && (from..next)
@@ -574,6 +581,13 @@ impl Session {
         }
     }
 
+    /// Whether the encoder can still skip lost frames. Not one that waits to be replaced: a broken
+    /// one never gives its frames back, and [`Self::settle_for_invalidate`] would wait seconds for
+    /// them, with every other command behind it. The new one starts with a keyframe anyway.
+    fn can_invalidate(&self) -> bool {
+        !self.rebuild_next && self.enc.encoder.can_invalidate()
+    }
+
     /// Lets every frame still in the encoder finish.
     fn settle_for_invalidate(&mut self) -> bool {
         match self.enc.encoder.drain() {
@@ -590,7 +604,7 @@ impl Session {
         let next = self.frame_index;
         let invalidated = !keyframe
             && from < next
-            && self.enc.encoder.can_invalidate()
+            && self.can_invalidate()
             && next - from <= MAX_INVALIDATE
             && self.settle_for_invalidate()
             && (from..next)
@@ -609,13 +623,26 @@ impl Session {
         }
     }
 
-    /// Changes the stream size.
+    /// Changes the stream size. While the encoder waits to be rebuilt, or if that is what it comes
+    /// to, the new one gets the size ([`recover::resize_can_wait`]).
     fn resize(&mut self, width: u32, height: u32) -> Result<()> {
         if (width, height) == (self.config.width, self.config.height) {
             return Ok(());
         }
+        if self.rebuild_next {
+            self.resize_later(width, height);
+            return Ok(());
+        }
         let started = Instant::now();
-        let converter = Converter::new(&self.enc.gpu, width, height, self.config.fps)?;
+        let converter = match Converter::new(&self.enc.gpu, width, height, self.config.fps) {
+            Ok(converter) => converter,
+            Err(e) if self.resize_can_wait(&e) => {
+                tracing::warn!("resizing once the encoder is rebuilt: {e}");
+                self.resize_later(width, height);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         self.config.width = width;
         self.config.height = height;
         let in_place = self.enc.encoder.resize(width, height);
@@ -632,6 +659,10 @@ impl Session {
                     diag!("capture_resize", "dup_failed={e}");
                     tracing::warn!("reopening desktop duplication after resize: {e}");
                     self.dup = None;
+                    self.recovery.get_or_insert_with(|| Recovery::new("lost"));
+                    // The new textures are blank: a keyframe or repeat now would show that until
+                    // the desktop is back.
+                    self.sched.reset();
                 }
                 Ok(())
             }
@@ -639,12 +670,35 @@ impl Session {
                 tracing::debug!("resizing in place failed ({e}); opening a new encoder");
                 self.max = (self.max.0.max(width), self.max.1.max(height));
                 if recover::old() {
-                    self.switch_to(self.display, true, Retry::Here)
-                } else {
-                    self.rebuild()
+                    return self.switch_to(self.display, true, Retry::Here);
+                }
+                match self.rebuild() {
+                    Err(e) if self.resize_can_wait(&e) => {
+                        tracing::warn!("resizing once the display is back: {e}");
+                        self.rebuild_later();
+                        Ok(())
+                    }
+                    result => result,
                 }
             }
         }
+    }
+
+    /// Whether a resize that failed with `error` is left to the next rebuild.
+    fn resize_can_wait(&self, error: &CaptureError) -> bool {
+        !recover::old() && recover::resize_can_wait(error, self.enc.gpu.lost())
+    }
+
+    /// Has the encoder opened next start at this size, and leaves the old one alone.
+    fn resize_later(&mut self, width: u32, height: u32) {
+        diag!(
+            "capture_resize",
+            "size={width}x{height} in_place=false later=true"
+        );
+        self.config.width = width;
+        self.config.height = height;
+        self.max = (self.max.0.max(width), self.max.1.max(height));
+        self.rebuild_later();
     }
 
     /// Points capture at `id`.
@@ -703,9 +757,9 @@ impl Session {
 
     /// Reopens duplication after it was lost, retrying while the desktop is unavailable, however
     /// long that is: a locked PC is not a fault, and neither is one with no display. A display that
-    /// has been missing for 3 s is replaced by the primary one, if there is one. The waits between
-    /// tries are [`recover::retry_wait`]'s, and what a failed one leads to is [`Reopen::failed`]'s
-    /// decision.
+    /// has been missing for 3 s while another is listed is replaced by the primary one. The waits
+    /// between tries are [`recover::retry_wait`]'s, and what a failed one leads to is
+    /// [`Reopen::failed`]'s decision.
     fn reacquire(&mut self, commands: &std_mpsc::Receiver<Command>) -> Result<bool> {
         if recover::old() {
             return self.reacquire_old(commands);

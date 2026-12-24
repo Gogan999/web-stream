@@ -4,12 +4,13 @@
 //    each frame's index, display and capture time, so latency, lost frames and freezes follow;
 //  - listens to game audio for the beep the host plays at the top of every Unix second, whose
 //    lateness is the audio latency;
-//  - keeps the peer connections, for getStats;
+//  - keeps the peer connections, for getStats, and when each changed state;
+//  - notes when each click and key was sent to the host, for the input latency (run.mjs);
 //  - with window.__probeConfig.mediaPort / proxyPort set, points the browser at a proxy instead
 //    of the host's media port (rewrites the offer's candidates), so a test can impair the network.
 // Results collect in window.__probe; the Node side summarizes them (metrics.js).
 (() => {
-  const P = (window.__probe = { frames: [], beeps: [], pcs: [], errors: [], audioState: 'none' });
+  const P = (window.__probe = { frames: [], beeps: [], pcs: [], states: [], sends: [], errors: [], audioState: 'none' });
   const cfg = () => window.__probeConfig || {};
 
   // Peer connections, and the candidate rewrite.
@@ -17,7 +18,11 @@
   window.RTCPeerConnection = class extends Orig {
     constructor(...args) {
       super(...args);
-      P.pcs.push(this);
+      const pc = P.pcs.push(this) - 1;
+      const note = (kind, state) => P.states.push({ t: performance.timeOrigin + performance.now(), pc, kind, state });
+      note('connection', 'new');
+      this.addEventListener('connectionstatechange', () => note('connection', this.connectionState));
+      this.addEventListener('iceconnectionstatechange', () => note('ice', this.iceConnectionState));
       this.addEventListener('track', (e) => {
         if (e.track.kind === 'audio') listenForBeeps(e.track);
       });
@@ -34,6 +39,21 @@
       }
       return super.setRemoteDescription(desc);
     }
+  };
+
+  // Input: one record per mouse button and key message (js/protocol.js: type 3 or 5, the last byte says
+  // down), stamped just before it goes out. Motion is merged before it is sent, so it isn't kept.
+  // `age` is how long before that the browser's own event was, null when no such event is being handled.
+  const send = RTCDataChannel.prototype.send;
+  RTCDataChannel.prototype.send = function (data) {
+    if (this.label === 'input' && data instanceof ArrayBuffer) {
+      const b = new Uint8Array(data);
+      const kind = b[0] === 3 ? 'button' : b[0] === 5 ? 'key' : null;
+      const e = window.event;
+      const age = /^(mouse|key)(down|up)$/.test(e?.type) ? performance.now() - e.timeStamp : null;
+      if (kind) P.sends.push({ t: Date.now(), kind, down: b.at(-1) === 1, age });
+    }
+    return send.call(this, data);
   };
 
   // Video: one record per presented frame.

@@ -16,7 +16,9 @@
 //! packets count. `SOUND after_ms=<n>` is when the signal started, counted from the line on stdin,
 //! and `UNDERRUNS <n>` how often the player itself ran dry.
 //!
-//! Unlike the service, both processes run as this user, unsandboxed. As in the host, signaling
+//! Both processes run on the service's runtime, [`ws_host::footprint::multi_thread`], because every
+//! packet crosses the bridge on its workers: with one per core, lateness from having few would not
+//! show. Unlike the service, both run as this user, unsandboxed. As in the host, signaling
 //! listens on every address; media only on 127.0.0.1.
 
 #[cfg(windows)]
@@ -32,8 +34,7 @@ mod wasapi;
 use ws_audio::{Result, convert, encode};
 
 #[cfg(windows)]
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
@@ -42,9 +43,12 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let runtime = ws_host::footprint::multi_thread().build()?;
     match args.as_slice() {
-        [half, pipe, args @ ..] if half == split::MEDIA_HALF => split::media_half(pipe, args).await,
-        args => split::network_half(args).await,
+        [half, pipe, args @ ..] if half == split::MEDIA_HALF => {
+            runtime.block_on(split::media_half(pipe, args))
+        }
+        args => runtime.block_on(split::network_half(args)),
     }
 }
 

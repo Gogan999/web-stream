@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { audioP95, audioSecond, parseArgs, summaryLines, upStepDelays } from '../hardware/soak.mjs';
+import { armOrder, audioP95, audioSecond, interFrame, parseArgs, parseArms, queryFor, summaryLines, upStepDelays } from '../hardware/soak.mjs';
 
 // getStats' running sums after `played` samples, each held `ms` in the jitter buffer.
 const audio = (played, ms, more = {}) => ({
@@ -90,4 +90,61 @@ test('options still parse without the browser harness loaded', () => {
   const o = parseArgs(['--out', 'x', '--profiles', '4000:3:20', '--arms', 'base=;rt=|WS_X=1']);
   assert.equal(o.profileList[0].label, '4000-3-20');
   assert.deepEqual(o.armList[1], { name: 'rt', args: [], env: { WS_X: '1' } });
+});
+
+test('an arm has host args, environment and page address, each optional', () => {
+  assert.deepEqual(parseArms('new=; old=--preset p3|WS_X=1 WS_Y=a=b|WS_G50_WATCHDOG=old&diag ;page=||x=1'), [
+    { name: 'new', args: [], env: {} },
+    { name: 'old', args: ['--preset', 'p3'], env: { WS_X: '1', WS_Y: 'a=b' }, query: 'WS_G50_WATCHDOG=old&diag' },
+    { name: 'page', args: [], env: {}, query: 'x=1' },
+  ]);
+  // A part nothing reads must not pass for a setting that was applied.
+  assert.throws(() => parseArms('a=|||x=1'), /more than three parts/);
+  assert.throws(() => parseArms('a=;a='), /twice/);
+  assert.throws(() => parseArms('a=|X'), /not ENV=V/);
+  assert.throws(() => parseArms('a/b='), /names folders/);
+});
+
+test('the page address of a run: the arm counts where --query sets the same thing', () => {
+  assert.equal(queryFor(undefined, {}), '');
+  assert.equal(queryFor('diag', {}), 'diag');
+  assert.equal(queryFor(undefined, { query: 'x=1' }), 'x=1');
+  const params = new URLSearchParams(queryFor('diag&WS_G50_WATCHDOG=new', { query: 'WS_G50_WATCHDOG=old' }));
+  assert.equal(params.get('WS_G50_WATCHDOG'), 'old');
+  assert.ok(params.has('diag'));
+});
+
+test('each repetition starts one arm further on', () => {
+  const [a, b, c] = ['a', 'b', 'c'].map((name) => ({ name }));
+  const names = (order) => order.map((r) => `${r.rep}${r.arm.name}`).join(' ');
+  assert.equal(names(armOrder([a, b, c], 4)), '1a 1b 1c 2b 2c 2a 3c 3a 3b 4a 4b 4c');
+  assert.equal(names(armOrder([a], 2)), '1a 2a');
+});
+
+test('the gaps between pictures: their mean and spread over the window only', () => {
+  // Before the window 100 gaps of 1 s; in it 30 of 10 ms and 30 of 30 ms.
+  const before = { totalInterFrameDelay: 100, totalSquaredInterFrameDelay: 100, framesRendered: 100, framesDecoded: 100 };
+  const after = { totalInterFrameDelay: 101.2, totalSquaredInterFrameDelay: 100.03, framesRendered: 160, framesDecoded: 170 };
+  assert.deepEqual(interFrame(before, after), {
+    interFrameMs: 1200, interFrameSquaredMs2: 30000, interFrameCount: 'framesRendered', interFrames: 60, interFrameMeanMs: 20, interFrameSdMs: 10,
+  });
+  // A browser that counts neither the rendered frames nor the squares.
+  const old = ({ totalInterFrameDelay, framesDecoded }) => ({ totalInterFrameDelay, framesDecoded });
+  assert.deepEqual(interFrame(old(before), old(after)), {
+    interFrameMs: 1200, interFrameSquaredMs2: null, interFrameCount: 'framesDecoded', interFrames: 70, interFrameMeanMs: 17.14, interFrameSdMs: null,
+  });
+  // No picture in the window, and no sum at all.
+  const none = interFrame(before, before);
+  assert.deepEqual([none.interFrameMeanMs, none.interFrameSdMs], [null, null]);
+  assert.deepEqual(interFrame({}, {}), {});
+  assert.deepEqual(interFrame(undefined, after), {});
+});
+
+test('the summary has the gaps between pictures only where a run has them', () => {
+  assert.equal(line(summaryLines([oldRecord]), 'picture gap mean ms'), undefined);
+  const current = structuredClone(oldRecord);
+  Object.assign(current.client.video, { interFrameMeanMs: 16.67, interFrameSdMs: 3.2 });
+  const both = summaryLines([oldRecord, current]);
+  assert.equal(line(both, 'picture gap mean ms'), '16.67 [16.67-16.67]');
+  assert.equal(line(both, 'picture gap sd ms'), '3.2 [3.2-3.2]');
 });

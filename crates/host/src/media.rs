@@ -1466,6 +1466,7 @@ impl Media {
         self.autoscale.reset();
         self.bottleneck.reset();
         self.client_stats = None;
+        self.stalls.stopped();
         self.session += 1;
         self.keyframe_requests.store(0, Ordering::Relaxed);
         self.transport.clear_video_sink(0);
@@ -2104,8 +2105,7 @@ impl Media {
                     }
                 };
                 let fps = finite(c.fps, 1000.0);
-                let second = self.live.as_ref().is_some_and(|l| l.second.is_some());
-                self.stalls.reported(fps, second);
+                self.stalls.reported(fps);
                 self.client_stats = Some((
                     ClientStats {
                         fps,
@@ -3088,15 +3088,18 @@ impl Stalls {
 
     /// Takes the browser's once-a-second report of `fps` frames decoded a second: any at all end
     /// the stall. The browser asks at least a second after its last decoded frame, so a report
-    /// falls between the asks of two separate stalls.
-    ///
-    /// `second` says that a second monitor is streaming too. The report has the figures of only one
-    /// of the two and doesn't say which, so it must not hide that the main one, which the asks are
-    /// about, is stuck.
-    fn reported(&mut self, fps: f32, second: bool) {
-        if fps > 0.0 && !second {
+    /// falls between the asks of two separate stalls. Both are about the main monitor's video, also
+    /// while a second one streams.
+    fn reported(&mut self, fps: f32) {
+        if fps > 0.0 {
             self.asks.clear();
         }
+    }
+
+    /// The connection ended: its asks say nothing about the next one's video. The restarts still
+    /// count, or a browser that reconnects would escape the backoff.
+    fn stopped(&mut self) {
+        self.asks.clear();
     }
 }
 
@@ -3203,7 +3206,7 @@ mod tests {
         // One stall: the third ask restarts the video.
         let mut s = Stalls::default();
         for (ms, restart) in [(0, false), (2000, false), (4000, true)] {
-            s.reported(0.0, false);
+            s.reported(0.0);
             assert_eq!(s.asked(at(ms)), restart, "{ms}");
         }
 
@@ -3211,23 +3214,34 @@ mod tests {
         let mut s = Stalls::default();
         for i in 0..100 {
             assert!(!s.asked(at(i * 2700)), "ask {i}");
-            s.reported(20.0, false);
+            s.reported(20.0);
         }
 
         // A still desktop decodes just under one frame a second.
         s.asked(at(300_000));
         s.asked(at(302_000));
-        s.reported(0.98, false);
+        s.reported(0.98);
         assert!(!s.asked(at(304_000)));
     }
 
     #[test]
-    fn a_report_that_may_be_the_second_monitors_does_not_hide_a_stall() {
+    fn a_new_connection_starts_without_the_last_ones_asks_but_keeps_its_restarts() {
         let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
         let mut s = Stalls::default();
-        for (secs, restart) in [(0, false), (2, false), (4, true)] {
-            s.reported(60.0, true);
-            assert_eq!(s.asked(start + Duration::from_secs(secs)), restart);
+        s.asked(at(0));
+        s.asked(at(1));
+        s.stopped();
+        assert!(!s.asked(at(2)));
+        assert!(!s.asked(at(3)));
+        assert!(s.asked(at(4)));
+
+        // Two more restarts use up the backoff window, whatever the connection.
+        for (secs, restart) in [(5, true), (8, true), (11, false)] {
+            s.stopped();
+            assert!(!s.asked(at(secs)));
+            assert!(!s.asked(at(secs + 1)));
+            assert_eq!(s.asked(at(secs + 2)), restart, "{secs}");
         }
     }
 

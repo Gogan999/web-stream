@@ -2,13 +2,39 @@
 // timing from requestVideoFrameCallback.
 import { lossLevel, rttLevel, bitrateReduced, decodeSlow, encodeSlow, decodeLimitMs, encodeLimitMs } from './health.js';
 
-export function snapshot(report, now) {
+// The main monitor's video. The host always offers a second monitor's too, after it.
+function mainVideoTransceiver(pc) {
+  return pc.getTransceivers().find((t) => t.receiver.track?.kind === 'video') ?? null;
+}
+
+export function mainVideoReceiver(pc) {
+  return mainVideoTransceiver(pc)?.receiver ?? null;
+}
+
+// A snapshot of a connection now, with the main monitor's video.
+export async function takeSnapshot(pc) {
+  const main = mainVideoTransceiver(pc);
+  return snapshot(await pc.getStats(), performance.now(), main?.receiver.track.id, main?.mid);
+}
+
+// The entry of the track `trackId`, or else of the media section `mid`. In a browser that names
+// neither it is the last one listed. One that names another is the second monitor's: better none.
+function pickVideo(videos, trackId, mid) {
+  const named = (key, value) => (value == null ? undefined : videos.find((s) => s[key] === value));
+  const unnamed = (s) => (trackId == null || s.trackIdentifier == null) && (mid == null || s.mid == null);
+  return named('trackIdentifier', trackId) ?? named('mid', mid) ?? videos.filter(unnamed).at(-1) ?? null;
+}
+
+// `trackId` and `mid` say which video to take, see pickVideo().
+export function snapshot(report, now, trackId = null, mid = null) {
   const snap = { t: now, video: null, pair: null, codec: null, audio: null };
+  const videos = [];
   for (const s of report.values()) {
-    if (s.type === 'inbound-rtp' && s.kind === 'video') snap.video = s;
+    if (s.type === 'inbound-rtp' && s.kind === 'video') videos.push(s);
     else if (s.type === 'inbound-rtp' && s.kind === 'audio') snap.audio = s;
     else if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') snap.pair = s;
   }
+  snap.video = pickVideo(videos, trackId, mid);
   if (snap.video?.codecId) snap.codec = report.get(snap.video.codecId) ?? null;
   if (snap.pair) {
     const local = report.get(snap.pair.localCandidateId);
@@ -24,7 +50,9 @@ const d = (a, b, k) => (a?.[k] ?? 0) - (b?.[k] ?? 0);
 
 export function compute(prev, cur) {
   const v = cur.video;
-  const pv = prev?.video;
+  // Another stream's counters say nothing about this one's.
+  const other = v?.id != null && prev?.video?.id != null && v.id !== prev.video.id;
+  const pv = other ? null : prev?.video;
   const dt = prev ? (cur.t - prev.t) / 1000 : 0;
   const out = {
     rttMs: cur.pair?.currentRoundTripTime != null ? cur.pair.currentRoundTripTime * 1000 : null,

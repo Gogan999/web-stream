@@ -12,9 +12,11 @@
 //! A display that Windows no longer lists is a lost desktop too, also when a fault came first: a
 //! driver reset hides it for seconds, and there is nothing to rebuild for until it is back. Once
 //! it has been missing for [`MISSING_FOR`], capture moves to the primary display. If there is none
-//! either (the PC locked and its only monitor dropped off), it waits for one, and the browser keeps
+//! either (the PC locked and its monitors dropped off), it waits for one, and the browser keeps
 //! the last picture: ending the pipeline would leave the video dead after the monitor returned,
-//! since the host opens a new one only once. [`Reopen`] and [`after_failed_rebuild`] decide this.
+//! since the host opens a new one only once. Monitors wake one after another, so the time starts
+//! over when the first is back: that one is not necessarily the one being captured. [`Reopen`] and
+//! [`after_failed_rebuild`] decide this. A resize in the meantime waits too ([`resize_can_wait`]).
 //!
 //! Until GOAL-50 a rebuild began by sleeping 250 ms, was tried once, and ended the pipeline if the
 //! desktop could not be duplicated at that moment, which a lock screen is enough for; the host then
@@ -61,7 +63,8 @@ const REBUILD_FOR: Duration = Duration::from_millis(500);
 /// How long to wait before the second try when the first found no encoder, and the wait a rebuild
 /// always started with before GOAL-50.
 pub(super) const SETTLE: Duration = Duration::from_millis(250);
-/// How long the display has to be missing before capture moves to the primary one.
+/// How long the display has to be missing, while another is listed, before capture moves to the
+/// primary one.
 const MISSING_FOR: Duration = Duration::from_secs(3);
 /// The wait between tries while no display is listed at all. That can last for hours, and each try
 /// goes through every adapter twice.
@@ -136,12 +139,19 @@ pub(super) fn after_failed_rebuild(
     rebuild_wait(failed, no_encoder, elapsed).map_or(Rebuild::GiveUp, Rebuild::Again)
 }
 
+/// Whether a resize that failed with `error` is done by the rebuild that brings capture back
+/// anyway, instead of being reported: the host would answer that by opening a new pipeline, which
+/// needs the display right now and is not tried again. `gpu_lost` tells whether the device is gone.
+pub(super) fn resize_can_wait(error: &CaptureError, gpu_lost: bool) -> bool {
+    gpu_lost || matches!(error, CaptureError::DisplayNotFound(_))
+}
+
 /// What to do after a try to reopen duplication failed.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Next {
     /// Try again, after at least this long.
     Retry(Duration),
-    /// No display is listed: try again every [`NO_DISPLAY_WAIT`].
+    /// No display has been listed for a while: try again every [`NO_DISPLAY_WAIT`].
     AwaitDisplay,
     /// Capture this display from now on.
     Switch(DisplayId),
@@ -152,9 +162,12 @@ pub(super) enum Next {
 /// The failed tries since the desktop was lost.
 #[derive(Debug, Default)]
 pub(super) struct Reopen {
-    /// Since when the display has not been listed. Not since the desktop was lost: that can be
-    /// hours ago on a locked PC, and then a single miss would move the stream.
+    /// Since when the display has not been listed while another was. Not since the desktop was
+    /// lost: that can be hours ago on a locked PC, and then a single miss would move the stream.
+    /// Nor since it went if they all did: the first one back would take the stream.
     missing_since: Option<Instant>,
+    /// Since when no display has been listed at all.
+    none_since: Option<Instant>,
     no_encoder: u32,
 }
 
@@ -172,18 +185,25 @@ impl Reopen {
         primary: impl FnOnce() -> Option<DisplayId>,
     ) -> Next {
         if matches!(error, CaptureError::DisplayNotFound(_)) {
+            let Some(primary) = primary() else {
+                self.missing_since = None;
+                let since = *self.none_since.get_or_insert(now);
+                return if now.duration_since(since) < MISSING_FOR {
+                    Next::Retry(Duration::ZERO)
+                } else {
+                    Next::AwaitDisplay
+                };
+            };
+            self.none_since = None;
             let since = *self.missing_since.get_or_insert(now);
             if now.duration_since(since) < MISSING_FOR {
                 return Next::Retry(Duration::ZERO);
             }
-            let Some(primary) = primary() else {
-                return Next::AwaitDisplay;
-            };
             // The new one may go missing too, and gets as long.
             self.missing_since = None;
             return Next::Switch(primary);
         }
-        self.missing_since = None;
+        (self.missing_since, self.none_since) = (None, None);
         if matches!(error, CaptureError::NoEncoder(_)) {
             self.no_encoder += 1;
             return if self.no_encoder > 1 {
@@ -313,6 +333,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_resize_waits_only_for_a_missing_display_or_gpu() {
+        let missing = CaptureError::DisplayNotFound(DisplayId(1));
+        assert!(resize_can_wait(&missing, false));
+        let refused = CaptureError::Platform("CreateTexture2D".into());
+        assert!(resize_can_wait(&refused, true));
+        assert!(!resize_can_wait(&refused, false));
+    }
+
     /// Fails a try because the display is not listed, while `primary` is.
     fn miss(reopen: &mut Reopen, now: Instant, primary: Option<u32>) -> Next {
         let error = CaptureError::DisplayNotFound(DisplayId(2));
@@ -360,8 +389,37 @@ mod tests {
             let now = start + Duration::from_secs(s);
             assert_eq!(miss(&mut reopen, now, None), Next::AwaitDisplay);
         }
-        let now = start + Duration::from_secs(36_001);
-        assert_eq!(miss(&mut reopen, now, Some(1)), Next::Switch(DisplayId(1)));
+        // The first one back is another: the display gets its time to follow.
+        let back = start + Duration::from_secs(36_001);
+        assert_eq!(miss(&mut reopen, back, Some(1)), AGAIN);
+        assert_eq!(miss(&mut reopen, back + ms(2999), Some(1)), AGAIN);
+        let switch = Next::Switch(DisplayId(1));
+        assert_eq!(miss(&mut reopen, back + ms(3000), Some(1)), switch);
+    }
+
+    #[test]
+    fn a_display_that_follows_the_first_one_back_is_kept() {
+        let start = Instant::now();
+        let mut reopen = Reopen::default();
+        assert_eq!(miss(&mut reopen, start, None), AGAIN);
+        let gone = miss(&mut reopen, start + ms(3000), None);
+        assert_eq!(gone, Next::AwaitDisplay);
+        assert_eq!(miss(&mut reopen, start + ms(9000), Some(1)), AGAIN);
+        // Listed again, if not ready yet, so a later miss is a new one.
+        assert_eq!(denied(&mut reopen, start + ms(9500)), AGAIN);
+        assert_eq!(miss(&mut reopen, start + ms(12_500), Some(1)), AGAIN);
+    }
+
+    #[test]
+    fn a_short_time_without_any_display_does_not_count_either() {
+        // A driver reset hides them all for a moment, and one is back before the other.
+        let start = Instant::now();
+        let mut reopen = Reopen::default();
+        assert_eq!(miss(&mut reopen, start, None), AGAIN);
+        assert_eq!(miss(&mut reopen, start + ms(2900), None), AGAIN);
+        assert_eq!(miss(&mut reopen, start + ms(3000), Some(1)), AGAIN);
+        let switch = Next::Switch(DisplayId(1));
+        assert_eq!(miss(&mut reopen, start + ms(6000), Some(1)), switch);
     }
 
     #[test]

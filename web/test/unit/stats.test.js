@@ -26,6 +26,50 @@ test('compute deltas over the interval', () => {
   assert.match(format(s, 8), /latency est 14\.0 ms/);
 });
 
+// The host offers two video tracks, and a report lists them in any order.
+const videos = (...entries) => new Map(entries.map((s) => [s.id, { type: 'inbound-rtp', kind: 'video', ...s }]));
+
+test('a snapshot has the video of the track asked for, wherever it is listed', () => {
+  const main = { id: 'v0', trackIdentifier: 'main', framesDecoded: 60 };
+  const idle = { id: 'v1', trackIdentifier: 'second', framesDecoded: 0 };
+  assert.equal(snapshot(videos(main, idle), 0, 'main').video.id, 'v0');
+  assert.equal(snapshot(videos(idle, main), 0, 'main').video.id, 'v0');
+});
+
+test('a snapshot goes by mid where the stats don\'t name the track', () => {
+  const [main, second] = [{ id: 'v0', mid: '1' }, { id: 'v1', mid: '2' }];
+  assert.equal(snapshot(videos(main, second), 0, 'main', '1').video.id, 'v0');
+  assert.equal(snapshot(videos(second, main), 0, 'main', '1').video.id, 'v0');
+  // Or name it differently from the receiver.
+  const renamed = videos({ ...main, trackIdentifier: 'x' }, { ...second, trackIdentifier: 'y' });
+  assert.equal(snapshot(renamed, 0, 'main', '1').video.id, 'v0');
+  // The track's name comes first.
+  assert.equal(snapshot(videos({ ...second, trackIdentifier: 'main' }, main), 0, 'main', '1').video.id, 'v1');
+});
+
+test('a snapshot takes the last video that names neither track nor mid, and never another track\'s', () => {
+  const [a, b] = [{ id: 'v0', trackIdentifier: 'x' }, { id: 'v1', trackIdentifier: 'y' }];
+  assert.equal(snapshot(videos(a, b), 0).video.id, 'v1');
+  assert.equal(snapshot(videos({ id: 'v0' }, { id: 'v1' }), 0, 'main', '1').video.id, 'v1');
+  assert.equal(snapshot(videos({ id: 'v0' }, b), 0, 'main', '1').video.id, 'v0');
+  assert.equal(snapshot(videos(a, b), 0, 'main', '1').video, null);
+  assert.equal(snapshot(videos({ id: 'v1', mid: '2' }), 0, 'main', '1').video, null);
+  assert.equal(snapshot(new Map(), 0, 'main', '1').video, null);
+});
+
+test('compute compares no two different videos', () => {
+  const at = (t, id, framesDecoded) => snapshot(videos({ id, framesDecoded, packetsLost: framesDecoded, frameWidth: 1920 }), t);
+  for (const [before, after] of [[5000, 3], [3, 5000]]) {
+    const s = compute(at(0, 'v1', before), at(1000, 'v0', after));
+    assert.equal(s.fps, null);
+    assert.equal(s.lostDelta, 0);
+    assert.equal(s.width, 1920);
+  }
+  assert.equal(compute(at(0, 'v0', 3), at(1000, 'v0', 63)).fps, 60);
+  // Without ids there is no telling.
+  assert.equal(compute(at(0, undefined, 3), at(1000, 'v0', 63)).fps, 60);
+});
+
 test('resends and keyframe requests are counted per interval', () => {
   const a = snapshot(report({ nackCount: 4, retransmittedPacketsReceived: 10, pliCount: 1, firCount: 0 }), 0);
   const b = snapshot(report({ nackCount: 9, retransmittedPacketsReceived: 16, pliCount: 2, firCount: 1 }), 1000);

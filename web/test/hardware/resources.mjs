@@ -45,9 +45,11 @@
 //                          arguments and environment, client settings, Chrome version, displays,
 //                          GPU name and driver, HAGS
 //   r<N>/diag.log          the host's diag log;  r<N>/host.log  what the host printed
+//   r<N>/client-diag.log   the client page's log up to the disconnect (with diag in --query)
 //   r<N>-<state>/proc.csv  the counter samples;  r<N>-<state>/gpu.csv  nvidia-smi's samples
 //   r<N>-<state>/threads.csv    the context-switch totals per thread
 //   r<N>-<state>/client.jsonl   the client's counters every 10 s (static, motion)
+//   r<N>-<state>/browser/proc.csv  the same samples of the client's Chrome (--browser)
 //   summary.json           per run and state, then per state across runs (each figure's per-run
 //                          values and their median); the same is printed
 //
@@ -55,6 +57,13 @@
 //   --out DIR           where everything goes (required)
 //   --minutes M         length of each state's sample (default 10; fractions allowed for a quick try)
 //   --runs N            how many runs of the four states (default 1)
+//   --arms LIST         named settings to compare, as run.mjs takes them: "name=<host args>[|ENV=V ...[|<query>]];...".
+//                       Every run is then this program again with the arm's environment, --runs counts
+//                       repetitions of the list, and each repetition starts one arm further on. --out gets a
+//                       folder per run, <rep>-<arm>/, holding the files listed above (as r1), and
+//                       runs.jsonl: a line per run with the arm, its settings, the exit code, the
+//                       problems and each state's figures. --out must not already hold a runs.jsonl
+//   --gap S             with --arms: pause between runs (default 10)
 //   --settle S          seconds to wait before sampling noclient, static and motion (default 30)
 //   --split             run the host as the installed service does, two processes (test-host
 //                       --split: the media half, and its child the network half, found by its
@@ -68,7 +77,15 @@
 //                       H.264 because Auto switches headless Chrome to HEVC mid-session and the
 //                       picture is then unreadable; minScale 100 stops the client-decode bottleneck
 //                       from shrinking the stream, which would change the work per frame mid-state.
+//   --query Q           added to the client page's address, e.g. 'WS_G50_WATCHDOG=old'
 //   --chrome FILE       a Chrome to use instead of the installed Google Chrome
+//   --browser           also sample the client's Chrome in static and motion (E13), with the counters
+//                       the host gets, except context switches: all of its processes (browser, page, GPU
+//                       and the rest), found by asking that Chrome for their PIDs, so neither the
+//                       windows on the displays nor anyone else's Chrome counts. Off by default: it
+//                       is a second PowerShell, reading counters each second beside the host's.
+//                       Working Set counts memory the processes share once for each of them, so
+//                       Private Bytes is the figure to compare
 //   --let-displays-sleep   don't hold the displays on. By default a small PowerShell child holds
 //                       SetThreadExecutionState(ES_DISPLAY_REQUIRED) for the run, because nothing
 //                       in the harness touches the mouse or keyboard: Windows would turn the monitors
@@ -83,6 +100,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { percentile } from '../lib/metrics.js';
 import { parseLine } from './diaglog.mjs';
+import { ARMS_OPTIONS, runArms } from './run.mjs';
+import { parseArms } from './soak.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '../../..');
@@ -104,8 +123,9 @@ const CLIENT_EVERY_MS = 10000;
 // Pure parts (unit-tested in test/unit/resources.test.js)
 
 export function parseArgs(argv) {
-  const o = { minutes: 10, runs: 1, settle: 30, split: false, display: 2, hostArgs: [], settings: {}, keepAwake: true };
+  const o = { minutes: 10, runs: 1, settle: 30, split: false, display: 2, runArgs: [], hostArgs: [], settings: {}, keepAwake: true };
   for (let i = 0; i < argv.length; i++) {
+    const first = i;
     const [flag, inline] = argv[i].split(/=(.*)/s);
     const val = () => {
       const v = inline ?? argv[++i];
@@ -123,15 +143,23 @@ export function parseArgs(argv) {
       case '--host-arg': o.hostArgs.push(val()); break;
       case '--settings': o.settings = JSON.parse(val()); break;
       case '--chrome': o.chrome = val(); break;
+      case '--browser': o.browser = true; break;
+      case '--query': o.query = val(); break;
+      case '--arms': o.arms = val(); break;
+      case '--gap': o.gap = Number(val()); break;
       case '--let-displays-sleep': o.keepAwake = false; break;
       default: throw new Error(`unknown option ${argv[i]}`);
     }
+    if (!ARMS_OPTIONS.includes(flag)) o.runArgs.push(...argv.slice(first, i + 1));
   }
   if (!o.out) throw new Error('--out DIR is required');
   if (!(o.minutes > 0)) throw new Error('--minutes must be more than 0');
   if (!Number.isInteger(o.runs) || o.runs < 1) throw new Error('--runs must be a whole number, at least 1');
   if (!(o.settle >= 0)) throw new Error('--settle must be 0 or more');
   if (!Number.isInteger(o.display) || o.display < 0) throw new Error('--display must be a display number');
+  if (o.gap != null && o.arms == null) throw new Error('--gap goes with --arms');
+  if (o.gap != null && !(o.gap >= 0)) throw new Error('--gap is a number of seconds');
+  if (o.arms != null) o.armList = parseArms(o.arms);
   if (typeof o.settings !== 'object' || o.settings === null || Array.isArray(o.settings)) throw new Error('--settings must be a JSON object');
   return o;
 }
@@ -449,6 +477,21 @@ export function stateSummary({ proc, diag, gpu, client = null }) {
   };
 }
 
+// The client browser's figures in a state (--browser): summed over its processes, then each one.
+// `processes` is what browserProcesses listed when the state began; one that started later is not in
+// the samples, and is counted in `appeared`.
+export function browserSummary(rows, from, to, { processes = [], appeared = null, vanished = null } = {}) {
+  const { total: t, processes: each } = summarizeProc(rows, from, to, Object.fromEntries(processes.map((p) => [p.pid, p.role])));
+  return {
+    browserCpuPctMean: t.cpuPct.mean, browserCpuPctP95: t.cpuPct.p95,
+    browserPrivateMBMean: t.privateMB.mean, browserPrivateMBMax: t.privateMB.max, browserPrivateMBPerHour: t.privateMB.slopePerHour,
+    browserWorkingSetMBMean: t.workingSetMB.mean, browserThreadsMean: t.threads.mean,
+    browser: { samples: t.samples, appeared, vanished, processes: each },
+  };
+}
+export const BROWSER_FIGURES = ['browserCpuPctMean', 'browserCpuPctP95', 'browserPrivateMBMean', 'browserPrivateMBMax', 'browserPrivateMBPerHour',
+  'browserWorkingSetMBMean', 'browserThreadsMean'];
+
 // The flat figures of stateSummary, compared across runs.
 export const KEY_FIGURES = ['cpuPctMean', 'cpuPctP95', 'privateMBMean', 'privateMBMax', 'privateMBPerHour', 'threadsMean', 'handlesMean',
   'ctxSwitchesPerSec', 'threadsAppeared', 'threadsVanished', 'encodesPerSec', 'repeatsPerSec', 'sendsPerSec', 'videoPktsPerSec', 'audioPktsPerSec', 'wireKbps', 'gpuUtilMedian', 'encoderUtilMedian'];
@@ -456,18 +499,29 @@ export const KEY_FIGURES = ['cpuPctMean', 'cpuPctP95', 'privateMBMean', 'private
 // [{ run, states: { name: stateSummary } }] -> { name: { figure: { runs: [per run], median } } }.
 // Per-run values rather than pooled samples: GOAL-50 R5 compares runs, and a run's samples are
 // not independent of each other.
-export function aggregateRuns(runs) {
+export function aggregateRuns(runs, keys = KEY_FIGURES) {
   const out = {};
   for (const r of runs) {
     for (const [name, s] of Object.entries(r.states ?? {})) {
-      out[name] ??= Object.fromEntries(KEY_FIGURES.map((k) => [k, { runs: [] }]));
-      for (const k of KEY_FIGURES) out[name][k].runs.push(s?.[k] ?? null);
+      out[name] ??= Object.fromEntries(keys.map((k) => [k, { runs: [] }]));
+      for (const k of keys) out[name][k].runs.push(s?.[k] ?? null);
     }
   }
   for (const figures of Object.values(out)) {
     for (const f of Object.values(figures)) f.median = median(f.runs.filter((v) => v != null));
   }
   return out;
+}
+
+// What a run of --arms has in runs.jsonl, from its summary.json: the problems, and per state the figures
+// above (the browser's too where it was sampled).
+export function armFigures(summary) {
+  const runs = summary.runs;
+  const states = {};
+  for (const [name, s] of Object.entries(runs.at(-1)?.states ?? {})) {
+    states[name] = Object.fromEntries([...KEY_FIGURES, ...(s.browser ? BROWSER_FIGURES : [])].map((k) => [k, s[k] ?? null]));
+  }
+  return { problems: runs.flatMap((r) => r.problems), states };
 }
 
 // One printed line for a state.
@@ -477,6 +531,13 @@ export function formatState(label, s) {
     + `  threads ${f(s.threadsMean)}  handles ${f(s.handlesMean)}  cs/s ${f(s.ctxSwitchesPerSec)} (threads +${f(s.threadsAppeared)} -${f(s.threadsVanished)})`
     + `  enc/s ${f(s.encodesPerSec)} (repeats ${f(s.repeatsPerSec)})  send/s ${f(s.sendsPerSec)}`
     + `  audio pkt/s ${f(s.audioPktsPerSec)}  wire ${f(s.wireKbps)} kb/s  gpu ${f(s.gpuUtilMedian, '%')} enc ${f(s.encoderUtilMedian, '%')}`;
+}
+
+// The same for the client browser (--browser).
+export function formatBrowser(label, s) {
+  const f = (v, unit = '') => (v == null ? '-' : `${v}${unit}`);
+  return `${label.padEnd(18)} browser cpu ${f(s.browserCpuPctMean, '%')} (p95 ${f(s.browserCpuPctP95, '%')})  private ${f(s.browserPrivateMBMean)} MB`
+    + ` (max ${f(s.browserPrivateMBMax)}, ${f(s.browserPrivateMBPerHour)} MB/h)  working set ${f(s.browserWorkingSetMBMean)} MB  threads ${f(s.browserThreadsMean)}`;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -564,10 +625,15 @@ $inv = [Globalization.CultureInfo]::InvariantCulture
 # wildcard over \Thread(...) walks every thread on the machine and takes minutes per sample, so it
 # can't run each second. Only the totals are written, one line per process with "<thread ID>:<total>"
 # for each thread; the harness matches the threads and works out the rate (threadRates).
-$threadsCsv = [IO.StreamWriter]::new($env:WS_THREADS_CSV, $false)
-$threadsCsv.AutoFlush = $true
-$threadsCsv.WriteLine('time_ms,ts_100ns,pid,threads')
+# Without WS_THREADS_CSV they are left out.
+$threadsCsv = $null
+if ($env:WS_THREADS_CSV) {
+  $threadsCsv = [IO.StreamWriter]::new($env:WS_THREADS_CSV, $false)
+  $threadsCsv.AutoFlush = $true
+  $threadsCsv.WriteLine('time_ms,ts_100ns,pid,threads')
+}
 function Write-Switches([long]$at) {
+  if (-not $threadsCsv) { return }
   foreach ($id in $want.Keys) {
     $rows = Get-CimInstance Win32_PerfRawData_PerfProc_Thread -Filter "IDProcess=$id" -Property Name, IDThread, ContextSwitchesPersec, Timestamp_Sys100NS
     $totals = @(); $ts = 0
@@ -605,14 +671,15 @@ while ($true) {
 `;
 
 // Starts the counter sampler for `pids` (processes of `image`, the exe name without .exe),
-// writing <dir>/proc.csv and <dir>/threads.csv. stop() kills that one PowerShell.
-async function startProcSampler(dir, pids, image) {
+// writing <dir>/proc.csv and, unless `threads` is false, <dir>/threads.csv. stop() kills that one
+// PowerShell.
+async function startProcSampler(dir, pids, image, { threads = true } = {}) {
   const script = join(dir, 'procstat.ps1');
   await writeFile(script, PROC_SAMPLER);
   const out = createWriteStream(join(dir, 'proc.csv'));
   const child = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script], {
     stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
-    env: { ...process.env, WS_PROC_IMAGE: image, WS_PROC_PIDS: pids.join(' '), WS_THREADS_CSV: join(dir, 'threads.csv') },
+    env: { ...process.env, WS_PROC_IMAGE: image, WS_PROC_PIDS: pids.join(' '), WS_THREADS_CSV: threads ? join(dir, 'threads.csv') : '' },
   });
   child.stdout.pipe(out);
   let err = '';
@@ -631,6 +698,18 @@ async function startProcSampler(dir, pids, image) {
       return stopping;
     },
   };
+}
+
+// The processes of a browser this harness started, by its own account: { pid, role }, the role
+// being 'browser', 'renderer', 'GPU', 'utility' and so on.
+async function browserProcesses(browser) {
+  const cdp = await browser.newBrowserCDPSession();
+  try {
+    const { processInfo } = await cdp.send('SystemInfo.getProcessInfo');
+    return processInfo.map((p) => ({ pid: p.id, role: p.type }));
+  } finally {
+    await cdp.detach().catch(() => {});
+  }
 }
 
 // The direct children of `pid`, with their command lines.
@@ -719,11 +798,20 @@ const forget = (fn) => {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  // Loaded here, not at the top, so the unit tests can import this file without Playwright.
-  const { chromium } = await import('playwright');
-  const { connect, startHost } = await import('../lib/host.js');
   const exe = resolve(opts.hostBin ?? resolve(repo, 'target/release/examples', process.platform === 'win32' ? 'test-host.exe' : 'test-host'));
   if (!existsSync(exe)) throw new Error(`host not found at ${exe}: build it (cargo build --release -p ws-host --example test-host) or pass --host-bin`);
+  if (opts.arms != null) {
+    // Each run records its own conditions and samples the GPU itself, so nothing is added here.
+    return runArms(opts, {
+      script: fileURLToPath(import.meta.url), own: (dir) => ({ args: [`--out=${dir}`, '--runs=1'] }),
+      report: 'summary.json', figures: armFigures, keepAwake: opts.keepAwake,
+    });
+  }
+  // Ctrl-C still stops the samplers, the keep-awake child and the host, not only this process.
+  process.once('SIGINT', () => { cleanup().finally(() => process.exit(130)); });
+  // Loaded here, not at the top, so the unit tests can import this file without Playwright.
+  const { chromium } = await import('playwright');
+  const { connect, saveDiag, startHost, wantsDiag } = await import('../lib/host.js');
   const image = basename(exe).replace(/\.exe$/i, '');
   const out = resolve(opts.out);
   await mkdir(out, { recursive: true });
@@ -773,12 +861,15 @@ async function main() {
   };
   const clientBrowser = await launch(['--use-fake-device-for-media-stream'], { headless: true });
   const chrome = await clientBrowser.version();
+  const browserImage = opts.chrome ? basename(opts.chrome).replace(/\.exe$/i, '') : 'chrome';
   const settings = { ...CLIENT_DEFAULTS, ...opts.settings };
   const hostArgs = hostArgsFor(opts);
 
-  const results = { startedAt: new Date().toISOString(), options: opts, hostBin: exe, hostArgs, settings, chrome, runs: [] };
+  const { runArgs, ...options } = opts;
+  const results = { startedAt: new Date().toISOString(), options, hostBin: exe, hostArgs, settings, chrome, runs: [] };
   const writeSummary = async () => {
     results.byState = aggregateRuns(results.runs);
+    if (opts.browser) results.browserByState = aggregateRuns(results.runs, BROWSER_FIGURES);
     await writeFile(join(out, 'summary.json'), JSON.stringify(results, null, 2));
   };
 
@@ -792,7 +883,9 @@ async function main() {
     await showAll('static.html');
     const extra = {
       harness: 'web/test/hardware/resources.mjs', run: r, states: STATES, minutes: opts.minutes, settleSeconds: opts.settle,
-      hostBin: exe, hostArgs, env: { WS_DIAG: diagPath }, split: opts.split, clientSettings: settings, chrome,
+      // With every WS_ switch the host inherits, an arm's or the shell's: they change what is measured.
+      hostBin: exe, hostArgs, env: Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith('WS_'))),
+      split: opts.split, clientSettings: settings, ...(opts.query ? { query: opts.query } : {}), chrome,
       keepDisplaysOn: opts.keepAwake, displaysParsed: displays,
     };
     const conditions = await recordConditions(runDir, extra);
@@ -832,12 +925,25 @@ async function main() {
         await mkdir(dir, { recursive: true });
         const gpu = startGpuSampler(dir);
         const proc = await startProcSampler(dir, pids.map((p) => p.pid), image);
+        let browserProc = null;
         const stopSamplers = async () => {
           await proc.stop();
+          await browserProc?.stop();
           await gpu.stop();
         };
         cleanups.push(stopSamplers); // so Ctrl-C mid-state doesn't leave them running
         try {
+          let browser = null;
+          if (opts.browser && client) {
+            try {
+              browser = { dir: join(dir, 'browser'), processes: await browserProcesses(clientBrowser) };
+              await mkdir(browser.dir, { recursive: true });
+              browserProc = await startProcSampler(browser.dir, browser.processes.map((p) => p.pid), browserImage, { threads: false });
+            } catch (e) {
+              browser = null;
+              runResult.problems.push(`${state}: the client browser was not sampled: ${e.message}`);
+            }
+          }
           await sleep(LEAD_MS);
           const from = Date.now();
           const reading = client ? async () => {
@@ -855,6 +961,15 @@ async function main() {
           const after = reading ? await reading() : null;
           const to = Date.now();
           runResult.windows[state] = { from, to, dir, client: clientRates(before, after) };
+          if (browser) {
+            const then = new Set(browser.processes.map((p) => p.pid));
+            const last = await browserProcesses(clientBrowser).catch(() => null);
+            if (last) {
+              browser.appeared = last.filter((p) => !then.has(p.pid)).length;
+              browser.vanished = then.size - (last.length - browser.appeared);
+            }
+            runResult.windows[state].browser = browser;
+          }
           if (client) {
             runResult.windows[state].frames = await client.evaluate(([a, b]) => {
               const fs = window.__probe.frames.filter((f) => f.shown >= a && f.shown < b);
@@ -873,7 +988,7 @@ async function main() {
       await sample('noclient');
 
       // (b) Connected, static desktop.
-      const { ctx, page: client, errors } = await connect(clientBrowser, host, { settings });
+      const { ctx, page: client, errors } = await connect(clientBrowser, host, { settings, query: opts.query });
       clientCtx = ctx;
       runResult.streaming = (host.out.match(/streaming display=\d+ config=[^\n]*/g) ?? []).at(-1) ?? null;
       say(`${name}: connected (${runResult.streaming ?? 'no streaming line yet'}); static, settling ${opts.settle} s`);
@@ -886,6 +1001,9 @@ async function main() {
       await sleep(opts.settle * 1000);
       await sample('motion', client);
       if (errors.length) runResult.problems.push(`client page errors: ${errors.join('; ')}`);
+      if (wantsDiag(opts.query)) {
+        await saveDiag(client, join(runDir, 'client-diag.log')).catch((e) => runResult.problems.push(`the client's diag log was not saved: ${e.message}`));
+      }
 
       // (d) Parked: the window opens as the client's context closes.
       say(`${name}: parked (closing the client)`);
@@ -936,6 +1054,11 @@ async function main() {
       if (!proc.total.samples) runResult.problems.push(`${state}: no counter samples (see ${join(w.dir, 'proc.err.txt')})`);
       runResult.states[state] = stateSummary({ proc, diag: countDiag(diag.events, w.from, w.to), gpu: summarizeGpu(gpuRows, w.from, w.to), client: w.client });
       if (w.frames) runResult.states[state].frames = w.frames;
+      if (w.browser) {
+        const figures = browserSummary(parseProcCsv(await readFile(join(w.browser.dir, 'proc.csv'), 'utf8').catch(() => '')), w.from, w.to, w.browser);
+        if (!figures.browser.samples) runResult.problems.push(`${state}: no counter samples of the client browser (see ${join(w.browser.dir, 'proc.err.txt')})`);
+        Object.assign(runResult.states[state], figures);
+      }
       if (state === 'parked') {
         // The park itself, second by second, and the rest of the state on its own.
         const detail = Math.min(PARK_DETAIL_MS, w.to - w.from);
@@ -963,6 +1086,7 @@ async function main() {
     }
     await recordConditions(runDir, { ...extra, startedAt: conditions.startedAt, finishedAt: new Date().toISOString(), problems: runResult.problems });
     for (const state of STATES) if (runResult.states[state]) console.log(formatState(`${name} ${state}`, runResult.states[state]));
+    for (const state of STATES) if (runResult.states[state]?.browser) console.log(formatBrowser(`${name} ${state}`, runResult.states[state]));
     if (runResult.states.parked?.first20s) console.log(formatState(`${name} parked 0-20s`, runResult.states.parked.first20s.summary));
     for (const p of runResult.problems) console.log(`PROBLEM ${name}: ${p}`);
     await writeSummary();
@@ -974,13 +1098,14 @@ async function main() {
   for (const [state, figures] of Object.entries(results.byState)) {
     console.log(formatState(state, Object.fromEntries(Object.entries(figures).map(([k, f]) => [k, f.median]))));
   }
+  for (const [state, figures] of Object.entries(results.browserByState ?? {})) {
+    if (figures.browserCpuPctMean.median != null) console.log(formatBrowser(state, Object.fromEntries(Object.entries(figures).map(([k, f]) => [k, f.median]))));
+  }
   console.log(`\nsummary: ${join(out, 'summary.json')}`);
   return results.runs.some((r) => r.problems.length) ? 1 : 0;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  // Ctrl-C still stops the samplers, the keep-awake child and the host, not only this process.
-  process.once('SIGINT', () => { cleanup().finally(() => process.exit(130)); });
   const code = await main().catch((e) => {
     console.error(e.stack ?? e);
     return 1;

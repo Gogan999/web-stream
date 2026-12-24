@@ -74,8 +74,11 @@ struct Queries {
 struct Pending {
     queries: Queries,
     frame: u64,
-    /// Just before the slot copy was sent to the GPU.
+    /// Just before the slot copy was sent to the GPU, or with `in_slot` the convert.
     submitted: MicrosMono,
+    /// The image was converted into the slot, so `submitted` is from then and not from when the
+    /// frame went into the encoder, which can be a pacing interval later.
+    in_slot: bool,
 }
 
 impl GpuTimer {
@@ -171,7 +174,7 @@ impl GpuTimer {
         t.frame = index;
         t.since = t.since.saturating_add(1);
         if let Some(submitted) = t.in_slot.take() {
-            t.issued(submitted);
+            t.issued(submitted, true);
         }
     }
 
@@ -199,7 +202,7 @@ impl GpuTimer {
             t.context.End(&queries.at[SLOT_END]);
             t.context.End(&queries.slot);
         }
-        t.issued(mono_now());
+        t.issued(mono_now(), false);
     }
 
     /// Logs the timed frames the GPU is done with, without waiting for the others.
@@ -211,7 +214,7 @@ impl GpuTimer {
                 Ok(Some(raw)) => match raw.passes() {
                     Some(x) => diag!(
                         "gpu_time",
-                        "idx={} work_us={:.1} wait_us={:.1} copy_us={:.1} blt_us={:.1} slot_us={:.1} slot_gpu_us={:.1} slot_cpu_us={}",
+                        "idx={} work_us={:.1} wait_us={:.1} copy_us={:.1} blt_us={:.1} slot_us={:.1} slot_gpu_us={:.1} slot_cpu_us={} in_slot={}",
                         p.frame,
                         x.copy + x.blt + x.slot,
                         x.wait,
@@ -220,6 +223,7 @@ impl GpuTimer {
                         x.slot,
                         x.slot_at,
                         p.submitted,
+                        p.in_slot,
                     ),
                     None => diag!("gpu_time", "idx={} disjoint=true", p.frame),
                 },
@@ -234,8 +238,8 @@ impl GpuTimer {
 
 impl Inner {
     /// All queries of the timed image are issued, the slot's at `submitted`: the frame going into
-    /// the encoder is the one they are of.
-    fn issued(&mut self, submitted: MicrosMono) {
+    /// the encoder is the one they are of. `in_slot` as in [`Pending`].
+    fn issued(&mut self, submitted: MicrosMono, in_slot: bool) {
         let Some(queries) = self.converted.take() else {
             return;
         };
@@ -244,6 +248,7 @@ impl Inner {
             queries,
             frame,
             submitted,
+            in_slot,
         });
         self.since = 0;
     }

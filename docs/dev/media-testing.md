@@ -84,3 +84,65 @@ and an audio output device. The first run may raise a Windows Firewall prompt fo
 Cancel is fine, and answering it before the input phase matters, because the prompt would swallow
 the injected input. The host is bound to every LAN address, as in real use: a host bound to
 loopback only can't answer the LAN addresses Chrome offers once it has media permission.
+
+The input phase also reports input latency (`phases.input.latency` in the report): from the browser's
+event in the client to the event in the page on the streamed display, split at the moment the message
+is sent. Client and host are on one PC, so no real network is in it, and the wait for that page to take
+the event (it is busy drawing) is. Messages and events are paired by order, so a kind whose counts
+differ is left out and listed under `unmatched`. Mouse motion is merged before it is sent and is not
+timed. The phase has one click and two keys, too few for a percentile. `--latency-keys 20` presses 20 more
+keys; it is off by default because it starts the later phases about 1.5 s later than in the stored
+baselines. Compare runs only when both had the same number.
+
+### Comparing settings
+
+`run.mjs`, `resources.mjs` (the host's CPU, memory, threads and packets per state), `soak.mjs` (a bad
+network through the real host) and `connects.mjs` (below) take the same list of arms:
+
+```text
+--arms "name=<host args>[|ENV=V ...[|<query>]];name2=..."
+node test/hardware/run.mjs --displays "0,0;2560,0" --arms "new=;old=|WS_G50_PASSES=old" --out ../passes --runs 6
+node test/hardware/resources.mjs --arms "new=;old=|WS_G50_PARK=old" --out ../park --runs 6 --minutes 2
+```
+
+- An arm is a name, host options, environment variables, and text for the client page's address, each
+  part optional: `page=||WS_G50_WATCHDOG=old` changes only the page.
+- `--query Q` adds to the page's address in every arm; where both set the same thing, the arm's counts.
+  With `diag` in it, `run.mjs`, `soak.mjs` and `resources.mjs` also save the page's own log
+  (`*client-diag.log`).
+- `--runs N` repeats the whole list, and `--gap S` pauses between runs. In `run.mjs` and
+  `resources.mjs` each repetition starts one arm further on, so no arm always goes first.
+- With `--arms`, `run.mjs` and `resources.mjs` start themselves again for every run. `--out` gets a
+  folder per run (`<rep>-<arm>/`) and `runs.jsonl`, one line per run with its arm, exit code, problems
+  and figures. An `--out` that already has a `runs.jsonl` is refused.
+
+`resources.mjs --browser` also samples the client's Chrome while it streams: CPU, memory and threads,
+summed over that Chrome's own processes and for each one. The figures are in `summary.json` under
+`browserByState`. That client is headless, so they are not those of a visible window.
+
+### Connecting, many times
+
+`connects.mjs` counts how many connections fail and where, and times the ones that work:
+
+```text
+node test/hardware/connects.mjs --out ../connects --connects 100
+node test/hardware/connects.mjs --summarize ../connects
+```
+
+Each round is a new browser that pairs, streams for a moment, disconnects, and connects again while the
+host still holds its capture ready. Every attempt is a line in `connects.jsonl`, with the times from the
+click to the offer, the ICE connection, the full connection and the first picture. A failure has the stage it
+reached: `host`, `page`, `pairing`, `signaling`, `connection`, `picture` or `stream`.
+
+A failure is a first try that failed. When a connection fails, the page asks for a new one by itself, so the
+viewer may only see a slow start. That attempt still counts as failed (`ok: false`, with `recovered: true`
+and the number of `retries`), its stage is the one the first connection reached, and its times, those of the
+connection that worked, stay out of the summary's. The summary says how many of the failures recovered
+this way, and gives its "under N%" bound only when no first try failed. A stream that worked and then ended, was
+interrupted or was connected again before the harness disconnected it is not a failure: it is reported
+as `dropped`.
+
+With `--arms` the arms
+take turns by block of `--block` rounds, each block on a fresh host. Rounds on one host start at least
+13 s apart because the host allows five pairings a minute, and by default leave the host 17 s to come
+to rest, so 100 rounds take over 40 minutes. `--away 0` leaves the reconnect out.

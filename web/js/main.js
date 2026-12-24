@@ -4,7 +4,7 @@ import { InputCapture } from './input.js';
 import { hidUsage } from './keymap.js';
 import { CursorView } from './cursor.js';
 import { openPopout } from './popout.js';
-import { snapshot, compute, assess, render, Alerts, FrameTimer } from './stats.js';
+import { takeSnapshot, mainVideoReceiver, compute, assess, render, Alerts, FrameTimer } from './stats.js';
 import * as pairing from './pairing.js';
 import * as hosts from './hosts.js';
 import * as settingsStore from './settings.js';
@@ -755,22 +755,20 @@ ui.micToggle.addEventListener('click', () => changeMic(!settings.mic));
 async function measureWindow(ms) {
   const pc = session?.pc;
   if (!pc) throw new Cancelled();
-  const a = snapshot(await pc.getStats(), performance.now());
+  const a = await takeSnapshot(pc);
   tuneWindow = [];
   await new Promise((r) => setTimeout(r, ms));
   const got = tuneWindow;
   tuneWindow = null;
   if (!session?.pc) throw new Cancelled();
-  const b = snapshot(await session.pc.getStats(), performance.now());
+  const b = await takeSnapshot(session.pc);
   const s = compute(a, b);
-  const d = (k) => (b.video?.[k] ?? 0) - (a.video?.[k] ?? 0);
-  const received = d('packetsReceived');
-  const clientLoss = received + s.lostDelta > 0 ? s.lostDelta / (received + s.lostDelta) : null;
+  const clientLoss = s.lossPct == null ? null : s.lossPct / 100;
   const hostLoss = got.map((h) => h.loss).filter((l) => l != null);
   const encode = got.map((h) => h.encodeMs).filter((e) => e > 0);
   const last = got.at(-1);
   return {
-    freezes: d('freezeCount'),
+    freezes: s.freezesDelta,
     keyframeRequests: got.reduce((n, h) => n + (h.keyframeRequests ?? 0), 0),
     loss: Math.max(clientLoss ?? 0, ...hostLoss),
     bweKbps: last?.bweKbps ?? null,
@@ -1044,7 +1042,7 @@ setInterval(async () => {
   // Answers that overlapped could arrive out of order. Kept per connection: one closed while it is
   // asked may never answer.
   if (stallPolling === pc) return;
-  const receiver = pc.getTransceivers().find((t) => t.receiver.track?.kind === 'video')?.receiver;
+  const receiver = mainVideoReceiver(pc);
   if (!receiver) return stallWatchdog.reset();
   stallPolling = pc;
   try {
@@ -1068,7 +1066,7 @@ function startStats() {
   statsTimer = setInterval(async () => {
     const pc = session?.pc;
     if (!pc) return;
-    const snap = snapshot(await pc.getStats(), performance.now());
+    const snap = await takeSnapshot(pc);
     if (prevSnap) showStats(compute(prevSnap, snap), snap.t);
     prevSnap = snap;
   }, 500);

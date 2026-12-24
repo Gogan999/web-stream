@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { clientStats } from '../../js/telemetry.js';
+import { ClientReporter, clientStats } from '../../js/telemetry.js';
 import { assess } from '../../js/stats.js';
 
 test('clientStats maps one interval to the message', () => {
@@ -21,6 +21,44 @@ test('clientStats sends sound as whole numbers in range, and only what is known'
   const m = clientStats(s, false, { intervalMs: 1000.4, concealedMs: 12.5, events: -1, lost: 1e12, bufferMs: NaN, discarded: Infinity });
   assert.deepEqual(m.audio, { intervalMs: 1000, concealedMs: 13, events: 0, lost: 3_600_000 });
   assert.equal('audio' in clientStats(s, false, null), false);
+});
+
+test('the host hears about the main monitor, wherever the second one is listed', async () => {
+  for (const secondFps of [0, 30]) {
+    for (const mainFirst of [true, false]) {
+      let seconds = 0;
+      const video = (track, fps) => [track, { type: 'inbound-rtp', kind: 'video', trackIdentifier: track, framesDecoded: 100 + seconds * fps, framesDropped: 0 }];
+      const pc = {
+        getTransceivers: () => [['audio', 'sound'], ['video', 'main'], ['video', 'second']].map(([kind, id]) => ({ receiver: { track: { kind, id } } })),
+        getStats: async () => {
+          const both = [video('main', 60), video('second', secondFps)];
+          return new Map(mainFirst ? both : both.reverse());
+        },
+      };
+      const sent = [];
+      const reporter = new ClientReporter({ getPc: () => pc, send: (m) => sent.push(m), isHidden: () => false });
+      await reporter.tick();
+      seconds = 1;
+      await reporter.tick();
+      assert.equal(sent.length, 1);
+      // The two ticks are almost no time apart, so the rate says only whose frames were counted.
+      const { framesDecoded } = reporter.prev.video;
+      assert.equal(framesDecoded, 160, `main first: ${mainFirst}, second at ${secondFps}`);
+      assert.ok(sent[0].fps > 0);
+    }
+  }
+});
+
+test('the host hears nothing rather than the second monitor\'s figures', async () => {
+  const pc = {
+    getTransceivers: () => [['main', '1'], ['second', '2']].map(([id, mid]) => ({ mid, receiver: { track: { kind: 'video', id } } })),
+    getStats: async () => new Map([['v', { type: 'inbound-rtp', kind: 'video', id: 'v', mid: '2', framesDecoded: 100 }]]),
+  };
+  const sent = [];
+  const reporter = new ClientReporter({ getPc: () => pc, send: (m) => sent.push(m), isHidden: () => false });
+  await reporter.tick();
+  await reporter.tick();
+  assert.deepEqual(sent, []);
 });
 
 test('assess names the limiter and what was done', () => {

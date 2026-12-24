@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  aggregateRuns, clientRates, countDiag, diagPerSecond, formatState, hostArgsFor, parseArgs, parseDiag,
+  aggregateRuns, armFigures, BROWSER_FIGURES, browserSummary, clientRates, countDiag, diagPerSecond, formatBrowser, formatState, hostArgsFor, parseArgs, parseDiag,
   parseDisplays, parseGpuCsv, parseProcCsv, parseThreadCsv, slope, stateSummary, summarizeGpu, summarizeProc,
   threadRates, withThreadRates,
 } from '../hardware/resources.mjs';
@@ -226,4 +226,57 @@ test('a state summary, and the per-state figures across runs', () => {
   ]);
   assert.deepEqual(agg.static.cpuPctMean, { runs: [1, 5, 3], median: 3 });
   assert.deepEqual(agg.noclient.wireKbps, { runs: [null], median: null });
+});
+
+test('--arms: what each run gets, and what stays with the call', () => {
+  const o = parseArgs(['--out', 'x', '--runs=6', '--arms', 'new=;old=--fps 30|WS_G50_PARK=old|a=1', '--gap', '5', '--browser', '--minutes', '2', '--host-arg=--split', '--query', 'diag']);
+  assert.deepEqual(o.runArgs, ['--browser', '--minutes', '2', '--host-arg=--split', '--query', 'diag']);
+  assert.deepEqual(o.armList.map((a) => a.name), ['new', 'old']);
+  assert.deepEqual([o.runs, o.gap, o.browser, o.query], [6, 5, true, 'diag']);
+  assert.throws(() => parseArgs(['--out', 'x', '--gap', '5']), /goes with --arms/);
+  assert.throws(() => parseArgs(['--out', 'x', '--arms', 'nonsense']), /--arms/);
+  assert.equal(parseArgs(['--out', 'x']).armList, undefined);
+});
+
+// Two processes of a client browser, a second apart; the sample at 1000 is before the window.
+const browserRows = [1000, 2000, 3000].flatMap((t) => [
+  { t, pid: 7, cpuPct: t === 1000 ? 90 : 10, privateBytes: 100 * MB, workingSet: 200 * MB, threads: 30, handles: 1, ioBytesPerSec: 0 },
+  { t, pid: 8, cpuPct: t === 1000 ? 90 : t / 1000, privateBytes: 50 * MB, workingSet: 80 * MB, threads: 10, handles: 1, ioBytesPerSec: 0 },
+]);
+
+test('the client browser: summed over its processes, and each one by its role', () => {
+  const s = browserSummary(browserRows, 1000, 3000, { processes: [{ pid: 7, role: 'browser' }, { pid: 8, role: 'GPU' }], appeared: 1, vanished: 0 });
+  assert.equal(s.browserCpuPctMean, 12.5);
+  assert.equal(s.browserCpuPctP95, 13);
+  assert.equal(s.browserPrivateMBMean, 150);
+  assert.equal(s.browserWorkingSetMBMean, 280);
+  assert.equal(s.browserThreadsMean, 40);
+  assert.deepEqual([s.browser.samples, s.browser.appeared, s.browser.vanished], [2, 1, 0]);
+  assert.deepEqual(Object.values(s.browser.processes).map((p) => [p.role, p.cpuPct.mean]), [['browser', 10], ['GPU', 2.5]]);
+  assert.ok(BROWSER_FIGURES.every((k) => k in s)); // a figure renamed on one side only would read null for ever
+  assert.match(formatBrowser('r1 static', s), /browser cpu 12.5% \(p95 13%\) {2}private 150 MB/);
+  // Nothing sampled.
+  const none = browserSummary([], 0, 1);
+  assert.equal(none.browser.samples, 0);
+  assert.equal(none.browserCpuPctMean, null);
+});
+
+test('the browser figures across runs, beside states without them', () => {
+  const s = browserSummary(browserRows, 1000, 3000);
+  const agg = aggregateRuns([{ states: { static: s, parked: {} } }, { states: { static: { ...s, browserCpuPctMean: 20.5 } } }], BROWSER_FIGURES);
+  assert.deepEqual(agg.static.browserCpuPctMean.runs, [12.5, 20.5]);
+  assert.equal(agg.parked.browserCpuPctMean.median, null);
+  assert.equal(agg.static.cpuPctMean, undefined);
+});
+
+test('the line of an arm: its problems and the flat figures of each state', () => {
+  const browser = browserSummary(browserRows, 1000, 3000);
+  const r = armFigures({ runs: [{ problems: ['p'], states: { noclient: { cpuPctMean: 1, processes: {} }, static: { cpuPctMean: 2, ...browser } } }] });
+  assert.deepEqual(r.problems, ['p']);
+  assert.equal(r.states.noclient.cpuPctMean, 1);
+  assert.equal(r.states.noclient.wireKbps, null);
+  assert.ok(!('browserCpuPctMean' in r.states.noclient) && !('processes' in r.states.noclient));
+  assert.equal(r.states.static.browserCpuPctMean, 12.5);
+  // A run that failed before any state.
+  assert.deepEqual(armFigures({ runs: [{ problems: ['run aborted'], states: {} }] }), { problems: ['run aborted'], states: {} });
 });

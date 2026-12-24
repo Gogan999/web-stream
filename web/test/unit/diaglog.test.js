@@ -237,6 +237,32 @@ test('GPU passes: the work, and the queue against the quickest start nearby', ()
   }
 });
 
+// With in_slot=true the stamps are from the convert, and the frame can be held for long after it.
+test('GPU passes: a picture drawn into the slot and held before the encoder', () => {
+  const frame = (t, idx, heldMs, submitUs, eventMs) => `${t} 1.000 frame idx=${idx} repeat=false held_ms=${heldMs} pre_ms=0.00 slot_ms=0.10 submit_ms=0.30 event_ms=${eventMs} bits_ms=0.40 submit_at_us=${submitUs} completed_at_us=${submitUs + eventMs * 1000}`;
+  const gpu = (t, idx, cpuUs, gpuUs) => `${t} 1.000 gpu_time idx=${idx} work_us=500.0 wait_us=0.0 copy_us=0.0 blt_us=500.0 slot_us=0.0 slot_gpu_us=${gpuUs}.0 slot_cpu_us=${cpuUs} in_slot=true`;
+  const g = gpuTimes(parseLog([
+    frame(2060, 10, 60, 1060200, 5), // captured 0.2 ms before the convert, held 60 ms
+    gpu(2070, 10, 1000000, 71000500), // the Blt starts at once and takes 0.5 ms
+    frame(2100, 20, 0.2, 1100400, 12), // not held
+    gpu(2120, 20, 1100000, 71104500), // the Blt starts 4 ms late, so the encoder waits for it
+    frame(2205, 30, 0.2, 1205000, 1), // another pipeline's frame 30, captured after the convert
+    frame(2212, 30, 12, 1212200, 5),
+    gpu(2220, 30, 1200000, 71200500),
+  ].join('\n')), 2000, 3000);
+  assert.deepEqual([g.n, g.unmatched], [3, 0]);
+  assert.deepEqual([g.totalMs.p50, g.totalMs.max], [17.8, 65.8]);
+  assert.deepEqual([g.queueMs.p50, g.queueMs.max], [0, 4]);
+  // From going into the encoder (submit_ms and event_ms), or from the end of the late Blt: at
+  // 1104.5 ms, and the frame is done at 1112.4.
+  assert.deepEqual([g.encodeMs.n, g.encodeMs.p50, g.encodeMs.max], [3, 5.3, 7.9]);
+
+  // Between frames that were copied into the slot, its own Blt is not a wait.
+  const copied = (t, idx, cpuUs) => gpu(t, idx, cpuUs, cpuUs + 70e6).replace('true', 'false');
+  const mixed = gpuTimes(parseLog([copied(2000, 1, 1000000), gpu(2010, 2, 1100000, 71100500), copied(2020, 3, 1200000)].join('\n')), 2000, 3000);
+  assert.deepEqual([mixed.queueMs.n, mixed.queueMs.max], [3, 0]);
+});
+
 test('cursor latency: a drawn position against the last send of it', () => {
   const host = parseLog([
     '2000 1.000 cursor_send x=5 y=6 why=poll since_poll_ms=0.50',

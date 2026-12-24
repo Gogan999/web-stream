@@ -1,6 +1,6 @@
 // Tells the host how this browser is coping, once a second.
 
-import { snapshot, compute, audioDelta } from './stats.js';
+import { takeSnapshot, compute, audioDelta } from './stats.js';
 
 export const INTERVAL_MS = 1000;
 // Most an audio figure says: an hour in ms, for a phone that slept.
@@ -53,7 +53,7 @@ export class ClientReporter {
     const pc = this.getPc();
     if (!pc) return;
     try {
-      const snap = snapshot(await pc.getStats(), performance.now());
+      const snap = await takeSnapshot(pc);
       const prev = this.prev;
       this.prev = snap;
       if (!prev || !snap.video) return;

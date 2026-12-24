@@ -33,12 +33,6 @@ const MAX_EARLY_TIMEOUTS: usize = 256;
 const FILE_LOW: usize = 16 * 1024;
 /// Sent video packets kept for resends: [`TransportConfig::max_resend_age`] of video at 150 Mb/s.
 const RTX_CACHE_PACKETS: usize = 4096;
-/// The estimate covers the ceiling from this share of it on, in percent...
-const COVERED_PCT: u64 = 95;
-/// ...and until it falls below this one, so that small changes do not start the probes again.
-const UNCOVERED_PCT: u64 = 90;
-/// Stats reports, one a second, from connecting until probing may stop. The last of them may stop it.
-const STARTUP_REPORTS: u32 = 4;
 
 /// What happened to a frame handed to [`Session::write_video`].
 #[derive(Debug, PartialEq, Eq)]
@@ -85,67 +79,7 @@ pub struct Session {
     down: bool,
     max_resend_age: Duration,
     max_send_delay: Duration,
-    probing: Probing,
-}
-
-/// How much bandwidth str0m is told we want, which is what it sizes its probes by (nothing else in
-/// 0.24.1 uses it: pacing and keep-alive padding do not).
-///
-/// While the stream sends less than the estimate, str0m probes at twice that figure every 5 s, even
-/// if the estimate is already above it: 100 KB in one go for a bitrate setting of 20 Mb/s. Game audio
-/// sent meanwhile comes late, for an answer nobody needs. Only 0 stops it.
-struct Probing {
-    ceiling: u64,
-    /// Reports taken, up to [`STARTUP_REPORTS`].
-    reports: u32,
-    /// The last one's estimate, once the start-up probes are done.
-    estimate: Option<u64>,
-    held: bool,
-}
-
-impl Probing {
-    fn new(ceiling: u64) -> Self {
-        Self {
-            ceiling,
-            reports: 0,
-            estimate: None,
-            held: false,
-        }
-    }
-
-    fn set_ceiling(&mut self, bps: u64) {
-        // More is wanted, so the estimate has to cover all of it again.
-        self.held &= bps <= self.ceiling;
-        self.ceiling = bps;
-        self.update();
-    }
-
-    /// Takes the estimate of one stats report of a connected session.
-    fn report(&mut self, estimate: Option<u64>) {
-        let Some(estimate) = estimate else { return };
-        self.reports = (self.reports + 1).min(STARTUP_REPORTS);
-        if self.reports == STARTUP_REPORTS {
-            self.estimate = Some(estimate);
-            self.update();
-        }
-    }
-
-    fn update(&mut self) {
-        self.held = self
-            .estimate
-            .is_some_and(|estimate| covers(estimate, self.ceiling, self.held));
-    }
-
-    /// What str0m should be told now, in bits per second.
-    fn desired_bps(&self) -> u64 {
-        if self.held { 0 } else { self.ceiling }
-    }
-}
-
-/// Whether `estimate` is enough for `ceiling`, given whether it was before.
-fn covers(estimate: u64, ceiling: u64, before: bool) -> bool {
-    let share = if before { UNCOVERED_PCT } else { COVERED_PCT };
-    estimate.saturating_mul(100) >= ceiling.saturating_mul(share)
+    max_bitrate_bps: u64,
 }
 
 /// One thing str0m produced, handed to the sink given to [`Session::poll`] as it is produced.
@@ -223,7 +157,7 @@ impl Session {
             down: false,
             max_resend_age: config.max_resend_age,
             max_send_delay: config.max_send_delay,
-            probing: Probing::new(config.max_bitrate_bps),
+            max_bitrate_bps: config.max_bitrate_bps,
             lanes: Default::default(),
         };
         Ok((session, offer.to_sdp_string()))
@@ -251,33 +185,14 @@ impl Session {
                 tx.set_rtx_cache(RTX_CACHE_PACKETS, self.max_resend_age, Some(0.15));
             }
         }
-        self.apply_desired_bitrate();
+        self.set_max_bitrate(self.max_bitrate_bps);
         Ok(())
     }
 
     pub fn set_max_bitrate(&mut self, bps: u64) {
-        self.update_probing(|p| p.set_ceiling(bps));
-    }
-
-    fn update_probing(&mut self, change: impl FnOnce(&mut Probing)) {
-        let was = self.probing.held;
-        change(&mut self.probing);
-        if self.probing.held != was {
-            ws_diag::diag!(
-                "probe_hold",
-                "on={} bwe_bps={:?} ceiling_bps={}",
-                self.probing.held,
-                self.probing.estimate,
-                self.probing.ceiling
-            );
-        }
-        self.apply_desired_bitrate();
-    }
-
-    fn apply_desired_bitrate(&mut self) {
+        self.max_bitrate_bps = bps;
         if self.pending.is_none() {
-            let bps = Bitrate::bps(self.probing.desired_bps());
-            self.rtc.bwe().set_desired_bitrate(bps);
+            self.rtc.bwe().set_desired_bitrate(Bitrate::bps(bps));
         }
     }
 
@@ -643,11 +558,6 @@ impl Session {
             }),
             Event::PeerStats(s) => {
                 let bwe = s.bwe_tx.map(|b| b.as_u64());
-                // This estimate and not the event's, which is an average over 3 s and shows only part of
-                // a sudden drop at first.
-                if self.connected {
-                    self.update_probing(|p| p.report(bwe));
-                }
                 let was = self.redundant_audio();
                 self.redundancy.update(s.egress_loss_fraction);
                 let on = self.redundant_audio();
@@ -792,107 +702,6 @@ mod tests {
             }
             assert_eq!(session.redundant_audio(), takes_red);
         }
-    }
-
-    /// What the host sets for a bitrate setting of 20 Mb/s.
-    const CEILING: u64 = 27_166_666;
-
-    #[test]
-    fn a_covered_ceiling_stays_covered_until_well_below_it() {
-        for (pct, before, covered) in [
-            (94, false, false),
-            (95, false, true),
-            (94, true, true),
-            (90, true, true),
-            (89, true, false),
-            (200, false, true),
-        ] {
-            assert_eq!(covers(pct, 100, before), covered, "{pct}% {before}");
-        }
-        assert!(covers(u64::MAX, CEILING, false));
-        assert!(!covers(0, CEILING, true));
-    }
-
-    /// Past the start-up probes, with the ceiling covered.
-    fn held() -> Probing {
-        let mut p = Probing::new(CEILING);
-        for _ in 0..STARTUP_REPORTS {
-            p.report(Some(CEILING));
-        }
-        assert_eq!(p.desired_bps(), 0);
-        p
-    }
-
-    #[test]
-    fn a_collapsed_estimate_is_probed_again() {
-        let mut p = held();
-        p.report(None);
-        assert_eq!(p.desired_bps(), 0, "no news");
-        p.report(Some(400_000));
-        assert_eq!(p.desired_bps(), CEILING);
-        // Back up, it has to cover the ceiling anew.
-        p.report(Some(CEILING / 100 * 92));
-        assert_eq!(p.desired_bps(), CEILING);
-        p.report(Some(CEILING));
-        assert_eq!(p.desired_bps(), 0);
-    }
-
-    #[test]
-    fn a_raised_ceiling_is_probed_for_at_once() {
-        let mut p = held();
-        p.set_ceiling(CEILING);
-        assert_eq!(p.desired_bps(), 0, "the same again is not a raise");
-        p.set_ceiling(67_000_000);
-        assert_eq!(p.desired_bps(), 67_000_000);
-
-        // The room left below 95% is for estimates that fall, not for ceilings that rise.
-        let mut p = held();
-        let raised = CEILING / 100 * 108;
-        p.set_ceiling(raised);
-        assert_eq!(p.desired_bps(), raised);
-
-        // An estimate that covers the raised ceiling too leaves nothing to find out.
-        let mut p = held();
-        p.report(Some(100_000_000));
-        p.set_ceiling(67_000_000);
-        assert_eq!(p.desired_bps(), 0);
-    }
-
-    #[test]
-    fn probing_stops_only_once_connected_and_started_up() {
-        let now = Instant::now();
-        let candidate = Candidate::host("127.0.0.1:9".parse().unwrap(), "udp").unwrap();
-        let (mut session, _) =
-            Session::offer(&TransportConfig::default(), &[candidate], now).unwrap();
-        session.set_max_bitrate(CEILING);
-        let report = |session: &mut Session| {
-            session.translate(Event::PeerStats(str0m::stats::PeerStats {
-                peer_bytes_rx: 0,
-                peer_bytes_tx: 0,
-                bytes_rx: 0,
-                bytes_tx: 0,
-                timestamp: now,
-                bwe_tx: Some(Bitrate::bps(CEILING)),
-                egress_loss_fraction: None,
-                ingress_loss_fraction: None,
-                rtt: None,
-                selected_candidate_pair: None,
-            }));
-            session.probing.desired_bps()
-        };
-        for _ in 0..10 {
-            assert_eq!(report(&mut session), CEILING, "not connected yet");
-        }
-        session.translate(Event::Connected);
-        for _ in 1..STARTUP_REPORTS {
-            assert_eq!(report(&mut session), CEILING, "start-up probes");
-            // Nor may a ceiling set meanwhile stop them.
-            session.set_max_bitrate(CEILING);
-            assert_eq!(session.probing.desired_bps(), CEILING);
-        }
-        assert_eq!(report(&mut session), 0);
-        session.set_max_bitrate(2 * CEILING);
-        assert_eq!(session.probing.desired_bps(), 2 * CEILING);
     }
 
     #[test]

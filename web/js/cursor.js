@@ -7,6 +7,8 @@ const CSS_KINDS = new Set(['default', 'pointer', 'text', 'wait', 'progress', 'cr
 const MAX_SIDE = 128;
 // Cursor images kept, as many as the host's id table.
 const MAX_IMAGES = 256;
+// Drawn positions are reported at most this often, or they would push the rest out of the diag log.
+const DRAWN_MS = 100;
 
 // The image of a cursorShape message as { width, height, hotX, hotY, rgba }, or null if malformed.
 export function decodeImage(img) {
@@ -60,13 +62,17 @@ function toDataUrl({ width, height, rgba }) {
 }
 
 export class CursorView {
-  // `shift`: () => { x, y } added to the host's positions.
-  constructor({ video, overlay, displaySize, onPlace = null, shift = null }) {
+  // `shift`: () => { x, y } added to the host's positions. `onDrawn` (?diag): told, for some of the
+  // positions, { x, y } as the host sent it and recvToDrawMs, from its message to its drawing.
+  constructor({ video, overlay, displaySize, onPlace = null, shift = null, onDrawn = null }) {
     this.video = video;
     this.overlay = overlay;
     this.displaySize = displaySize;
     this.shift = shift;
     this.onPlace = onPlace;
+    this.onDrawn = onDrawn;
+    this.undrawn = null;
+    this.drawnAt = -Infinity;
     this.images = new Map();
     this.kind = 'default';
     this.id = null;
@@ -93,6 +99,7 @@ export class CursorView {
       if (!Number.isFinite(msg.x) || !Number.isFinite(msg.y)) return true;
       const by = this.shift?.() ?? { x: 0, y: 0 };
       this.pos = { x: msg.x + by.x, y: msg.y + by.y };
+      if (this.onDrawn) this.undrawn = { x: msg.x, y: msg.y, at: performance.now() };
     } else {
       return false;
     }
@@ -119,6 +126,7 @@ export class CursorView {
       { width: this.video.clientWidth, height: this.video.clientHeight }, this.video.videoWidth, this.video.videoHeight);
     const o = this.overlay;
     if (!box) {
+      this.undrawn = null; // drawn later, it would count the time it could not be shown
       o.hidden = true;
       return;
     }
@@ -131,6 +139,16 @@ export class CursorView {
     o.style.transform = `translate(${left}px, ${top}px)`;
     o.hidden = false;
     this.onPlace?.(left + image.hotX * box.width / image.width, top + image.hotY * box.height / image.height);
+    if (this.undrawn) this.reportDrawn();
+  }
+
+  reportDrawn() {
+    const { x, y, at } = this.undrawn;
+    this.undrawn = null;
+    const now = performance.now();
+    if (now - this.drawnAt < DRAWN_MS) return;
+    this.drawnAt = now;
+    this.onDrawn({ x, y, recvToDrawMs: +(now - at).toFixed(1) });
   }
 
   stop() {

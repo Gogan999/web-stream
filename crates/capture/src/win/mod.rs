@@ -5,6 +5,7 @@ mod display;
 mod duplication;
 mod encode;
 pub(crate) mod experiment;
+mod gputime;
 mod mf;
 mod mode;
 mod nvenc;
@@ -304,6 +305,9 @@ fn win_err(what: &'static str) -> impl Fn(windows::core::Error) -> CaptureError 
 pub(crate) struct Gpu {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
+    /// Times the GPU passes of some frames; only the capture pipeline sets it, and only while
+    /// diagnostics are on.
+    pub timer: Option<gputime::GpuTimer>,
 }
 
 impl Gpu {
@@ -340,7 +344,11 @@ impl Gpu {
                 Err(e) => tracing::info!("GPU thread priority 7 refused: {e}"),
             });
         }
-        Ok(Self { device, context })
+        Ok(Self {
+            device,
+            context,
+            timer: None,
+        })
     }
 }
 

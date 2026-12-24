@@ -34,7 +34,9 @@ connect, reproduce, then Settings > Save diag log.
 
 | kind | what it says |
 |---|---|
-| `dxgi` | Desktop Duplication delivered an image: gap since the last, `acc` updates folded into it (>1 means DWM produced frames we missed), convert time |
+| `dxgi` | Desktop Duplication delivered an image: gap since the last, `acc` updates folded into it (>1 means DWM produced frames we missed), `convert_ms` the time to issue the convert, `present_ms` from DWM presenting it (the frame info's `LastPresentTime`) to `AcquireNextFrame` handing it over, on the same performance counter. An image that came while the capture thread was busy or asleep waits in there too, so compare it with the display's refresh interval. The first image after an open or a switch can have been up for a long time; -1 = no time |
+| `gpu_time` | What the GPU did for one frame, by its own timestamps; about one encoded frame in 10, written a frame or more later (Windows only). `idx` as in `frame`, `copy_us` the desktop copy, `blt_us` the convert (`VideoProcessorBlt`), `slot_us` the copy into the encoder's slot, `work_us` the three together, `wait_us` between the end of the convert and the start of the slot copy (the frame held, or the GPU busy with something else), `slot_gpu_us` when the slot copy started on the GPU's clock, `slot_cpu_us` when it was handed over on the host's (as `submit_at_us` in `frame`). The two clocks have no common zero: only how their difference changes between frames says something. `disjoint=true` = the GPU's clock changed on the way, no times; `error=` a failed read; `unavailable=` no such queries on this GPU. A pass that another program's work interrupts counts that work too, and the encoder's engine is not in here |
+| `cursor_send` | A pointer position went to the browser (relative mouse mode): `x` `y` as sent, `since_poll_ms` from the poll that saw it to the data channel taking it, `why` it was sent: `poll` (the pointer moved), or `target` (the display, channel or mouse mode changed) and `retry` (the channel had refused a message), where the reading can be old. The wait for the poll itself, up to 8 ms, is not in it |
 | `frame` | One encode, logged as it comes out of the encoder: `idr`, `why` (requested by the transport or the start/a hand-off drop), `intra`/`repair` after invalidation, `repeat` (idle re-encode), size, `held_ms` capture to into the encoder, `enc_ms` into the encoder to out (including any wait behind the frame before it), `out` (`sent`, `full` = the hand-off channel to the transport was full) |
 | `idle_repeat` | An unchanged image was encoded again: `n` repeats in a row, `interval_ms` the backed-off gap it waited for (100 ms doubling to 1000 ms, each gap after the first kept under 0.8 of Chrome's freeze threshold `max(3 x avg_ms, avg_ms + 150)`; a new image, keyframe or repair request, loss, or a bitrate cut of 15% or more starts it over), `gap_ms` since the last encode, `avg_ms` the mean of the last 30 encode gaps the cap was computed over (-1 before the first). Any other pending bitrate change on a still desktop goes in with the next repeat, up to 1 s later |
 | `pacer_modes` | The capture pipeline started: `hold` how a held frame is released (`fresh` default, `ready`, `old` via `WS_G50_PACER`), `idle_backoff` (`false` via `WS_G50_IDLE=old`), `fps` target |
@@ -65,8 +67,27 @@ connect, reproduce, then Settings > Save diag log.
 frames, drops, keyframes decoded, freezes, NACK/PLI counts, loss), `decoder`
 (on change; a switch to a software decoder is a clue), `frame_gap` (no new
 frame shown for over 50 ms), `pair` (RTT), `host_stats` (the host's
-once-a-second `videoStats`).
+once-a-second `videoStats`), `cursor_draw` (relative mouse mode: a pointer position,
+`x` `y` as the host sent it, was put on the page; `recvToDrawMs` from its message to
+then; at most one every 100 ms, and the screen shows it with that frame).
 
 Line the two up by wall-clock time; the machines' clocks may differ by a
 little, so anchor on a keyframe (`frame idr=true` on the host,
 `keyFramesDecoded` going up in the browser).
+
+## Summaries
+
+`web/test/hardware/diaglog.mjs` reads both logs. `hostCounters(parseLog(text), from, to)` counts a
+window of the host's (Unix ms), with these latencies among them (`p50`, `p95`, `p99`, `max`):
+
+- `presentToAcquireMs`: DWM's present to capture having the image.
+- `gpu`: the `gpu_time` lines joined with their frames. `workMs` is what the GPU did,
+  `totalMs` capture to encoded, `notWorkMs` the difference; `queueMs` is how much longer than the
+  quickest frames before and after it the slot copy waited to start (a steady drift between the two
+  clocks is taken out), and `encodeMs` runs from the end of that copy to the encoder's completion
+  event. A wait every frame has is in `encodeMs`, not in `queueMs`.
+- `cursorSendMs`: the host's part of the cursor latency.
+
+`cursorLatency(hostLog, browserLog, from, to)` gives the whole of it, from the host's poll to the
+browser's drawing, with its parts. It matches positions by wall-clock time, to about 1 ms, so run
+both on one PC or sync their clocks first.

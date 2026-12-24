@@ -56,6 +56,8 @@ const ui = {
 const params = new URLSearchParams(location.search);
 const signalUrl = defaultSignalUrl();
 const diag = diagEnabled(params, settingsStore.pageStorage()) ? new DiagLog() : null;
+// Told what the pointer overlays draw, when the diag log is on.
+const onDrawn = diag && ((d) => diag.add('cursor_draw', d));
 if (diag) {
   ui.diagSave.hidden = false;
   ui.diagSave.addEventListener('click', () => diag.save());
@@ -323,7 +325,7 @@ async function connect(next = target) {
   input.start();
   cursor = new CursorView({
     video: ui.video, overlay: ui.cursor, displaySize: () => host?.displays.find((d) => d.id === host.active) ?? null,
-    onPlace: (x, y) => zoom.follow(x, y),
+    onPlace: (x, y) => zoom.follow(x, y), onDrawn,
   });
   cursor.setMode(ui.mouseMode.value);
   makeCursor2(ui.video2, ui.cursor2);
@@ -850,7 +852,7 @@ ui.resetSettings.addEventListener('click', () => {
 function makeCursor2(video, overlay) {
   cursor2?.stop();
   cursor2 = new CursorView({
-    video, overlay, displaySize: () => displayById(host?.second),
+    video, overlay, displaySize: () => displayById(host?.second), onDrawn,
     shift: () => {
       const main = displayById(host?.active);
       const other = displayById(host?.second);

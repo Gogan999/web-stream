@@ -101,8 +101,15 @@ impl Converter {
         }
         let input = self.input.as_ref().expect("input just created");
 
+        let timer = gpu.timer.as_ref();
+        if let Some(t) = timer {
+            t.convert_start();
+        }
         unsafe {
             gpu.context.CopyResource(&input.copy, frame);
+            if let Some(t) = timer {
+                t.copied();
+            }
             let stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 pInputSurface: ManuallyDrop::new(Some(input.in_view.clone())),
@@ -115,6 +122,9 @@ impl Converter {
                 0,
                 &streams,
             );
+            if let Some(t) = timer {
+                t.converted();
+            }
             let [mut stream] = streams;
             ManuallyDrop::drop(&mut stream.pInputSurface);
             result.map_err(win_err("VideoProcessorBlt"))

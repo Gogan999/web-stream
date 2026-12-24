@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { counterDelta, cutWindow, hostCounters, num, parseFields, openingOf, parseLine, parseLog, parseStruct, restartIdrs, sizeSteps } from '../hardware/diaglog.mjs';
+import { counterDelta, cursorLatency, cutWindow, gpuTimes, hostCounters, num, parseFields, openingOf, parseLine, parseLog, parseStruct, restartIdrs, sizeSteps } from '../hardware/diaglog.mjs';
 
 // A few seconds of a host's WS_DIAG log, in the formats crates/ writes. The window under test is
 // [2000, 4000): the lines at 1000 and 4000 are outside it.
@@ -186,4 +186,74 @@ test('capture breaks are counted inside the window only', () => {
   const c = hostCounters(parseLog(log), 2000, 4000);
   assert.equal(c.dxgiLost, 2);
   assert.equal(c.captureErrors, 1);
+});
+
+test('present to acquire and the cursor send, without images that carry no time or old readings', () => {
+  const c = hostCounters(parseLog([
+    '1000 1.000 dxgi gap_ms=6.40 acc=1 convert_ms=0.15 present_ms=90.00', // before the window
+    '2000 2.000 dxgi gap_ms=6.40 acc=1 convert_ms=0.15 present_ms=0.40',
+    '2010 2.010 dxgi gap_ms=6.40 acc=1 convert_ms=0.15 present_ms=5.20',
+    '2020 2.020 dxgi gap_ms=6.40 acc=1 convert_ms=0.15 present_ms=-1.00',
+    '2030 2.030 dxgi gap_ms=6.40 acc=1 convert_ms=0.15', // a log from before the field
+    '2040 2.040 cursor_send x=1 y=2 why=poll since_poll_ms=0.12',
+    '2050 2.050 cursor_send x=1 y=2 why=target since_poll_ms=812.00',
+  ].join('\n')), 2000, 3000);
+  assert.deepEqual(c.presentToAcquireMs, { n: 2, p50: 0.4, p95: 5.2, p99: 5.2, max: 5.2 });
+  assert.deepEqual(c.cursorSendMs, { n: 1, p50: 0.12, p95: 0.12, p99: 0.12, max: 0.12 });
+  assert.equal(c.gpu.n, 0);
+  assert.equal(c.gpu.workMs.p50, null);
+});
+
+test('GPU passes: the work, and the queue against the quickest start nearby', () => {
+  const frame = (t, idx, submitUs) => `${t} 1.000 frame idx=${idx} repeat=false held_ms=0.20 pre_ms=0.00 slot_ms=0.10 submit_ms=0.30 event_ms=5.00 bits_ms=0.40 submit_at_us=${submitUs} completed_at_us=${submitUs + 5000}`;
+  const gpu = (t, idx, cpuUs, gpuUs) => `${t} 1.000 gpu_time idx=${idx} work_us=700.0 wait_us=50.0 copy_us=100.0 blt_us=500.0 slot_us=100.0 slot_gpu_us=${gpuUs}.0 slot_cpu_us=${cpuUs}`;
+  const entries = parseLog([
+    frame(2000, 10, 900000), // another pipeline's frame 10
+    frame(2100, 10, 1000200),
+    gpu(2110, 10, 1000000, 71000000), // starts 70 s apart on the two clocks: the quickest
+    frame(2200, 20, 1100200),
+    gpu(2210, 20, 1100000, 71102500), // 2.5 ms more
+    gpu(2310, 30, 1200000, 71200000), // its frame line was lost
+    '2320 1.000 gpu_time idx=40 disjoint=true',
+    '2330 1.000 gpu_time unavailable=CreateQuery timestamp: no',
+  ].join('\n'));
+  const g = gpuTimes(entries, 2000, 3000);
+  assert.deepEqual([g.n, g.unmatched, g.disjoint], [3, 1, 1]);
+  assert.equal(g.workMs.p50, 0.7);
+  assert.equal(g.waitMs.p50, 0.05);
+  assert.deepEqual(g.totalMs, { n: 2, p50: 6, p95: 6, p99: 6, max: 6 });
+  assert.equal(g.notWorkMs.p50, 5.3);
+  assert.deepEqual([g.queueMs.p50, g.queueMs.max], [0, 2.5]);
+  // The completion event is 5.2 ms after the hand-over: 0.1 of slot copy, and 2.5 of queue once.
+  assert.deepEqual([g.encodeMs.p50, g.encodeMs.max], [2.6, 5.1]);
+  // A sample of another GPU, whose clock is far off, is not measured against these.
+  const other = gpuTimes(entries.concat(parseLog(gpu(2400, 50, 1300000, 5000000))), 2000, 3000);
+  assert.equal(other.queueMs.max, 2.5);
+  // Clocks 50 ppm apart, either way: a sample a second, and only the sixth waits (2 ms).
+  for (const ppm of [50, -50]) {
+    const lines = Array.from({ length: 11 }, (_, i) => gpu(2000 + i, i, i * 1e6, 70e6 + i * (1e6 + ppm) + (i === 5 ? 2000 : 0)));
+    const { queueMs } = gpuTimes(parseLog(lines.join('\n')), 2000, 3000);
+    assert.deepEqual([queueMs.n, queueMs.p50, queueMs.max], [11, 0, 2]);
+  }
+});
+
+test('cursor latency: a drawn position against the last send of it', () => {
+  const host = parseLog([
+    '2000 1.000 cursor_send x=5 y=6 why=poll since_poll_ms=0.50',
+    '2500 1.000 cursor_send x=7 y=8 why=poll since_poll_ms=0.10',
+    '2600 1.000 cursor_send x=5 y=6 why=poll since_poll_ms=0.20', // back at the first place
+    '2700 1.000 cursor_send x=9 y=9 why=target since_poll_ms=700.00',
+  ].join('\n'));
+  const browser = parseLog([
+    '2012 100.0 cursor_draw {"x":5,"y":6,"recvToDrawMs":4}',
+    '2609 700.0 cursor_draw {"x":5,"y":6,"recvToDrawMs":6}',
+    '2710 800.0 cursor_draw {"x":9,"y":9,"recvToDrawMs":6}', // an old reading, sent again
+    '2720 800.0 cursor_draw {"x":1,"y":1,"recvToDrawMs":6}', // never sent
+    '2730 800.0 cursor_draw {"x":1,"y"',
+    '4000 900.0 cursor_draw {"x":5,"y":6,"recvToDrawMs":4}', // outside
+  ].join('\n'));
+  const c = cursorLatency(host, browser, 2000, 3000);
+  assert.deepEqual([c.n, c.unmatched], [2, 2]);
+  assert.deepEqual([c.totalMs.p50, c.totalMs.max], [9.2, 12.5]);
+  assert.deepEqual([c.hostMs.p50, c.networkMs.p50, c.drawMs.p50], [0.2, 3, 4]);
 });

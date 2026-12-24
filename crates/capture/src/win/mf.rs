@@ -31,6 +31,7 @@ use super::Gpu;
 use super::encode::{
     EncodeTiming, Encoded, FAILED_SLOT, FRAME_TIMEOUT, Finished, SLOTS, nv12_texture, source_qp,
 };
+use super::gputime::GpuTimer;
 use crate::bitstream;
 use crate::caps::CodecSupport;
 use crate::{CaptureError, Result};
@@ -683,6 +684,7 @@ pub(crate) struct MfEncoder<M: Send + 'static> {
     settings: Settings,
     fixed_qp: bool,
     kbps: u32,
+    timer: Option<GpuTimer>,
     slots: Vec<Slot>,
     /// Slots ready for a frame.
     free: Vec<usize>,
@@ -749,6 +751,7 @@ impl<M: Send + 'static> MfEncoder<M> {
             input,
             kbps: settings.kbps,
             fixed_qp,
+            timer: gpu.timer.clone(),
             slots: Vec::new(),
             free: (0..SLOTS).rev().collect(),
             returned,
@@ -887,10 +890,16 @@ impl<M: Send + 'static> MfEncoder<M> {
         kbps: Option<u32>,
     ) -> Result<()> {
         let slot = &self.slots[index];
-        unsafe {
-            context.CopyResource(&slot.texture, src);
-            context.Flush();
+        if let Some(t) = &self.timer {
+            t.slot_start();
         }
+        // SAFETY: two textures of the context's own device, of the same size and format.
+        unsafe { context.CopyResource(&slot.texture, src) };
+        if let Some(t) = &self.timer {
+            t.slot_end();
+        }
+        // SAFETY: a call on a live context, with nothing passed.
+        unsafe { context.Flush() };
         if let Some(kbps) = kbps.filter(|k| *k != self.kbps) {
             if self.set_rate(kbps) {
                 self.kbps = kbps;

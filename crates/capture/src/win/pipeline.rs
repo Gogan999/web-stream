@@ -19,6 +19,7 @@ use super::convert::Converter;
 use super::display::{self, Output};
 use super::duplication::{Acquired, Duplicator};
 use super::encode::Encoder;
+use super::gputime::GpuTimer;
 use super::nvenc::DPB_FRAMES;
 use super::{Gpu, init_process};
 use crate::caps::EncoderBackend;
@@ -111,7 +112,8 @@ impl Encode {
         reports: &std_mpsc::Sender<Report>,
         steps: &mut OpenSteps,
     ) -> Result<Self> {
-        let gpu = Gpu::new(&output.adapter)?;
+        let mut gpu = Gpu::new(&output.adapter)?;
+        gpu.timer = GpuTimer::new(&gpu);
         steps.step("device", "");
         let converter = Converter::new(&gpu, config.width, config.height, config.fps)?;
         steps.step("converter", "");
@@ -334,7 +336,11 @@ impl Session {
             }
         };
         match dup.acquire(wait_ms)? {
-            Acquired::Frame(texture, accumulated) => {
+            Acquired::Frame {
+                texture,
+                accumulated,
+                present_ms,
+            } => {
                 let captured = Instant::now();
                 let result = self.enc.converter.convert(&self.enc.gpu, &texture);
                 dup.release();
@@ -342,9 +348,10 @@ impl Session {
                     let gap = self.last_dxgi.map(|t| captured - t);
                     diag!(
                         "dxgi",
-                        "gap_ms={:.2} acc={accumulated} convert_ms={:.2}",
+                        "gap_ms={:.2} acc={accumulated} convert_ms={:.2} present_ms={:.2}",
                         gap.map_or(-1.0, |g| g.as_secs_f64() * 1000.0),
-                        captured.elapsed().as_secs_f64() * 1000.0
+                        captured.elapsed().as_secs_f64() * 1000.0,
+                        present_ms.unwrap_or(-1.0)
                     );
                 }
                 self.last_dxgi = Some(captured);
@@ -607,6 +614,9 @@ impl Session {
             held: start.saturating_duration_since(job.captured),
             kbps: kbps.unwrap_or(self.config.bitrate_kbps),
         };
+        if let Some(t) = &self.enc.gpu.timer {
+            t.next_frame(self.frame_index);
+        }
         self.enc.encoder.submit(
             self.enc.converter.output(),
             self.frame_index,
@@ -615,6 +625,10 @@ impl Session {
             kbps,
             meta,
         )?;
+        // Once the frame is on its way, so looking never holds it up.
+        if let Some(t) = &self.enc.gpu.timer {
+            t.read_back();
+        }
         if let Some(kbps) = kbps {
             let actual = self.enc.encoder.bitrate_kbps();
             if actual != kbps {

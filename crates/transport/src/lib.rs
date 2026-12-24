@@ -8,6 +8,7 @@
 //! its encoder from the same figure ([`start_bps`]), so both sides follow the switch.
 
 mod net;
+mod probe;
 mod redundancy;
 mod remote;
 mod session;

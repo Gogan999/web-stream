@@ -8,6 +8,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC}
 use ws_proto::VideoConfig;
 
 use super::Gpu;
+use super::convert::passes_old;
 use super::mf::MfEncoder;
 use super::nvenc::{D3d, NvEncoder};
 use crate::caps::EncoderBackend;
@@ -80,7 +81,22 @@ impl<M: Send + 'static> Encoder<M> {
         }
     }
 
-    /// Queues `src` for encoding and returns; the frame comes out on the output thread with `meta`.
+    /// The encoder's own input texture to draw the next picture into, which saves
+    /// [`Self::submit`] its copy (see [`super::convert`]). `None` when there is none to draw into
+    /// now: the picture goes into the converter's own texture instead.
+    ///
+    /// Only NVENC offers one. Media Foundation encoders differ by vendor in when they are done with
+    /// an input sample, and encoding one a second time for an idle repeat is untested, so those
+    /// keep the copy.
+    pub(crate) fn input(&mut self) -> Result<Option<&ID3D11Texture2D>> {
+        match self {
+            Encoder::Nvenc(e) if !passes_old() => e.input(),
+            _ => Ok(None),
+        }
+    }
+
+    /// Queues the picture last drawn into [`Self::input`], or `src` if that gave none, for encoding
+    /// and returns; the frame comes out on the output thread with `meta`.
     pub(crate) fn submit(
         &mut self,
         src: &ID3D11Texture2D,

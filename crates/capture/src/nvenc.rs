@@ -194,7 +194,8 @@ pub(crate) const FAILED_SLOT: usize = usize::MAX;
 /// An input buffer registered with the encoder, and the bitstream buffer its frame comes out
 /// through.
 struct Slot<B> {
-    /// NV12 at the stream size: a copy of the converter's output.
+    /// NV12 at the stream size: a copy of the converter's output, or drawn by the converter itself
+    /// ([`NvEncoder::input`]).
     texture: B,
     registered: nv::NV_ENC_REGISTERED_PTR,
     bitstream: nv::NV_ENC_OUTPUT_PTR,
@@ -202,6 +203,20 @@ struct Slot<B> {
     event: *mut c_void,
     /// Mapped for a frame in the encoder; unmapped once the slot is back.
     mapped: nv::NV_ENC_INPUT_PTR,
+}
+
+/// Where the newest picture is, when the caller draws pictures straight into the slots
+/// ([`NvEncoder::input`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Drawn {
+    /// Not in a slot: submitting copies the caller's own texture into one.
+    Elsewhere,
+    /// In this slot, or about to be drawn there. It is out on loan: not free, and not in the
+    /// encoder.
+    Lent(usize),
+    /// In this slot, which has been submitted since: in the encoder, or free again. The encoder
+    /// only reads it, so the picture is still there to submit again (an idle repeat).
+    Submitted(usize),
 }
 
 /// A frame in the encoder, for the output thread.
@@ -250,6 +265,7 @@ pub(crate) struct NvEncoder<D: Device, M: Send + 'static> {
     slots: Vec<Slot<D::Buffer>>,
     /// Slots ready for a frame.
     free: Vec<usize>,
+    drawn: Drawn,
     /// Slots the output thread is done with.
     returned: std_mpsc::Receiver<usize>,
     returned_tx: std_mpsc::Sender<usize>,
@@ -313,6 +329,7 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
             async_mode: false,
             slots: Vec::new(),
             free: Vec::new(),
+            drawn: Drawn::Elsewhere,
             returned,
             returned_tx,
             pending: None,
@@ -645,6 +662,10 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
             ) = previous;
             return Err(e);
         }
+        // The new textures are blank, so no slot holds the newest picture any more.
+        if let Drawn::Lent(index) = std::mem::replace(&mut self.drawn, Drawn::Elsewhere) {
+            self.free.push(index);
+        }
         for index in 0..self.slots.len() {
             self.slots[index].texture = self.device.buffer(width, height)?;
             self.register(index, width, height)?;
@@ -654,7 +675,9 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
 
     /// Waits until every frame in the encoder has come out.
     pub(crate) fn drain(&mut self) -> Result<()> {
-        while self.free.len() < self.slots.len() {
+        // A slot on loan is not in the encoder, so it never comes back from it.
+        let lent = usize::from(matches!(self.drawn, Drawn::Lent(_)));
+        while self.free.len() + lent < self.slots.len() {
             let slot = self.returned_slot()?;
             self.free.push(slot);
         }
@@ -677,12 +700,7 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
     /// The next slot the output thread gives back.
     fn returned_slot(&mut self) -> Result<usize> {
         match self.returned.recv_timeout(FRAME_TIMEOUT * 2) {
-            Ok(FAILED_SLOT) => {
-                let e = self.failed.lock().unwrap_or_else(|e| e.into_inner()).take();
-                Err(CaptureError::Platform(
-                    e.unwrap_or_else(|| "a frame failed in the encoder".into()),
-                ))
-            }
+            Ok(FAILED_SLOT) => Err(self.failure()),
             Ok(slot) => Ok(slot),
             Err(_) => Err(CaptureError::Platform(
                 "the encoder stopped returning frames".into(),
@@ -690,7 +708,63 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
         }
     }
 
-    /// Queues `src` for encoding and returns; the frame comes out on the output thread with `meta`.
+    /// Why the output thread gave up.
+    fn failure(&self) -> CaptureError {
+        let e = self.failed.lock().unwrap_or_else(|e| e.into_inner()).take();
+        CaptureError::Platform(e.unwrap_or_else(|| "a frame failed in the encoder".into()))
+    }
+
+    /// The slot texture to draw the next picture into, which [`Self::submit`] then encodes where it
+    /// is instead of copying it in. The same slot again until it is submitted, so a newer picture
+    /// replaces one that was never encoded. Doesn't wait: with every slot in the encoder this is
+    /// `None`, the caller draws into a texture of its own, and submitting copies that one.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn input(&mut self) -> Result<Option<&D::Buffer>> {
+        while let Ok(slot) = self.returned.try_recv() {
+            if slot == FAILED_SLOT {
+                return Err(self.failure());
+            }
+            self.free.push(slot);
+        }
+        let index = match self.drawn {
+            Drawn::Lent(index) => index,
+            Drawn::Elsewhere | Drawn::Submitted(_) => {
+                let Some(index) = self.free.pop() else {
+                    self.drawn = Drawn::Elsewhere;
+                    return Ok(None);
+                };
+                // The encoder must be done with the texture before anything draws on it.
+                self.unmap(index);
+                self.drawn = Drawn::Lent(index);
+                index
+            }
+        };
+        Ok(Some(&self.slots[index].texture))
+    }
+
+    /// The slot that already holds the newest picture, ready to submit. If the encoder still has it
+    /// (a repeat right behind the frame it repeats), waits for it: a texture can't be mapped twice,
+    /// and the wait is at most what the encoder has queued.
+    fn take_drawn(&mut self) -> Result<Option<usize>> {
+        let index = match self.drawn {
+            Drawn::Elsewhere => return Ok(None),
+            Drawn::Lent(index) => index,
+            Drawn::Submitted(index) => loop {
+                if let Some(at) = self.free.iter().position(|&slot| slot == index) {
+                    self.free.remove(at);
+                    self.unmap(index);
+                    break index;
+                }
+                let slot = self.returned_slot()?;
+                self.free.push(slot);
+            },
+        };
+        self.drawn = Drawn::Submitted(index);
+        Ok(Some(index))
+    }
+
+    /// Queues the newest picture for encoding and returns; the frame comes out on the output thread
+    /// with `meta`. The picture is the one drawn into the last [`Self::input`], or else `src`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit(
         &mut self,
@@ -705,9 +779,14 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
             return Err(CaptureError::Platform(e));
         }
         let before_slot = Instant::now();
-        let index = self.take_slot()?;
+        let drawn = self.take_drawn()?;
+        let index = match drawn {
+            Some(index) => index,
+            None => self.take_slot()?,
+        };
         let slot_taken = Instant::now();
-        let result = self.submit_to(index, src, timestamp, force_idr, intra, kbps);
+        let copy = drawn.is_none().then_some(src);
+        let result = self.submit_to(index, copy, timestamp, force_idr, intra, kbps);
         let Err(e) = result else {
             let slot = &self.slots[index];
             let pending = Pending {
@@ -731,17 +810,20 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
         Err(e)
     }
 
+    /// Encodes the slot `index`, after copying `copy` into it if there is one.
     #[allow(clippy::too_many_arguments)]
     fn submit_to(
         &mut self,
         index: usize,
-        src: &D::Source,
+        copy: Option<&D::Source>,
         timestamp: u64,
         force_idr: bool,
         intra: bool,
         kbps: Option<u32>,
     ) -> Result<()> {
-        self.device.copy(&self.slots[index].texture, src)?;
+        if let Some(src) = copy {
+            self.device.copy(&self.slots[index].texture, src)?;
+        }
         let mut map = nv::NV_ENC_MAP_INPUT_RESOURCE {
             version: nv::NV_ENC_MAP_INPUT_RESOURCE_VER,
             registeredResource: self.slots[index].registered,
@@ -1213,6 +1295,8 @@ mod tests {
     thread_local! {
         static CALLS: RefCell<Vec<Call>> = const { RefCell::new(Vec::new()) };
         static REFUSE_NEXT_RATE: Cell<bool> = const { Cell::new(false) };
+        /// Pictures copied into a slot.
+        static COPIES: Cell<u32> = const { Cell::new(0) };
     }
 
     unsafe extern "C" fn map(
@@ -1267,6 +1351,7 @@ mod tests {
             (ptr::null_mut(), 0)
         }
         fn copy(&self, _: &(), _: &()) -> Result<()> {
+            COPIES.set(COPIES.get() + 1);
             Ok(())
         }
         fn output_thread_init(&self) -> Box<dyn FnOnce() + Send> {
@@ -1278,6 +1363,16 @@ mod tests {
         fn close_event(_: *mut c_void) {}
         fn wait_event(_: *mut c_void, _: Duration) -> bool {
             true
+        }
+    }
+
+    fn slot() -> Slot<()> {
+        Slot {
+            texture: (),
+            registered: ptr::null_mut(),
+            bitstream: ptr::null_mut(),
+            event: ptr::null_mut(),
+            mapped: ptr::null_mut(),
         }
     }
 
@@ -1307,14 +1402,9 @@ mod tests {
             fixed_qp: None,
             can_invalidate: false,
             async_mode: false,
-            slots: vec![Slot {
-                texture: (),
-                registered: ptr::null_mut(),
-                bitstream: ptr::null_mut(),
-                event: ptr::null_mut(),
-                mapped: ptr::null_mut(),
-            }],
+            slots: vec![slot()],
             free: Vec::new(),
+            drawn: Drawn::Elsewhere,
             returned,
             returned_tx,
             pending: None,
@@ -1335,7 +1425,8 @@ mod tests {
     #[test]
     fn a_bitrate_change_with_a_keyframe_sizes_that_keyframe_and_stays() {
         let mut e = encoder(20_000);
-        e.submit_to(0, &(), 0, true, false, Some(5_000)).unwrap();
+        e.submit_to(0, Some(&()), 0, true, false, Some(5_000))
+            .unwrap();
         assert_eq!(CALLS.take(), [rate(5_000, 4), Call::Encode, rate(5_000, 1)]);
         assert_eq!(e.bitrate_kbps(), 5_000);
     }
@@ -1344,9 +1435,95 @@ mod tests {
     fn a_refused_keyframe_budget_does_not_lose_the_bitrate_change() {
         let mut e = encoder(20_000);
         REFUSE_NEXT_RATE.set(true);
-        e.submit_to(0, &(), 0, false, true, Some(5_000)).unwrap();
+        e.submit_to(0, Some(&()), 0, false, true, Some(5_000))
+            .unwrap();
         assert_eq!(CALLS.take(), [rate(5_000, 4), Call::Encode, rate(5_000, 1)]);
         assert_eq!(e.bitrate_kbps(), 5_000);
+    }
+
+    /// [`encoder`] with both slots free, and what it queues for the output thread.
+    fn queueing_encoder() -> (NvEncoder<NoDevice, ()>, std_mpsc::Receiver<Pending<()>>) {
+        let mut e = encoder(20_000);
+        e.slots.push(slot());
+        e.free = vec![1, 0];
+        let (tx, rx) = std_mpsc::channel();
+        e.pending = Some(tx);
+        COPIES.set(0);
+        (e, rx)
+    }
+
+    /// Submits, and returns the slot the frame went in through.
+    fn submit(e: &mut NvEncoder<NoDevice, ()>, queued: &std_mpsc::Receiver<Pending<()>>) -> usize {
+        e.submit(&(), 0, false, false, None, ()).unwrap();
+        queued.try_recv().unwrap().slot
+    }
+
+    #[test]
+    fn a_picture_drawn_into_a_slot_is_encoded_there() {
+        let (mut e, queued) = queueing_encoder();
+        assert!(e.input().unwrap().is_some());
+        // A newer picture before the encode goes over the first one.
+        let lent = e.drawn;
+        assert!(e.input().unwrap().is_some());
+        assert_eq!(e.drawn, lent);
+        let first = submit(&mut e, &queued);
+        assert_eq!(lent, Drawn::Lent(first));
+        // The next picture goes into the other slot while the encoder reads this one.
+        assert!(e.input().unwrap().is_some());
+        assert_ne!(submit(&mut e, &queued), first);
+        assert_eq!(COPIES.get(), 0);
+    }
+
+    #[test]
+    fn a_repeat_encodes_the_slot_that_still_holds_the_picture() {
+        let (mut e, queued) = queueing_encoder();
+        assert!(e.input().unwrap().is_some());
+        let first = submit(&mut e, &queued);
+        // The output thread is done with it, now or while the repeat waits.
+        e.returned_tx.send(first).unwrap();
+        assert_eq!(submit(&mut e, &queued), first);
+        assert_eq!(COPIES.get(), 0);
+        assert_eq!(e.free.len(), 1);
+    }
+
+    #[test]
+    fn with_every_slot_in_the_encoder_the_picture_is_copied_in() {
+        let (mut e, queued) = queueing_encoder();
+        assert!(e.input().unwrap().is_some());
+        let first = submit(&mut e, &queued);
+        assert!(e.input().unwrap().is_some());
+        submit(&mut e, &queued);
+        assert!(e.input().unwrap().is_none());
+        e.returned_tx.send(first).unwrap();
+        assert_eq!(submit(&mut e, &queued), first);
+        assert_eq!(COPIES.get(), 1);
+        // And so is a repeat of it, wherever slots have gone since.
+        e.returned_tx.send(first).unwrap();
+        submit(&mut e, &queued);
+        assert_eq!(COPIES.get(), 2);
+    }
+
+    #[test]
+    fn draining_does_not_wait_for_a_slot_on_loan() {
+        let (mut e, queued) = queueing_encoder();
+        assert!(e.input().unwrap().is_some());
+        let first = submit(&mut e, &queued);
+        assert!(e.input().unwrap().is_some());
+        let lent = e.drawn;
+        e.returned_tx.send(first).unwrap();
+        e.drain().unwrap();
+        assert_eq!(e.free, [first]);
+        // The picture on loan survives the drain and is the next one encoded.
+        assert_eq!(lent, Drawn::Lent(submit(&mut e, &queued)));
+    }
+
+    #[test]
+    fn a_failed_frame_is_reported_when_drawing_the_next() {
+        let (mut e, _queued) = queueing_encoder();
+        *e.failed.lock().unwrap() = Some("the GPU hung".into());
+        e.returned_tx.send(FAILED_SLOT).unwrap();
+        let error = e.input().unwrap_err();
+        assert_eq!(error.to_string(), "the GPU hung");
     }
 
     #[test]

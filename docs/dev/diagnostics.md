@@ -34,7 +34,11 @@ connect, reproduce, then Settings > Save diag log.
 
 | kind | what it says |
 |---|---|
-| `dxgi` | Desktop Duplication delivered an image: gap since the last, `acc` updates folded into it (>1 means DWM produced frames we missed), convert time |
+| `dxgi` | Desktop Duplication delivered an image: gap since the last, `acc` updates folded into it (>1 means DWM produced frames we missed), convert time, `direct` whether the captured image was converted without copying it first, `in_slot` whether the result went straight into the encoder's input texture. Both `true` is one full-frame GPU pass; each `false` adds one (`WS_G50_PASSES=old` makes both `false`; Media Foundation encoders always have `in_slot=false`) |
+| `convert_direct_refused` | The driver refused to convert the captured image itself, with the `error`; it is copied first until the stream is resized or the encoder rebuilt, when the direct way is tried again (so the line can come more than once) |
+| `dxgi_lost` | Windows took Desktop Duplication away (lock screen, UAC prompt, mode change), or `WS_G50_FORCE_LOST_EVERY_MS` pretended so. No fields |
+| `capture_error` | A GPU or encoder error; the encoder is being rebuilt. The fourth within 30 s stops the capture instead |
+| `capture_recovered` | The first new image after either of those: `why` (`lost`, `forced`, `fault`), `ms` since the loss, `reopen_ms` the part until duplication was open again, `tries` how often it was asked for on its own (0 when the encoder rebuild opened it, which only `WS_G50_RECOVER=old` does, and that arm also retries within one try, so compare `ms`, not `tries`). A capture that stopped instead logs none, and the next one starts afresh. `WS_G50_RECOVER=old` restores the earlier waits |
 | `frame` | One encode, logged as it comes out of the encoder: `idr`, `why` (requested by the transport or the start/a hand-off drop), `intra`/`repair` after invalidation, `repeat` (idle re-encode), size, `held_ms` capture to into the encoder, `enc_ms` into the encoder to out (including any wait behind the frame before it), `out` (`sent`, `full` = the hand-off channel to the transport was full) |
 | `idle_repeat` | An unchanged image was encoded again: `n` repeats in a row, `interval_ms` the backed-off gap it waited for (100 ms doubling to 1000 ms, each gap after the first kept under 0.8 of Chrome's freeze threshold `max(3 x avg_ms, avg_ms + 150)`; a new image, keyframe or repair request, loss, or a bitrate cut of 15% or more starts it over), `gap_ms` since the last encode, `avg_ms` the mean of the last 30 encode gaps the cap was computed over (-1 before the first). Any other pending bitrate change on a still desktop goes in with the next repeat, up to 1 s later |
 | `pacer_modes` | The capture pipeline started: `hold` how a held frame is released (`fresh` default, `ready`, `old` via `WS_G50_PACER`), `idle_backoff` (`false` via `WS_G50_IDLE=old`), `fps` target |
@@ -51,13 +55,27 @@ connect, reproduce, then Settings > Save diag log.
 | `parked` | Capture kept from a dropped connection stopped by itself and was dropped (`why=stopped`), so the next connection opens its own |
 | `media_slow_event` | The media task took over 5 ms on one event, holding up those behind it |
 | `send_drop` | The socket refused a packet |
-| `g50_switch` | A measurement switch was read: `name=WS_G50_TTFF old=` whether it restores the old start order (logged either way), `name=WS_G50_PARK old=` whether a parked capture keeps encoding (logged either way, the first time a connection's video is parked), or `name=WS_G50_START_KBPS kbps=` the start bandwidth estimate it sets for a connection with no kept one (100 to 50000; logged only when it applies, and anything else is ignored with a warning) |
+| `g50_switch` | A measurement switch was read: `name=WS_G50_TTFF old=` whether it restores the old start order (logged either way), `name=WS_G50_PARK old=` whether a parked capture keeps encoding (logged either way, the first time a connection's video is parked), `name=WS_G50_PASSES old=` whether a frame crosses the GPU in three passes again and `name=WS_G50_RECOVER old=` whether capture recovers with the earlier fixed waits (both logged either way, when the first capture opens), or `name=WS_G50_START_KBPS kbps=` the start bandwidth estimate it sets for a connection with no kept one (100 to 50000; logged only when it applies, and anything else is ignored with a warning) |
 | `red_gate` | Once per process, the first time a session starts: the audio redundancy (RED) gate in use. `settling_audio` (`false` via `WS_G50_RED=old`: audio loss while the session settles no longer turns RED on, and stats reports without a loss figure change nothing), `on_loss` the loss fraction a report needs to count (`WS_G50_RED_ON_LOSS`, 0 to 1), `on_run` how many such reports in a row turn it on (`WS_G50_RED_ON_RUN`, at least 1), `settling` how many first reports the mixed loss does not count for (`WS_G50_RED_SETTLING`, at least 1), `clear` how many reports in a row without any loss, after settling and with at least 100 packets sent, turn off what audio loss while settling turned on (`WS_G50_RED_CLEAR`, at least 1; 30 or more leaves it to the usual quiet spell). A switch value that does not parse or is out of range is ignored with a warning and the shipped one kept |
 | `audio_egress` | An audio stats event from str0m: `nacks`, `packets`, `bytes` sent, `loss` the per-stream fraction, `rtt_ms`, `lost` the browser's cumulative count of audio packets lost from its latest RTCP receiver report (`None` before the first), `max_seq` that report's highest sequence number (it moves when a new report lands, so the gap between moves is the browser's report interval), `report` the stats reports counted so far (below `settling` the session is settling) |
 | `red` | RED turned on or off: `on`, `cause` (`report` = a once-a-second stats report, `audio_lost` = the browser's audio loss count while settling), `report` as in `audio_egress`, `loss` the report's mixed loss figure, `lost` the audio loss count |
 | `web_mode` | How the web client is served, once per process: `mode=gzip` (gzip when the browser accepts it, strong ETags, `304`s) or `mode=old` via `WS_G50_GZIP=old` (identity bodies, no ETag, as before) |
 | `web_req` | One web-client response: `path`, `method`, `status`, `enc` (`gzip` or `identity`), `bytes` the body as sent (compressed size when `enc=gzip`; 0 for `HEAD` and `304`), `mode`. Only the web client's files: the API, `/ws`, `/ca.crt` and the host's own routes (`/admin`) are not logged, so summing `bytes` over a page load gives what it cost on the wire |
 | `web_pack` | A file was compressed, the first time it was asked for (again when a `--web-root` file changes): `path`, `src` (`embedded` or `root`), `identity` and `gzip` sizes (`gzip=0` when it isn't sent compressed: PNGs, or files gzip doesn't shrink), `us` the time it took (on a blocking thread; only that first request waits for it) |
+
+## Forcing a recovery
+
+For measuring `capture_recovered` without locking the PC. Windows only, and
+ignored unless host diagnostics are on. Set them in the environment the host
+starts with:
+
+- `WS_G50_FORCE_LOST_EVERY_MS=<n>`: every `n` ms (at least 100) the host acts
+  as if Windows had just taken Desktop Duplication away. Windows gives it back
+  at once, so this shows the host's own part, not how long a lock screen or a
+  mode change keeps it away.
+- `WS_G50_FORCE_FAULT_EVERY_MS=<n>`: the same for a GPU or encoder error, which
+  rebuilds the encoder. Use 15000 or so: the fourth within 30 s stops the
+  capture, as a real fault would.
 
 ## Browser lines
 

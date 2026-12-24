@@ -187,7 +187,7 @@ impl Converter<'_> {
             gpu.context
                 .UpdateSubresource(&self.bgra, 0, None, bgra.as_ptr().cast(), in_w * 4, 0);
         }
-        self.inner.convert(gpu, &self.bgra)?;
+        self.inner.convert(gpu, &self.bgra, None)?;
         // SAFETY: same size and format.
         unsafe {
             gpu.context.CopyResource(&self.staging, self.inner.output());

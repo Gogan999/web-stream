@@ -352,6 +352,7 @@ fn clamp_crop(c: Crop, width: u32, height: u32) -> Crop {
 fn inode(fd: &OwnedFd) -> io::Result<u64> {
     // SAFETY: fstat(2) into a zeroed struct.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is open while it is borrowed, and `st` is live and what fstat(2) fills in.
     if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
         return Err(io::Error::last_os_error());
     }

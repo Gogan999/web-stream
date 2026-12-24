@@ -51,6 +51,8 @@ struct Api(nv::NV_ENCODE_API_FUNCTION_LIST);
 // SAFETY: the function list is plain function pointers filled in once by the driver and never
 // mutated afterwards; NVENC entry points are thread safe.
 unsafe impl Send for Api {}
+// SAFETY: shared use only reads the function pointers, which never change, and calls through them
+// are thread safe as above.
 unsafe impl Sync for Api {}
 
 fn api() -> Result<&'static nv::NV_ENCODE_API_FUNCTION_LIST> {
@@ -72,17 +74,22 @@ fn entry_points() -> std::result::Result<EntryPoints, String> {
         GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
     };
     use windows::core::{s, w};
+    // SAFETY: the name is a NUL-terminated literal, and only System32 is searched, so what loads is
+    // the DLL the NVIDIA driver installed.
     let lib =
         unsafe { LoadLibraryExW(w!("nvEncodeAPI64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
             .map_err(|e| format!("NVIDIA driver not found (nvEncodeAPI64.dll): {e}"))?;
     // The module stays loaded for the life of the process.
+    // SAFETY: `lib` was loaded above and is never freed, and the name is a NUL-terminated literal.
     let max_version = unsafe { GetProcAddress(lib, s!("NvEncodeAPIGetMaxSupportedVersion")) }
         .ok_or("NvEncodeAPIGetMaxSupportedVersion missing")?;
+    // SAFETY: as above: `lib` stays loaded and the name is a NUL-terminated literal.
     let create = unsafe { GetProcAddress(lib, s!("NvEncodeAPICreateInstance")) }
         .ok_or("NvEncodeAPICreateInstance missing")?;
     // SAFETY: signatures match nvEncodeAPI.h.
     let max_version: nv::NvEncodeAPIGetMaxSupportedVersionFn =
         unsafe { std::mem::transmute(max_version) };
+    // SAFETY: as above: the signature matches nvEncodeAPI.h.
     let create: nv::NvEncodeAPICreateInstanceFn = unsafe { std::mem::transmute(create) };
     Ok((max_version, create))
 }
@@ -112,6 +119,7 @@ fn load_api() -> std::result::Result<Api, String> {
 
     let mut driver_version = 0u32;
     check(
+        // SAFETY: the pointer has its nvEncodeAPI.h signature, and writes one u32 to a live local.
         unsafe { max_version(&mut driver_version) },
         "NvEncodeAPIGetMaxSupportedVersion",
     )
@@ -130,6 +138,8 @@ fn load_api() -> std::result::Result<Api, String> {
         version: nv::NV_ENCODE_API_FUNCTION_LIST_VER,
         ..Default::default()
     };
+    // SAFETY: the pointer has its nvEncodeAPI.h signature. `list` is live and carries the version
+    // it was built for, which the driver was just checked to support.
     check(unsafe { create(&mut list) }, "NvEncodeAPICreateInstance").map_err(|e| e.to_string())?;
     Ok(Api(list))
 }
@@ -291,6 +301,8 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
             ..Default::default()
         };
         let mut encoder = ptr::null_mut();
+        // SAFETY: both structures are live, and `session` carries its version. The device handle
+        // belongs to `device`, which `Self` keeps for as long as the session is open.
         let status = unsafe { call!(api, nvEncOpenEncodeSessionEx(&mut session, &mut encoder)) };
         if status != nv::NVENCSTATUS::NV_ENC_SUCCESS {
             return Err(CaptureError::NoEncoder(format!(
@@ -374,6 +386,8 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
             },
             ..Default::default()
         };
+        // SAFETY: the session opened in `with_overrides` is open until drop. `preset` is a live out
+        // parameter, and it and the config in it carry their versions.
         let status = unsafe {
             call!(
                 self.api,
@@ -500,6 +514,8 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
             tuningInfo: tuning,
             ..Default::default()
         };
+        // SAFETY: the session is open and `self.init` carries its version. Its `encodeConfig`
+        // points into the box `self.config` owns, which lives as long as `self`.
         let mut status = unsafe {
             call!(
                 self.api,
@@ -512,6 +528,8 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
                 self.last_error(status)
             );
             self.config.rcParams.multiPass = nv::NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED;
+            // SAFETY: as for the first attempt: its failure leaves the session open, and
+            // `self.init` still points at the live config.
             status = unsafe {
                 call!(
                     self.api,
@@ -537,6 +555,7 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
             ..Default::default()
         };
         self.check(
+            // SAFETY: the session is open, and `bs` is a live structure with its version set.
             unsafe { call!(self.api, nvEncCreateBitstreamBuffer(self.encoder, &mut bs)) },
             "nvEncCreateBitstreamBuffer",
         )?;
@@ -555,6 +574,9 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
             let mut params: nv::NV_ENC_EVENT_PARAMS = unsafe { std::mem::zeroed() };
             params.version = nv::NV_ENC_EVENT_PARAMS_VER;
             params.completionEvent = event;
+            // SAFETY: the session is open, `params` is live with its version set, and the event in
+            // it was just created. It is closed only after it is unregistered, or if this call
+            // refuses it.
             let status =
                 unsafe { call!(self.api, nvEncRegisterAsyncEvent(self.encoder, &mut params)) };
             if let Err(e) = self.check(status, "nvEncRegisterAsyncEvent") {
@@ -579,6 +601,8 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
             bufferUsage: nv::NV_ENC_BUFFER_USAGE::NV_ENC_INPUT_IMAGE,
             ..Default::default()
         };
+        // SAFETY: the session is open and `reg` is live with its version set. The resource is the
+        // slot's own buffer, which is dropped or replaced only after it is unregistered.
         let status = unsafe { call!(self.api, nvEncRegisterResource(self.encoder, &mut reg)) };
         self.check(status, "nvEncRegisterResource")?;
         self.slots[index].registered = reg.registeredResource;
@@ -590,6 +614,9 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
         let slot = &mut self.slots[index];
         if !slot.registered.is_null() {
             if let Some(f) = self.api.nvEncUnregisterResource {
+                // SAFETY: the handle came from nvEncRegisterResource on this session, which is
+                // still open, and is cleared below so it is unregistered once. `unmap` above gave
+                // back the slot's mapping of it.
                 unsafe { f(self.encoder, slot.registered) };
             }
             slot.registered = ptr::null_mut();
@@ -635,6 +662,8 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
         };
         params.set_resetEncoder(1);
         params.set_forceIDR(1);
+        // SAFETY: the session is open and `params` is live with its version set; the config its
+        // `encodeConfig` points at is the box `self` owns. `drain` left no frame in the encoder.
         let status = unsafe { call!(self.api, nvEncReconfigureEncoder(self.encoder, &mut params)) };
         if let Err(e) = self.check(status, "nvEncReconfigureEncoder (resize)") {
             (
@@ -785,6 +814,9 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
             pictureStruct: nv::NV_ENC_PIC_STRUCT::NV_ENC_PIC_STRUCT_FRAME,
             ..Default::default()
         };
+        // SAFETY: the session is open and `pic` is live with its version set. The input was mapped
+        // above, and the bitstream buffer and event belong to a free slot, so no frame in the
+        // encoder uses them.
         let status = unsafe { call!(self.api, nvEncEncodePicture(self.encoder, &mut pic)) };
         if big_keyframe {
             // `rate` again, not `self.kbps()`: a refused keyframe budget left the old rate.
@@ -802,6 +834,8 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
                 "reference invalidation not available".into(),
             ));
         }
+        // SAFETY: the session is open and was set up for invalidation (`can_invalidate`). The
+        // timestamp is passed by value; the driver looks it up and never follows it as a pointer.
         let status = unsafe { call!(self.api, nvEncInvalidateRefFrames(self.encoder, timestamp)) };
         self.check(status, "nvEncInvalidateRefFrames")
     }
@@ -845,6 +879,8 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
             reInitEncodeParams: *self.init,
             ..Default::default()
         };
+        // SAFETY: the session is open and `params` is live with its version set; the config its
+        // `encodeConfig` points at is the box `self` owns.
         let status = unsafe { call!(self.api, nvEncReconfigureEncoder(self.encoder, &mut params)) };
         let result = self.check(status, "nvEncReconfigureEncoder");
         if result.is_err() {
@@ -872,6 +908,8 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
             ..Default::default()
         };
         let mut value = 0;
+        // SAFETY: the session is open, `param` is live with its version set, and `value` is a live
+        // out parameter.
         let status = unsafe {
             call!(
                 self.api,
@@ -994,6 +1032,9 @@ fn finish<D: Device, M>(session: Session, p: &Pending<M>) -> Result<(Bytes, bool
         if asynchronous {
             lock.set_doNotWait(1);
         }
+        // SAFETY: the session outlives this thread, which the encoder's drop joins before it closes
+        // it. `lock` is live with its version set, and the bitstream buffer belongs to the slot
+        // this frame holds.
         let status = unsafe { call!(api, nvEncLockBitstream(encoder, &mut lock)) };
         if status == nv::NVENCSTATUS::NV_ENC_SUCCESS {
             break lock;
@@ -1018,11 +1059,11 @@ fn finish<D: Device, M>(session: Session, p: &Pending<M>) -> Result<(Bytes, bool
             last_error(api, encoder, status)
         )));
     };
-    // SAFETY: NVENC guarantees the pointer/size describe the locked bitstream until
-    // nvEncUnlockBitstream.
     let data: &[u8] = if lock.bitstreamBufferPtr.is_null() || lock.bitstreamSizeInBytes == 0 {
         &[]
     } else {
+        // SAFETY: the lock succeeded, so the pointer and size, neither null nor zero here, describe
+        // the bitstream until nvEncUnlockBitstream below.
         unsafe {
             std::slice::from_raw_parts(
                 lock.bitstreamBufferPtr as *const u8,
@@ -1032,6 +1073,8 @@ fn finish<D: Device, M>(session: Session, p: &Pending<M>) -> Result<(Bytes, bool
     };
     let data = Bytes::copy_from_slice(data);
     let keyframe = lock.pictureType == nv::NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_IDR;
+    // SAFETY: the session is open and the buffer was locked above. `data` is a copy by now, so
+    // nothing points into the buffer.
     let status = unsafe { call!(api, nvEncUnlockBitstream(encoder, p.bitstream)) };
     if status != nv::NVENCSTATUS::NV_ENC_SUCCESS {
         return Err(CaptureError::Platform(format!(
@@ -1049,8 +1092,11 @@ fn last_error(
 ) -> String {
     let detail = api
         .nvEncGetLastErrorString
+        // SAFETY: the function takes only the session, which every caller still has open.
         .map(|f| unsafe { f(encoder) })
         .filter(|p| !p.is_null())
+        // SAFETY: the pointer is not null, and the driver returns a NUL-terminated string that is
+        // copied at once.
         .map(|p| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
         .unwrap_or_default();
     format!("NVENCSTATUS {} {detail}", status.0)
@@ -1067,6 +1113,8 @@ pub(crate) fn probe<D: Device>(device: &D) -> Result<Vec<crate::caps::CodecSuppo
         ..Default::default()
     };
     let mut encoder = ptr::null_mut();
+    // SAFETY: both structures are live, and `session` carries its version. The device handle
+    // belongs to `device`, which is borrowed past the end of the session.
     let status = unsafe { call!(api, nvEncOpenEncodeSessionEx(&mut session, &mut encoder)) };
     if status != nv::NVENCSTATUS::NV_ENC_SUCCESS {
         return Err(CaptureError::NoEncoder(format!(
@@ -1077,12 +1125,15 @@ pub(crate) fn probe<D: Device>(device: &D) -> Result<Vec<crate::caps::CodecSuppo
     let result = (|| {
         let mut count = 0u32;
         check(
+            // SAFETY: the session opened above is open, and `count` is a live out parameter.
             unsafe { call!(api, nvEncGetEncodeGUIDCount(encoder, &mut count)) },
             "nvEncGetEncodeGUIDCount",
         )?;
         let mut guids = vec![nv::GUID::default(); count as usize];
         let mut n = 0u32;
         check(
+            // SAFETY: the session is open, and `guids` has the `count` elements the call is told it
+            // may write.
             unsafe {
                 call!(
                     api,
@@ -1100,6 +1151,8 @@ pub(crate) fn probe<D: Device>(device: &D) -> Result<Vec<crate::caps::CodecSuppo
             };
             let mut value = 0;
             check(
+                // SAFETY: the session is open, `param` is live with its version set, and `value` is
+                // a live out parameter.
                 unsafe {
                     call!(
                         api,
@@ -1134,6 +1187,8 @@ pub(crate) fn probe<D: Device>(device: &D) -> Result<Vec<crate::caps::CodecSuppo
         }
         Ok(out)
     })();
+    // SAFETY: the session opened above is closed here, once, and nothing was submitted to it.
+    // `result` holds no pointer into it.
     unsafe {
         if let Some(f) = api.nvEncDestroyEncoder {
             f(encoder);

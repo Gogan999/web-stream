@@ -38,6 +38,7 @@ pub(crate) fn nv12_texture(
         MiscFlags: 0,
     };
     let mut texture = None;
+    // SAFETY: `desc` and `texture` are live for the call, and no initial data is passed.
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
         .map_err(|e| CaptureError::Platform(format!("CreateTexture2D NV12: {e}")))?;
     texture.ok_or(CaptureError::Platform("no NV12 texture".into()))

@@ -158,6 +158,7 @@ impl H264 {
         s.max_num_ref_frames = 1;
         s.picture_width_in_mbs = self.width_mbs as u16;
         s.picture_height_in_mbs = self.height_mbs as u16;
+        // SAFETY: both union members are plain bits, zeroed above, so `bits` may be written as is.
         unsafe {
             let f = &mut s.seq_fields.bits;
             f.set_chroma_format_idc(1);
@@ -172,6 +173,7 @@ impl H264 {
             s.frame_crop_bottom_offset = self.crop_bottom / 2;
         }
         s.vui_parameters_present_flag = 1;
+        // SAFETY: both union members are plain bits, zeroed above, so `bits` may be written as is.
         unsafe {
             let v = &mut s.vui_fields.bits;
             v.set_aspect_ratio_info_present_flag(1);
@@ -260,6 +262,7 @@ impl Codec for H264 {
         p.coded_buf = pic.coded;
         p.frame_num = frame_num as u16;
         p.pic_init_qp = self.init_qp();
+        // SAFETY: both union members are plain bits, zeroed above, so `bits` may be written as is.
         unsafe {
             let f = &mut p.pic_fields.bits;
             f.set_idr_pic_flag(u32::from(pic.idr));

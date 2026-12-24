@@ -120,12 +120,16 @@ fn load() -> std::result::Result<Lib, String> {
 
 fn error(lib: &Lib, r: CuResult) -> String {
     let mut s: *const c_char = std::ptr::null();
+    // SAFETY: the signature matches cuda.h. Any code may be asked about, and `s` is a live out
+    // parameter.
     unsafe { (lib.cuGetErrorString)(r, &mut s) };
     if s.is_null() {
         format!("CUresult {r}")
     } else {
         format!(
             "{} (CUresult {r})",
+            // SAFETY: `s` is not null, and the driver's error descriptions are static
+            // NUL-terminated strings.
             unsafe { CStr::from_ptr(s) }.to_string_lossy()
         )
     }
@@ -147,6 +151,8 @@ pub(crate) struct Context {
 
 // SAFETY: CUDA contexts may be used from any thread once pushed there.
 unsafe impl Send for Context {}
+// SAFETY: shared use only passes the context handle to driver calls, which lock internally, and
+// pushing it affects only the calling thread.
 unsafe impl Sync for Context {}
 
 impl Context {
@@ -157,6 +163,8 @@ impl Context {
         let mut device: CuDevice = 0;
         check(
             lib,
+            // SAFETY: `count` and `device` are live, and one device is all the call is told to
+            // write. The caller has its GL context current: `Egl::open` just made it so.
             unsafe { (lib.cuGLGetDevices_v2)(&mut count, &mut device, 1, CU_GL_DEVICE_LIST_ALL) },
             "cuGLGetDevices",
         )
@@ -175,20 +183,27 @@ impl Context {
         let mut n = 0;
         check(
             lib,
+            // SAFETY: the driver was initialized in `load`, and `n` is a live out parameter.
             unsafe { (lib.cuDeviceGetCount)(&mut n) },
             "cuDeviceGetCount",
         )?;
         for ordinal in 0..n {
             let mut device = 0;
+            // SAFETY: `device` is a live out parameter, and `ordinal` is below the count the driver
+            // gave.
             if unsafe { (lib.cuDeviceGet)(&mut device, ordinal) } != CUDA_SUCCESS {
                 continue;
             }
             let mut buf = [0 as c_char; 32];
+            // SAFETY: the buffer is live and passed with its own length, and `device` is one the
+            // driver just gave.
             if unsafe { (lib.cuDeviceGetPCIBusId)(buf.as_mut_ptr(), buf.len() as c_int, device) }
                 != CUDA_SUCCESS
             {
                 continue;
             }
+            // SAFETY: the call succeeded, so `buf` holds a NUL-terminated string, which `id`
+            // borrows only while `buf` lives.
             let id = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy();
             if id.eq_ignore_ascii_case(bus_id) {
                 return Self::on(lib, device);
@@ -203,11 +218,14 @@ impl Context {
         let mut ctx = std::ptr::null_mut();
         check(
             lib,
+            // SAFETY: `ctx` is a live out parameter, and `device` came from this driver.
             unsafe { (lib.cuCtxCreate_v2)(&mut ctx, CU_CTX_SCHED_BLOCKING_SYNC, device) },
             "cuCtxCreate",
         )?;
         // Not current until pushed.
         let mut popped = std::ptr::null_mut();
+        // SAFETY: cuCtxCreate left the new context on top of this thread's stack, so this pops that
+        // one; `popped` is a live out parameter.
         unsafe { (lib.cuCtxPopCurrent_v2)(&mut popped) };
         Ok(Arc::new(Self { lib, ctx }))
     }
@@ -220,6 +238,8 @@ impl Context {
     pub(crate) fn push(&self) -> Result<Pushed<'_>> {
         check(
             self.lib,
+            // SAFETY: the context is destroyed only when `self` drops, so it is live; `Pushed`
+            // takes it off again.
             unsafe { (self.lib.cuCtxPushCurrent_v2)(self.ctx) },
             "cuCtxPushCurrent",
         )?;
@@ -228,6 +248,8 @@ impl Context {
 
     /// Makes the context current on the calling thread for good.
     pub(crate) fn push_forever(&self) {
+        // SAFETY: the context is live while `self` is. If it is destroyed while still current here,
+        // CUDA answers later calls on this thread with an error.
         unsafe { (self.lib.cuCtxPushCurrent_v2)(self.ctx) };
     }
 
@@ -242,6 +264,8 @@ impl Context {
         let mut pitch = 0;
         check(
             self.lib,
+            // SAFETY: `_cur` has the context current, and `ptr` and `pitch` are live out
+            // parameters.
             unsafe { (self.lib.cuMemAllocPitch_v2)(&mut ptr, &mut pitch, width_bytes, height, 16) },
             "cuMemAllocPitch",
         )?;
@@ -258,6 +282,8 @@ impl Context {
         let mut res = std::ptr::null_mut();
         check(
             self.lib,
+            // SAFETY: `_cur` has the CUDA context current. The caller has the GL context current
+            // and passes a texture it made there, one of the converter's planes.
             unsafe {
                 (self.lib.cuGraphicsGLRegisterImage)(
                     &mut res,
@@ -285,6 +311,9 @@ impl Context {
         let mut resources: Vec<CuGraphicsResource> = planes.iter().map(|p| p.0.res).collect();
         check(
             l,
+            // SAFETY: `resources` holds that many handles, all registered on this context and not
+            // mapped, as every map below is undone before returning. The caller has the GL context
+            // they belong to current.
             unsafe {
                 (l.cuGraphicsMapResources)(
                     resources.len() as c_uint,
@@ -300,6 +329,8 @@ impl Context {
                 let mut array = std::ptr::null_mut();
                 check(
                     l,
+                    // SAFETY: the resource was just mapped, and a 2D texture registered as one has
+                    // index 0 and level 0; `array` is a live out parameter.
                     unsafe {
                         (l.cuGraphicsSubResourceGetMappedArray)(&mut array, resource.res, 0, 0)
                     },
@@ -328,6 +359,7 @@ impl Context {
             }
             Ok(())
         })();
+        // SAFETY: undoes the map above with the same handles, once the copies have been issued.
         unsafe {
             (l.cuGraphicsUnmapResources)(
                 resources.len() as c_uint,
@@ -341,6 +373,8 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
+        // SAFETY: the last reference is gone, and every buffer and texture registration holds one,
+        // so none made on this context is left; this is its only destroy.
         unsafe { (self.lib.cuCtxDestroy_v2)(self.ctx) };
     }
 }
@@ -351,6 +385,8 @@ pub(crate) struct Pushed<'a>(&'a Context);
 impl Drop for Pushed<'_> {
     fn drop(&mut self) {
         let mut popped = std::ptr::null_mut();
+        // SAFETY: every guard is a local of the function that pushed, so it drops on that thread
+        // and takes off what `push` put there; `popped` is a live out parameter.
         unsafe { (self.0.lib.cuCtxPopCurrent_v2)(&mut popped) };
     }
 }
@@ -365,6 +401,8 @@ pub(crate) struct DeviceBuffer {
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
         if let Ok(_cur) = self.ctx.push() {
+            // SAFETY: the memory came from cuMemAllocPitch on this context, which `_cur` has
+            // current, and is freed only here.
             unsafe { (self.ctx.lib.cuMemFree_v2)(self.ptr) };
         }
     }
@@ -379,6 +417,8 @@ pub(crate) struct GlResource {
 impl Drop for GlResource {
     fn drop(&mut self) {
         if let Ok(_cur) = self.ctx.push() {
+            // SAFETY: the handle came from cuGraphicsGLRegisterImage on this context, which `_cur`
+            // has current, and is unregistered only here.
             unsafe { (self.ctx.lib.cuGraphicsUnregisterResource)(self.res) };
         }
     }

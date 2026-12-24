@@ -367,6 +367,7 @@ impl Hevc {
         s.bits_per_second = stream.bits_per_second();
         s.pic_width_in_luma_samples = self.width as u16;
         s.pic_height_in_luma_samples = self.height as u16;
+        // SAFETY: both union members are plain bits, zeroed above, so `bits` may be written as is.
         unsafe {
             let f = &mut s.seq_fields.bits;
             f.set_chroma_format_idc(1);
@@ -383,6 +384,7 @@ impl Hevc {
         s.max_transform_hierarchy_depth_inter = t.depth_inter as u8;
         s.max_transform_hierarchy_depth_intra = t.depth_intra as u8;
         s.vui_parameters_present_flag = 1;
+        // SAFETY: both union members are plain bits, zeroed above, so `bits` may be written as is.
         unsafe {
             let v = &mut s.vui_fields.bits;
             v.set_aspect_ratio_info_present_flag(1);
@@ -472,6 +474,7 @@ impl Codec for Hevc {
         };
         p.pic_init_qp = self.init_qp();
         p.nal_unit_type = if pic.idr { NAL_IDR_W_RADL } else { NAL_TRAIL_R };
+        // SAFETY: both union members are plain bits, zeroed above, so `bits` may be written as is.
         unsafe {
             let f = &mut p.pic_fields.bits;
             f.set_idr_pic_flag(u32::from(pic.idr));
@@ -502,6 +505,7 @@ impl Codec for Hevc {
             }
         }
         s.max_num_merge_cand = 5;
+        // SAFETY: both union members are plain bits, zeroed above, so `bits` may be written as is.
         unsafe {
             let f = &mut s.slice_fields.bits;
             f.set_last_slice_of_pic_flag(1);

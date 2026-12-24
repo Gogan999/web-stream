@@ -376,6 +376,8 @@ mod imp {
             match unsafe { OpenClipboard(Some(hwnd)) } {
                 Ok(()) => {
                     let out = f();
+                    // SAFETY: this thread opened the clipboard just above, and `f`, which was all
+                    // that used it, is done.
                     let _ = unsafe { CloseClipboard() };
                     return Ok(out);
                 }

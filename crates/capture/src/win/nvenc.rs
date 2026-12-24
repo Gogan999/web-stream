@@ -65,24 +65,31 @@ impl crate::nvenc::Device for D3d {
 
     fn output_thread_init(&self) -> Box<dyn FnOnce() + Send> {
         Box::new(|| {
+            // SAFETY: the pseudo handle of the calling thread is always valid and needs no closing.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
             super::enter_mmcss();
         })
     }
 
     fn create_event() -> Result<*mut c_void> {
+        // SAFETY: no name and no security attributes are passed; the caller owns the handle
+        // returned.
         let event = unsafe { CreateEventW(None, false, false, None) }
             .map_err(|e| CaptureError::Platform(format!("CreateEvent: {e}")))?;
         Ok(event.0)
     }
 
     fn close_event(event: *mut c_void) {
+        // SAFETY: the encoder gives back each event from `create_event` once, when NVENC has
+        // unregistered or refused it, and does not use it again.
         unsafe {
             let _ = CloseHandle(HANDLE(event));
         }
     }
 
     fn wait_event(event: *mut c_void, timeout: Duration) -> bool {
+        // SAFETY: the event comes from `create_event` and is closed only once the output thread,
+        // which is the one waiting, has been joined.
         unsafe { WaitForSingleObject(HANDLE(event), timeout.as_millis() as u32) == WAIT_OBJECT_0 }
     }
 }

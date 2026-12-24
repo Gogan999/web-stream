@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { StallWatchdog, POLL_MS } from '../../js/watchdog.js';
+import { StallWatchdog, POLL_MS, watchdogOptions } from '../../js/watchdog.js';
 
 // The receiver's counters.
 const v = (bytesReceived, framesReceived, framesDecoded) => ({ bytesReceived, framesReceived, framesDecoded });
@@ -18,11 +18,14 @@ function random(seed) {
 // packets are sent at `times`; each packet is lost with chance `loss`, and a lost one is noticed
 // when a later packet arrives and resent, `rtt` ms after that (and may be lost again). A frame is
 // received when it and all before it are complete, and decoded `decodeMs` later unless
-// `decodes(t)` is false. Padding of `paddingBytes` arrives every 50 ms. Returns when the watchdog
-// asked, and the longest time bytes grew from poll to poll with no frame decoded.
+// `decodes(t)` is false. The first packet sent from `breaksAt` on is lost for good: every resend the
+// browser asks for (ten, one per `rtt`) fails. Padding of `paddingBytes` arrives every 50 ms, on the
+// resend stream. `received` false leaves out the counters old browsers lack. Returns when the
+// watchdog asked, the longest time bytes grew from poll to poll with no frame decoded, and when the
+// last frame was decoded.
 function run({
   times, until, packets = () => 1, spreadMs = 0, loss = 0, rtt = 60, decodeMs = 8, decodes = () => true,
-  paddingBytes = 250, received = true, lateMs = 5, seed = 1, hidden = () => false,
+  paddingBytes = 250, received = true, lateMs = 5, seed = 1, hidden = () => false, breaksAt = Infinity, options = {},
 }) {
   const rnd = random(seed);
   const sent = [];
@@ -34,14 +37,28 @@ function run({
   const lost = sent.map(() => rnd() < loss);
   let next = Infinity;
   const arrivals = new Array(sent.length);
+  const missed = [];
+  const nacks = [];
+  const resent = [];
+  const dead = sent.findIndex((p) => p.at >= breaksAt);
   for (let i = sent.length - 1; i >= 0; i--) {
-    if (!lost[i]) {
+    if (i === dead) {
+      missed.push(next);
+      for (let k = 0; k < 10; k++) nacks.push(next + k * rtt);
+      arrivals[i] = Infinity;
+    } else if (!lost[i]) {
       arrivals[i] = sent[i].at + rnd() * 4;
       next = arrivals[i];
     } else {
+      missed.push(next);
+      nacks.push(next);
       let at = next + rtt;
-      while (rnd() < loss) at += rtt * 1.5;
+      while (rnd() < loss) {
+        nacks.push(at);
+        at += rtt * 1.5;
+      }
       arrivals[i] = at;
+      resent.push(at);
     }
   }
   const complete = times.map(() => 0);
@@ -58,9 +75,11 @@ function run({
     }
     return lo;
   };
-  const media = [...arrivals].sort((a, b) => a - b);
+  const inOrder = (list) => list.filter(Number.isFinite).sort((a, b) => a - b);
+  const media = inOrder(arrivals);
+  const [missedAt, nackedAt, resentAt] = [missed, nacks, resent].map(inOrder);
 
-  const w = new StallWatchdog();
+  const w = new StallWatchdog(options);
   const asks = [];
   let prev = null;
   let since = null;
@@ -68,10 +87,17 @@ function run({
   const phase = rnd() * POLL_MS;
   for (let t = phase; t < until; t += POLL_MS) {
     const now = t + rnd() * lateMs;
+    const padding = Math.floor(now / 50);
     const stats = {
-      bytesReceived: count(media, now) * 1000 + Math.floor(now / 50) * paddingBytes,
+      bytesReceived: count(media, now) * 1000 + padding * paddingBytes,
       framesDecoded: count(decoded, now),
-      ...(received ? { framesReceived: count(complete, now) } : {}),
+      ...(received ? {
+        framesReceived: count(complete, now),
+        packetsReceived: count(media, now) + (paddingBytes ? padding : 0),
+        retransmittedPacketsReceived: count(resentAt, now) + (paddingBytes ? padding : 0),
+        packetsLost: count(missedAt, now),
+        nackCount: count(nackedAt, now),
+      } : {}),
     };
     if (w.update(stats, now, hidden(now))) asks.push(now);
     if (prev && stats.framesDecoded === prev.framesDecoded && stats.bytesReceived > prev.bytesReceived) {
@@ -82,7 +108,7 @@ function run({
     }
     prev = stats;
   }
-  return { asks, bareMs };
+  return { asks, bareMs, lastDecode: decoded.filter(Number.isFinite).at(-1) };
 }
 
 const every = (ms, until, jitter = 0, seed = 7) => {
@@ -149,15 +175,87 @@ test('frames that arrive but stop decoding are noticed within two seconds', () =
   }
 });
 
-test('a still desktop that never decodes is noticed, if later', () => {
-  for (let seed = 1; seed <= 20; seed++) {
-    const { asks } = run({ times: every(1000, 20_000), until: 20_000, decodes: () => false, seed });
-    assert.ok(asks.length > 0 && asks[0] >= 3500 && asks[0] <= 5000, `seed ${seed}: ${asks[0]}`);
+test('a still desktop that stops decoding is noticed within two seconds of the first frame that should show', () => {
+  for (const paddingBytes of [250, 0]) {
+    for (let seed = 1; seed <= 20; seed++) {
+      const { asks } = run({ times: every(1000, 20_000), until: 20_000, decodes: (t) => t < 4500, paddingBytes, seed });
+      assert.ok(asks[0] >= 6000 && asks[0] <= 7000, `padding ${paddingBytes} seed ${seed}: ${asks[0]}`);
+    }
   }
 });
 
-test('bytes that never make a frame ask after the slow limit only', () => {
-  // Loss broke the stream: packets come, but no frame is ever complete.
+test('a stream broken by loss is noticed within two seconds of its last frame', () => {
+  for (const fps of [60, 30, 10, 5]) {
+    for (const loss of [0, 0.03]) {
+      for (const rtt of [60, 200]) {
+        for (let seed = 1; seed <= 20; seed++) {
+          const { asks, lastDecode } = run({
+            times: every(1000 / fps, 12_000), until: 12_000, packets: () => 12, spreadMs: 5, loss, rtt, breaksAt: 5000, seed,
+          });
+          const took = asks[0] - lastDecode;
+          assert.ok(took >= 1200 && took <= 2000, `${fps} fps loss ${loss} rtt ${rtt} seed ${seed}: ${took}`);
+        }
+      }
+    }
+  }
+});
+
+test('a still desktop broken by loss is noticed within two seconds of the packet that shows it', () => {
+  // With one packet a frame only the next repeat, a second later, shows that one is missing.
+  for (const [packets, shownAt] of [[6, 5000], [1, 6000]]) {
+    for (const paddingBytes of [250, 0]) {
+      for (let seed = 1; seed <= 20; seed++) {
+        const { asks } = run({
+          times: every(1000, 20_000), until: 20_000, packets: () => packets, spreadMs: 5, breaksAt: 5000, paddingBytes, seed,
+        });
+        const took = asks[0] - shownAt;
+        assert.ok(took >= 1200 && took <= 2000, `${packets} packets padding ${paddingBytes} seed ${seed}: ${took}`);
+      }
+    }
+  }
+});
+
+test('the first picture, alone during the host\'s 500 ms hold, never asks at 3% loss', () => {
+  // It may take most of the hold to cross the link, or seconds on a very slow one.
+  for (const spreadMs of [300, 2500]) {
+    const times = [500, ...every(1000 / 60, 4000).map((t) => t + 500 + Math.max(500, spreadMs))];
+    for (let seed = 1; seed <= 20; seed++) {
+      const { asks } = run({ times, until: 6000, packets: (i) => (i === 0 ? 60 : 1), spreadMs, loss: 0.03, rtt: 200, seed });
+      assert.deepEqual(asks, [], `${spreadMs} ms seed ${seed}`);
+    }
+  }
+});
+
+test('a keyframe that takes a second to cross a link with 3% loss is not asked for again', () => {
+  const times = [...every(1000 / 60, 3000), 3000, ...every(1000 / 60, 3000).map((t) => t + 4000)];
+  for (let seed = 1; seed <= 20; seed++) {
+    const { asks } = run({ times, until: 6500, packets: (i) => (times[i] === 3000 ? 600 : 1), spreadMs: 900, loss: 0.03, seed });
+    assert.deepEqual(asks, [], `seed ${seed}`);
+  }
+});
+
+test('a loss from before an outage does not ask as soon as the link is back', () => {
+  const w = new StallWatchdog();
+  const stats = (bytesReceived, packetsLost) => ({ ...v(bytesReceived, 40, 40), packetsLost });
+  assert.equal(w.update(stats(1000, 0), 0), false);
+  assert.equal(w.update(stats(2000, 1), 250), false);
+  for (let t = 500; t < 5000; t += POLL_MS) assert.equal(w.update(stats(2000, 1), t), false, `${t}`);
+  assert.equal(w.update(stats(3000, 1), 5000), false);
+  assert.equal(w.update(stats(4000, 2), 5250), false);
+});
+
+test('the switch in the page address goes back to waiting for the slow limit', () => {
+  assert.deepEqual(watchdogOptions(new URLSearchParams('')), { broken: true });
+  assert.deepEqual(watchdogOptions(new URLSearchParams('WS_G50_WATCHDOG=new')), { broken: true });
+  const options = watchdogOptions(new URLSearchParams('WS_G50_WATCHDOG=Old'));
+  assert.deepEqual(options, { broken: false });
+  const { asks, lastDecode } = run({
+    times: every(1000 / 60, 12_000), until: 12_000, packets: () => 12, spreadMs: 5, breaksAt: 5000, options,
+  });
+  assert.ok(asks[0] - lastDecode >= 3500, `${asks[0] - lastDecode}`);
+});
+
+test('bytes that never make a frame ask after the slow limit only when nothing is known to be missing', () => {
   const w = new StallWatchdog();
   const asks = [];
   for (let t = 0; t <= 8000; t += POLL_MS) if (w.update(v(t + 1, 40, 40), t)) asks.push(t);

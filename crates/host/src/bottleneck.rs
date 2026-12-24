@@ -1,11 +1,33 @@
 //! Tells which end of the stream is the bottleneck, and relieves it.
+//!
+//! # One history of steps up (GOAL-50 C7)
+//!
+//! Two controllers choose the picture's size: [`AutoScale`] from the bitrate and [`Bottleneck`]
+//! from the encoder and the browser's decoder. The smaller size wins. Each waits twice as long
+//! before its next step up when a step down comes soon after one, but each used to know only its
+//! own steps up, so a size that one brought back and the other had to take away counted for
+//! neither.
+//!
+//! The case that repeats without end: a decoder too slow for the full size, on a link that keeps
+//! falling and recovering. While the link is slow the picture is small for the bitrate's sake, the
+//! decoder is comfortable and `Bottleneck` lets go, which changes nothing on screen yet. The link
+//! recovers, `AutoScale` climbs back to the full size about a minute later, and the decoder falls
+//! behind at once. By then `Bottleneck`'s own step up is past [`FLAP_WINDOW`], so it never waits
+//! longer and the picture grows and shrinks again with every recovery of the link. So both hear of
+//! every step up that made the picture larger ([`share_step_up`]). The waits stay separate, since
+//! a link and a decoder recover at different speeds.
+//!
+//! A step up that the other controller masks is not passed on: that size was not tried.
+//!
+//! **Measurement switch:** `WS_G50_FLAP=old` (read once) keeps the two histories apart, as before.
 
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use ws_proto::{BottleneckReport, ClientStats, Limiter};
 
-use crate::scale;
+use crate::scale::{self, AutoScale};
 
 /// Seconds judged together.
 const WINDOW: usize = 5;
@@ -30,6 +52,37 @@ const DECODE_LIMIT: f32 = 0.8;
 const RELIEF_MARGIN: f32 = 0.8;
 /// Packet loss above this is the network's.
 const LOSS_LIMIT: f32 = 0.02;
+
+/// Whether the two controllers share their steps up: yes unless the measurement switch
+/// `WS_G50_FLAP=old` is set (see the module docs). Read once per process.
+pub(crate) fn steps_up_shared() -> bool {
+    static SHARED: OnceLock<bool> = OnceLock::new();
+    *SHARED.get_or_init(|| {
+        let shared = shared_from_switch(std::env::var("WS_G50_FLAP").ok().as_deref());
+        ws_diag::diag!("g50_switch", "name=WS_G50_FLAP old={}", !shared);
+        shared
+    })
+}
+
+/// What [`steps_up_shared`] says for a value of the switch; anything but `old` is the default.
+fn shared_from_switch(value: Option<&str>) -> bool {
+    value.is_none_or(|v| !v.trim().eq_ignore_ascii_case("old"))
+}
+
+/// Tells both controllers when one of them made the picture larger: `before` and `after` are the
+/// scale steps streamed at, both controllers taken together.
+pub(crate) fn share_step_up(
+    now: Instant,
+    before: usize,
+    after: usize,
+    autoscale: &mut AutoScale,
+    bottleneck: &mut Bottleneck,
+) {
+    if after < before {
+        autoscale.picture_grew(now);
+        bottleneck.picture_grew(now);
+    }
+}
 
 /// The host's side over the last second.
 #[derive(Debug, Clone, Copy)]
@@ -70,6 +123,7 @@ pub(crate) struct Bottleneck {
     last_decode_ms: f32,
     last_step_change: Option<Instant>,
     quiet_since: Option<Instant>,
+    /// The last step up, its own or one it was told of ([`Self::picture_grew`]).
     last_relief: Option<Instant>,
     relief_after: Option<Duration>,
     current: Limiter,
@@ -124,6 +178,12 @@ fn judge(host: &HostSample, client: Option<&ClientStats>) -> (Verdict, String) {
 impl Bottleneck {
     pub(crate) fn step(&self) -> usize {
         self.step
+    }
+
+    /// The picture grew, whichever controller let it: a limiter back soon after means the larger
+    /// size didn't hold (see [`share_step_up`]).
+    fn picture_grew(&mut self, now: Instant) {
+        self.last_relief = Some(now);
     }
 
     pub(crate) fn reset(&mut self) {
@@ -480,6 +540,174 @@ mod tests {
         assert_eq!(rep.limiter, Limiter::None);
         assert!(rep.relieving);
         assert_eq!(rep.relieving_for, Limiter::ClientDecode);
+    }
+
+    #[test]
+    fn steps_up_are_shared_unless_the_switch_says_old() {
+        for value in [None, Some(""), Some("new"), Some("0")] {
+            assert!(shared_from_switch(value), "{value:?}");
+        }
+        for value in ["old", " OLD "] {
+            assert!(!shared_from_switch(Some(value)), "{value:?}");
+        }
+    }
+
+    /// How the stream arrives in [`simulate`].
+    #[derive(Clone, Copy)]
+    struct Viewer {
+        /// Decode time of a full-size frame; a smaller one takes its share of the pixels.
+        full_decode_ms: f32,
+        /// For [`FALL`] seconds after the link falls the browser falls behind and the host drops
+        /// nothing, which reads as a slow decoder. Otherwise the host drops frames then.
+        falls_unseen: bool,
+    }
+
+    /// Seconds that a fall of the link disturbs the stream.
+    const FALL: u64 = 3;
+
+    /// Runs both controllers at 60 fps over a link of `link(second)` Mb/s, as `Media` does once a
+    /// second, and returns each change of the streamed step with its second. The estimate follows
+    /// the link at once: a real one rises more slowly, which only makes steps up rarer.
+    fn simulate(
+        shared: bool,
+        (width, height): (u32, u32),
+        seconds: u64,
+        viewer: Viewer,
+        link: impl Fn(u64) -> u32,
+    ) -> Vec<(u64, usize)> {
+        let start = Instant::now();
+        let mut auto = AutoScale::default();
+        let mut b = Bottleneck::default();
+        let streamed = |auto: &AutoScale, b: &Bottleneck| {
+            scale::clamp_step(auto.step().max(b.step()), width, height, 0)
+        };
+        let pixels = |step: usize| {
+            let (w, h) = scale::size(width, height, step);
+            w as f32 * h as f32
+        };
+        let mut fell = None;
+        let mut steps = Vec::new();
+        for i in 0..seconds {
+            let now = start + Duration::from_secs(i);
+            if i > 0 && link(i) < link(i - 1) {
+                fell = Some(i);
+            }
+            let falling = fell.is_some_and(|f| i < f + FALL);
+            let before = streamed(&auto, &b);
+
+            let kbps = (link(i) * 750).min(20_000);
+            let load = scale::Load {
+                kbps,
+                sent_kbps: kbps,
+                dropped: falling && !viewer.falls_unseen,
+            };
+            auto.update(now, load, width, height, 60, 0);
+            let between = streamed(&auto, &b);
+            if shared {
+                share_step_up(now, before, between, &mut auto, &mut b);
+            }
+
+            let mut h = host(5.0);
+            h.dropped = if load.dropped { 3 } else { 0 };
+            let mut c = client(viewer.full_decode_ms * pixels(before) / pixels(0));
+            if falling && viewer.falls_unseen {
+                c.fps = 20.0;
+            }
+            b.update(now, h, Some(&c), width, height, 0, auto.step());
+            let after = streamed(&auto, &b);
+            if shared {
+                share_step_up(now, between, after, &mut auto, &mut b);
+            }
+            if after != before {
+                steps.push((i, after));
+            }
+        }
+        steps
+    }
+
+    /// Steps that go the other way within 60 s of the one before (GOAL-50 C7, as in
+    /// `web/test/hardware/diaglog.mjs`).
+    fn reversals(steps: &[(u64, usize)]) -> usize {
+        let mut from = 0;
+        let mut last: Option<(u64, bool)> = None;
+        let mut n = 0;
+        for &(at, step) in steps {
+            let up = step < from;
+            if last.is_some_and(|(t, was_up)| was_up != up && at - t <= 60) {
+                n += 1;
+            }
+            last = Some((at, up));
+            from = step;
+        }
+        n
+    }
+
+    const FAST: Viewer = Viewer {
+        full_decode_ms: 5.0,
+        falls_unseen: false,
+    };
+
+    #[test]
+    fn one_dip_of_the_link_is_followed_down_and_up_once() {
+        for shared in [false, true] {
+            let dip = |i: u64| if (30..60).contains(&i) { 2 } else { 20 };
+            let steps = simulate(shared, (W, H), 300, FAST, dip);
+            assert_eq!(steps, vec![(32, 3), (70, 2), (81, 1), (92, 0)], "{shared}");
+            assert_eq!(reversals(&steps), 1, "the recovery itself");
+        }
+    }
+
+    #[test]
+    fn a_link_changing_every_15_seconds_stops_moving_the_size() {
+        let link = |i: u64| if i / 15 % 2 == 0 { 6 } else { 3 };
+        for shared in [false, true] {
+            // 1440p: one size serves both rates.
+            let steps = simulate(shared, (W, H), 600, FAST, link);
+            assert_eq!(steps, vec![(7, 2)], "{shared}");
+            // Falls the host doesn't see are taken for a slow decoder: one step up is tried and
+            // taken back, and its longer wait never passes between two falls.
+            let blamed = Viewer {
+                falls_unseen: true,
+                ..FAST
+            };
+            let steps = simulate(shared, (W, H), 600, blamed, link);
+            assert_eq!(steps, vec![(7, 2), (17, 3), (43, 2), (49, 3)], "{shared}");
+            assert_eq!(reversals(&steps), 2);
+            // 1080p: the faster half would carry one size more, tried once.
+            let steps = simulate(shared, (1920, 1080), 600, FAST, link);
+            assert_eq!(steps, vec![(7, 1), (17, 2), (40, 1), (47, 2)], "{shared}");
+            assert_eq!(reversals(&steps), 2);
+        }
+    }
+
+    #[test]
+    fn a_slow_decoder_on_a_link_that_keeps_recovering_stops_flapping() {
+        // Too slow for the full size only, so `Bottleneck` lets go in each slow minute and
+        // `AutoScale` brings the full size back after it.
+        let viewer = Viewer {
+            full_decode_ms: 15.0,
+            falls_unseen: false,
+        };
+        let link = |i: u64| if i % 150 < 90 { 20 } else { 2 };
+        let old = simulate(false, (W, H), 1500, viewer, link);
+        assert_eq!(reversals(&old), 9, "one for every recovery: {old:?}");
+        let new = simulate(true, (W, H), 1500, viewer, link);
+        assert_eq!(reversals(&new), 2, "{new:?}");
+        assert!(
+            new.iter().all(|&(at, step)| step > 0 || at < 400),
+            "the full size is no longer tried: {new:?}"
+        );
+    }
+
+    #[test]
+    fn a_step_up_that_changes_nothing_on_screen_is_not_shared() {
+        let now = Instant::now();
+        let (mut auto, mut b) = (AutoScale::default(), Bottleneck::default());
+        share_step_up(now, 2, 2, &mut auto, &mut b);
+        share_step_up(now, 1, 2, &mut auto, &mut b);
+        assert_eq!(b.last_relief, None);
+        share_step_up(now, 2, 1, &mut auto, &mut b);
+        assert_eq!(b.last_relief, Some(now));
     }
 
     #[test]

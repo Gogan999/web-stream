@@ -106,7 +106,8 @@ pub(crate) struct AutoScale {
     /// The bitrate each second over the last [`LOOKBACK`].
     recent: VecDeque<(Instant, u32)>,
     high_since: Option<Instant>,
-    /// The last step up, to spot a size that doesn't hold.
+    /// The last step up, its own or one it was told of ([`Self::picture_grew`]), to spot a size
+    /// that doesn't hold.
     last_up: Option<Instant>,
     /// How long the headroom must last before a step up; [`UP_AFTER`] until a step up fails.
     up_after: Option<Duration>,
@@ -115,6 +116,12 @@ pub(crate) struct AutoScale {
 impl AutoScale {
     pub(crate) fn step(&self) -> usize {
         self.step
+    }
+
+    /// The picture grew, whichever controller let it: a step down soon after means the larger size
+    /// didn't hold (see [`crate::bottleneck::share_step_up`]).
+    pub(crate) fn picture_grew(&mut self, now: Instant) {
+        self.last_up = Some(now);
     }
 
     /// Back to the configured size.
@@ -471,6 +478,22 @@ mod tests {
         assert_eq!(up(&mut a, t + S * 31, busy(30_000)), None);
         assert_eq!(up(&mut a, t + S * 40, busy(30_000)), None);
         assert_eq!(up(&mut a, t + S * 41, busy(30_000)), Some(1));
+    }
+
+    #[test]
+    fn a_size_the_other_controller_brought_back_waits_longer_too() {
+        for (told, wait) in [(false, 10), (true, 20)] {
+            let t = Instant::now();
+            let mut a = settled(t);
+            if told {
+                a.picture_grew(t);
+            }
+            up(&mut a, t, dropping(3000));
+            assert_eq!(up(&mut a, t + S * 2, dropping(3000)), Some(2));
+            up(&mut a, t + S * 3, busy(30_000));
+            assert_eq!(up(&mut a, t + S * (2 + wait), busy(30_000)), None);
+            assert_eq!(up(&mut a, t + S * (3 + wait), busy(30_000)), Some(1));
+        }
     }
 
     #[test]

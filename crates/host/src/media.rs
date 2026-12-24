@@ -1628,6 +1628,22 @@ impl Media {
         )
     }
 
+    /// Lets both size controllers know if the picture grew from the step `before`, so that either
+    /// one shrinking it again soon counts as a size that didn't hold (see [`crate::bottleneck`]).
+    fn share_step_up(&mut self, before: usize) {
+        if !bottleneck::steps_up_shared() {
+            return;
+        }
+        let after = self.scale_step();
+        bottleneck::share_step_up(
+            Instant::now(),
+            before,
+            after,
+            &mut self.autoscale,
+            &mut self.bottleneck,
+        );
+    }
+
     /// Judges which end limits the stream (see [`crate::bottleneck`]) and shrinks the picture if
     /// the host's encoder or the browser's decoder does.
     fn check_bottleneck(&mut self, s: &TransportStats, sent: &SentFrames) {
@@ -1652,6 +1668,7 @@ impl Media {
             .as_ref()
             .filter(|(_, at)| at.elapsed() < bottleneck::CLIENT_STATS_TTL)
             .map(|(c, _)| c.clone());
+        let before = self.scale_step();
         let out = self.bottleneck.update(
             Instant::now(),
             host,
@@ -1676,6 +1693,7 @@ impl Media {
         }
         if let Some(step) = out.step {
             tracing::info!(step, "bottleneck: encoding at a new size");
+            self.share_step_up(before);
             self.request_rebuild();
         }
     }
@@ -1731,6 +1749,7 @@ impl Media {
             sent_kbps: (sent.bytes * 8 / 1000) as u32,
             dropped: s.trouble.late_frames + s.trouble.lost_frames + s.trouble.send_drops > 0,
         };
+        let before = self.scale_step();
         let c = &self.config;
         let step = self.autoscale.update(
             Instant::now(),
@@ -1763,6 +1782,7 @@ impl Media {
             load.kbps,
             load.sent_kbps
         );
+        self.share_step_up(before);
         self.request_rebuild();
     }
 

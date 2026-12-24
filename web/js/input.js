@@ -50,6 +50,37 @@ export function videoPoint(clientX, clientY, rect, videoW, videoH, clamp = false
   return { x, y };
 }
 
+// Counts how often input had to wait for the motion channel to drain, and for how long.
+export class HoldCounter {
+  constructor() {
+    this.count = 0;
+    this.ms = 0;
+    this.maxMs = 0;
+    this.since = null;
+  }
+
+  // Notes at `now` whether something is waiting. One hold lasts until nothing does.
+  note(waiting, now) {
+    if (waiting) {
+      if (this.since == null) {
+        this.since = now;
+        this.count++;
+      }
+    } else if (this.since != null) {
+      const ms = now - this.since;
+      this.ms += ms;
+      this.maxMs = Math.max(this.maxMs, ms);
+      this.since = null;
+    }
+  }
+
+  // The totals at `now`, with a hold still going on counted up to then.
+  totals(now) {
+    const ms = this.since == null ? 0 : now - this.since;
+    return { holds: this.count, heldMs: +(this.ms + ms).toFixed(1), maxMs: +Math.max(this.maxMs, ms).toFixed(1) };
+  }
+}
+
 export class InputCapture {
   constructor({ session, video, video2 = null, stage, onHotkey, keyTarget = null, onKeySent = null, onReleaseAll = null, displaySize = null, displaySize2 = null, zoom = null, onBeforePaste = null, blocked = null, pageZoomed = null }) {
     this.blocked = blocked; // page UI is in use: nothing goes to the host
@@ -106,6 +137,15 @@ export class InputCapture {
     this.padTimer = 0;
     this.motionTimer = 0;
     this.motionSentAt = -Infinity;
+    this.mouseHolds = new HoldCounter();
+    this.padHolds = new HoldCounter();
+  }
+
+  // How often and how long mouse (or touch) motion and gamepad sticks waited for the motion channel,
+  // for the diagnostic log.
+  heldMotion() {
+    const now = performance.now();
+    return { mouse: this.mouseHolds.totals(now), pads: this.padHolds.totals(now) };
   }
 
   get locked() {
@@ -291,7 +331,10 @@ export class InputCapture {
   // Sends pending motion if the channel has room.
   flushMotion() {
     const m = this.motion;
-    if (!m.abs && !m.dx && !m.dy) return;
+    if (!m.abs && !m.dx && !m.dy) {
+      this.mouseHolds.note(false, performance.now()); // what waited was dropped, or came to nothing
+      return;
+    }
     this.motionSentAt = performance.now();
     if (m.abs) {
       const seq = this.absSeq = (this.absSeq + 1) & 0xffff;
@@ -308,6 +351,8 @@ export class InputCapture {
       m.dx -= dx;
       m.dy -= dy;
     }
+    const waiting = !!(m.abs || m.dx || m.dy) && this.session.motionFull();
+    this.mouseHolds.note(waiting, performance.now());
   }
 
   // Re-sends the resting position on the reliable channel.
@@ -463,6 +508,7 @@ export class InputCapture {
     this.releaseEpoch++;
     this.onReleaseAll?.();
     this.motion = { dx: 0, dy: 0, abs: null };
+    this.padHolds.note(false, performance.now()); // a hidden page stops polling them
     this.rel(P.releaseAll());
   }
 
@@ -483,6 +529,7 @@ export class InputCapture {
     if (!navigator.getGamepads) return false;
     const now = performance.now();
     let any = false;
+    let waiting = false;
     for (const pad of navigator.getGamepads()) {
       if (!pad || !pad.connected || pad.index >= MAX_PADS) continue;
       any = true;
@@ -500,9 +547,12 @@ export class InputCapture {
           this.pads[i] = s;
           this.padSentAt[i] = now;
           this.padSeq[i] = seq;
+        } else if (last && s.buttons === last.buttons) {
+          waiting ||= this.session.motionFull();
         }
       }
     }
+    this.padHolds.note(waiting, now);
     return any;
   }
 

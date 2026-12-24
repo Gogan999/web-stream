@@ -9,6 +9,7 @@ function fakeSession() {
   return {
     sent, blocked: false,
     canSend(label) { return label !== 'input-motion' || !this.blocked; },
+    motionFull() { return this.blocked; },
     sendInput(label, buf) { if (!this.canSend(label)) return false; sent.push({ label, ...decode(buf) }); return true; },
   };
 }

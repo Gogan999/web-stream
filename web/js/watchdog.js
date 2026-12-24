@@ -4,21 +4,40 @@
 // The absence of decoded frames says nothing by itself: on a still desktop the host repeats the
 // picture only about once a second, while padding and resent packets keep the byte count growing.
 // "Bytes but no frame for a second" is then the normal state. So a stall is timed from what came
-// in and was not decoded, in two ways:
+// in and was not decoded:
 //
 // - Complete frames (`framesReceived`) keep coming and none is decoded: the decoder is stuck or
 //   waits for a keyframe. Padding never completes a frame, and one frame a second is not "keeps
 //   coming" (STEADY_GAP_MS), so a still desktop can't look like this and STALL_MS can be short.
-// - Only bytes keep coming. That may be padding, one lost packet of a still picture (missed only
-//   when the next repeat shows the gap, up to a second later), or a large keyframe still crossing
-//   a slow link, where asking for another would start it over. No counter tells these from a
-//   stream broken by loss, so this waits SLOW_STALL_MS, about as long as a stall always took to
-//   be noticed (3-5 s). Browsers without `framesReceived` only have this way.
+// - One complete frame came and is still not decoded BROKEN_MS later. That is the still desktop
+//   whose decoder is stuck; the limit leaves room for the next repeat to be decoded.
+// - Packets are missing (`packetsLost`, `nackCount`) and nothing has decoded for BROKEN_MS since:
+//   the stream is broken by loss. A resend that arrives ends it, and even at 3% loss and 200 ms of
+//   round trip one packet has to be lost five times over to take that long. Losing the last packet
+//   of a still picture starts nothing until the next repeat shows the gap. It takes a second look
+//   to be sure of a loss that was counted together with a decoded frame, since that frame may be
+//   the very one the resend completed: either the count grows again (the browser repeats its NACKs)
+//   or original packets keep coming with nothing decoded, which a still desktop's don't.
+// - Only bytes keep coming, with nothing missing. That is padding, or a large keyframe still
+//   crossing a slow link, where asking for another would start it over. Two whole repeats of a
+//   still picture can also be lost before a third shows it. So this waits SLOW_STALL_MS, as does
+//   loss before the first picture: that one is the large keyframe, and the browser asks for another
+//   by itself (PLI) while it has none. Browsers without the counters above only have this way.
+//
+// So a picture in motion that stops is asked about within 2 s. On a still desktop, whose repeats
+// come a second apart, the time counts from the repeat that shows something is wrong: nothing that
+// arrives before it differs from a picture that merely didn't change.
+//
+// Measurement switch (GOAL-50): the page address with `?WS_G50_WATCHDOG=old` turns the second and
+// third way off, as before them. The page reads it once; it is no environment variable because the
+// host has no part in this.
 
 // How often to look (main.js): often enough that finding a stall takes little longer than its
 // limit.
 export const POLL_MS = 250;
 export const STALL_MS = 1000;
+// A little under five polls, so that a poll that comes a few ms early doesn't cost one more.
+export const BROKEN_MS = 1200;
 // Room for a still desktop to lose two repeats in a row and have them resent once the third shows
 // the gap: over 3 s without a frame, and nothing wrong.
 export const SLOW_STALL_MS = 3500;
@@ -30,6 +49,14 @@ const STEADY_GAP_MS = 600;
 // Bytes further apart than this are not one stall: the link was down. Over the longest gap
 // between repeats plus a poll.
 const QUIET_MS = 1500;
+// Asking helps only while something comes in. On a still desktop without padding that is once a
+// second, and waiting for the poll that sees it would cost up to a second more.
+const LIVE_MS = 1000;
+
+// The watchdog's options for a page opened with `params` (see the switch above).
+export function watchdogOptions(params) {
+  return { broken: params.get('WS_G50_WATCHDOG')?.trim().toLowerCase() !== 'old' };
+}
 
 // How long something has kept arriving: from its first arrival, starting over after a gap.
 class Arrivals {
@@ -52,13 +79,16 @@ class Arrivals {
 }
 
 export class StallWatchdog {
-  constructor({ stallMs = STALL_MS, slowMs = SLOW_STALL_MS, retryMs = RETRY_MS } = {}) {
+  constructor({ stallMs = STALL_MS, brokenMs = BROKEN_MS, slowMs = SLOW_STALL_MS, retryMs = RETRY_MS, broken = true } = {}) {
     this.stallMs = stallMs;
+    this.brokenMs = broken ? brokenMs : Infinity;
     this.slowMs = slowMs;
     this.retryMs = retryMs;
     // What came in since a frame was last decoded.
     this.frames = new Arrivals(STEADY_GAP_MS);
     this.bytes = new Arrivals(QUIET_MS);
+    // Original packets (not resends or padding) since a loss.
+    this.media = new Arrivals(STEADY_GAP_MS);
     this.reset();
   }
 
@@ -70,6 +100,10 @@ export class StallWatchdog {
   clear() {
     this.frames.clear();
     this.bytes.clear();
+    this.media.clear();
+    // When a complete frame came, and when packets went missing, with nothing decoded since.
+    this.undecodedAt = null;
+    this.lostAt = null;
     this.asked = null;
   }
 
@@ -84,23 +118,54 @@ export class StallWatchdog {
       bytes: video.bytesReceived ?? 0,
       received: video.framesReceived ?? 0,
       decoded: video.framesDecoded ?? 0,
+      lost: video.packetsLost ?? 0,
+      nacks: video.nackCount ?? 0,
+      // `packetsReceived` includes the resend stream, which carries the padding too. Without its
+      // own count the two can't be told apart.
+      originals: video.retransmittedPacketsReceived != null ? (video.packetsReceived ?? 0) - video.retransmittedPacketsReceived : 0,
     };
     const prev = this.last;
     this.last = cur;
     if (!prev) return false;
-    // A frame was decoded, or the counts are those of a new connection.
-    if (cur.decoded !== prev.decoded || cur.bytes < prev.bytes) {
+    if (cur.bytes < prev.bytes) { // the counts are those of a new connection
       this.clear();
       return false;
     }
-    // Asking helps only while something comes in: on a dead link the requests would queue up and
-    // all reach the host when it returns.
-    if (cur.bytes === prev.bytes) return false;
-    const slow = this.bytes.add(now) >= this.slowMs;
-    const stuck = cur.received > prev.received && this.frames.add(now) >= this.stallMs;
-    if (!slow && !stuck) return false;
+    const lost = cur.decoded > 0 && (cur.lost > prev.lost || cur.nacks > prev.nacks);
+    if (cur.decoded !== prev.decoded) {
+      this.clear();
+      if (lost) this.media.add(now);
+      return false;
+    }
+    let slow = false;
+    let stuck = false;
+    if (cur.bytes !== prev.bytes) {
+      // An outage: what was missing before it may only be on its way.
+      if (this.bytes.latest != null && now - this.bytes.latest > QUIET_MS) {
+        this.undecodedAt = null;
+        this.lostAt = null;
+      }
+      slow = this.bytes.add(now) >= this.slowMs;
+      if (cur.received > prev.received) {
+        stuck = this.frames.add(now) >= this.stallMs;
+        this.undecodedAt ??= now;
+      }
+    }
+    if (lost) this.lostAt ??= now;
+    if (cur.originals > prev.originals && (lost || this.media.latest != null)) this.media.add(now);
+    if (!slow && !stuck && !this.isBroken(now)) return false;
     if (this.asked != null && now - this.asked < this.retryMs) return false;
     this.asked = now;
     return true;
+  }
+
+  // Whether a frame, or a missing packet, has been waited for too long on a link that is alive.
+  isBroken(now) {
+    if (this.bytes.latest == null || now - this.bytes.latest > LIVE_MS) return false;
+    const since = (at) => (at == null ? 0 : now - at);
+    // The time original packets kept coming, not the time since the first: one repeat of a still
+    // picture is not a stream that goes on without being decoded.
+    const came = this.media.latest - this.media.first;
+    return Math.max(since(this.undecodedAt), since(this.lostAt), came) >= this.brokenMs;
   }
 }

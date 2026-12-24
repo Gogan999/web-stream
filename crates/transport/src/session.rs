@@ -14,6 +14,7 @@ use str0m::rtp::Extension;
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 use ws_proto::{AudioPacket, EncodedFrame, VideoCodec, channels};
 
+use crate::probe::{DesiredBitrate, Resends};
 use crate::redundancy::Redundancy;
 use crate::{Error, TransportConfig, TransportEvent, TransportStats};
 
@@ -80,6 +81,8 @@ pub struct Session {
     dtx_run: DtxRun,
     /// RTP packets of all streams, resends and probes included, sent since the last stats report.
     rtp_sent: u64,
+    /// Kept only while diagnostics are on.
+    resends: Resends,
     channels: HashMap<ChannelId, &'static str>,
     /// Media can flow: DTLS is up and ICE is not disconnected.
     connected: bool,
@@ -88,7 +91,7 @@ pub struct Session {
     down: bool,
     max_resend_age: Duration,
     max_send_delay: Duration,
-    max_bitrate_bps: u64,
+    desired: DesiredBitrate,
 }
 
 /// One thing str0m produced, handed to the sink given to [`Session::poll`] as it is produced.
@@ -162,13 +165,14 @@ impl Session {
             force_redundancy: None,
             dtx_run: DtxRun::default(),
             rtp_sent: 0,
+            resends: Resends::default(),
             channels: chans,
             connected: false,
             dtls_up: false,
             down: false,
             max_resend_age: config.max_resend_age,
             max_send_delay: config.max_send_delay,
-            max_bitrate_bps: config.max_bitrate_bps,
+            desired: DesiredBitrate::new(config.max_bitrate_bps),
             lanes: Default::default(),
         };
         Ok((session, offer.to_sdp_string()))
@@ -194,15 +198,24 @@ impl Session {
         for mid in self.video {
             if let Some(tx) = self.rtc.direct_api().stream_tx_by_mid(mid, None) {
                 tx.set_rtx_cache(RTX_CACHE_PACKETS, self.max_resend_age, Some(0.15));
+                if let Some(ssrc) = tx.rtx() {
+                    self.resends.watch(*ssrc);
+                }
             }
         }
-        self.set_max_bitrate(self.max_bitrate_bps);
+        self.apply_desired_bitrate();
         Ok(())
     }
 
     pub fn set_max_bitrate(&mut self, bps: u64) {
-        self.max_bitrate_bps = bps;
+        self.desired.set_ceiling(bps);
+        self.apply_desired_bitrate();
+    }
+
+    /// Tells str0m how much to probe for; see [`DesiredBitrate`].
+    fn apply_desired_bitrate(&mut self) {
         if self.pending.is_none() {
+            let bps = self.desired.bps();
             self.rtc.bwe().set_desired_bitrate(Bitrate::bps(bps));
         }
     }
@@ -477,7 +490,11 @@ impl Session {
                     }
                 }
                 Ok(Output::Transmit(t)) => {
-                    self.rtp_sent += u64::from(is_rtp(&t.contents));
+                    let rtp = is_rtp(&t.contents);
+                    self.rtp_sent += u64::from(rtp);
+                    if rtp && ws_diag::enabled() {
+                        self.resends.sent(&t.contents, Instant::now());
+                    }
                     out(Step::Transmit {
                         proto: t.proto,
                         source: t.source,
@@ -606,6 +623,12 @@ impl Session {
             }),
             Event::PeerStats(s) => {
                 let bwe = s.bwe_tx.map(|b| b.as_u64());
+                self.note_resends(bwe);
+                // The start-up probes wait for the keys, so reports before that do not count.
+                if self.dtls_up {
+                    self.desired.report(bwe, s.bytes_tx, s.timestamp);
+                    self.apply_desired_bitrate();
+                }
                 let was = self.redundant_audio();
                 // Counted here rather than taken from str0m's per-stream totals: those arrive after
                 // this event, so they would be a second behind the loss they belong to.
@@ -644,6 +667,24 @@ impl Session {
             tracing::info!(on, ?loss, ?lost, cause, "redundant audio");
         }
         on
+    }
+
+    /// Logs what went out on the resend streams since the last stats report, which is where str0m's
+    /// probes show, with the estimate `bwe` now and the desired bitrate in force until now.
+    fn note_resends(&mut self, bwe: Option<u64>) {
+        if let Some(resent) = self.resends.take() {
+            let burst = resent.largest;
+            ws_diag::diag!(
+                "probe",
+                "pkts={} bytes={} burst_pkts={} burst_bytes={} burst_ago_ms={} desired_bps={} bwe_bps={bwe:?}",
+                resent.packets,
+                resent.bytes,
+                burst.packets,
+                burst.bytes,
+                burst.start.elapsed().as_millis(),
+                self.desired.bps()
+            );
+        }
     }
 
     fn label(&self, id: ChannelId) -> Option<&'static str> {
@@ -908,6 +949,38 @@ mod tests {
             assert!(report(sent));
         }
         assert!(!report(1000));
+    }
+
+    #[test]
+    fn once_connected_the_estimate_sizes_the_probes() {
+        let mut session = session_with_red();
+        let ceiling = TransportConfig::default().max_bitrate_bps;
+        session.desired = DesiredBitrate::with_follow(ceiling, true);
+        let report = |session: &mut Session| {
+            session.translate(Event::PeerStats(str0m::stats::PeerStats {
+                peer_bytes_rx: 0,
+                peer_bytes_tx: 0,
+                bytes_rx: 0,
+                bytes_tx: 0,
+                timestamp: Instant::now(),
+                bwe_tx: Some(Bitrate::mbps(4)),
+                egress_loss_fraction: None,
+                ingress_loss_fraction: None,
+                rtt: None,
+                selected_candidate_pair: None,
+            }));
+            session.desired.bps()
+        };
+        for _ in 0..10 {
+            assert_eq!(report(&mut session), ceiling, "not connected yet");
+        }
+        session.translate(Event::Connected);
+        for _ in 0..3 {
+            assert_eq!(report(&mut session), ceiling, "start-up probes");
+        }
+        assert_eq!(report(&mut session), 3_800_000);
+        session.set_max_bitrate(2_000_000);
+        assert_eq!(session.desired.bps(), 2_000_000);
     }
 
     #[test]

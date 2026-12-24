@@ -13,6 +13,7 @@ use ws_nvenc_sys as nv;
 
 use super::Gpu;
 use super::encode::nv12_texture;
+use super::gputime::GpuTimer;
 use crate::{CaptureError, Result};
 
 pub(crate) use crate::nvenc::DPB_FRAMES;
@@ -24,6 +25,7 @@ pub(crate) type NvEncoder<M> = crate::nvenc::NvEncoder<D3d, M>;
 pub(crate) struct D3d {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    timer: Option<GpuTimer>,
 }
 
 impl D3d {
@@ -31,6 +33,7 @@ impl D3d {
         Self {
             device: gpu.device.clone(),
             context: gpu.context.clone(),
+            timer: gpu.timer.clone(),
         }
     }
 }
@@ -56,10 +59,16 @@ impl crate::nvenc::Device for D3d {
     }
 
     fn copy(&self, buffer: &ID3D11Texture2D, src: &ID3D11Texture2D) -> Result<()> {
-        unsafe {
-            self.context.CopyResource(buffer, src);
-            self.context.Flush();
+        if let Some(t) = &self.timer {
+            t.slot_start();
         }
+        // SAFETY: two textures of the context's own device, of the same size and format.
+        unsafe { self.context.CopyResource(buffer, src) };
+        if let Some(t) = &self.timer {
+            t.slot_end();
+        }
+        // SAFETY: a call on a live context, with nothing passed.
+        unsafe { self.context.Flush() };
         Ok(())
     }
 

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
@@ -53,6 +53,13 @@ impl Drop for CursorSession {
     }
 }
 
+/// The pointer and when it was read, for the `cursor_send` line of the diagnostic log.
+#[derive(Debug, Clone)]
+struct Polled {
+    state: CursorState,
+    at: Instant,
+}
+
 struct CursorThread {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -60,7 +67,7 @@ struct CursorThread {
 
 impl CursorThread {
     /// `None` if the thread can't be started.
-    fn start(out: watch::Sender<Option<CursorState>>) -> Option<Self> {
+    fn start(out: watch::Sender<Option<Polled>>) -> Option<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let thread = std::thread::Builder::new()
@@ -70,11 +77,12 @@ impl CursorThread {
                     return;
                 };
                 while !flag.load(Ordering::Relaxed) {
+                    let at = Instant::now();
                     if let Some(state) = reader() {
                         out.send_if_modified(|cur| {
-                            let changed = cur.as_ref() != Some(&state);
+                            let changed = cur.as_ref().map(|p| &p.state) != Some(&state);
                             if changed {
-                                *cur = Some(state);
+                                *cur = Some(Polled { state, at });
                             }
                             changed
                         });
@@ -169,18 +177,25 @@ fn shape_message(look: &CursorLook, images: &HashSet<u32>) -> CursorShape {
 
 async fn send_loop(
     transport: Transport,
-    mut cursor: watch::Receiver<Option<CursorState>>,
+    mut cursor: watch::Receiver<Option<Polled>>,
     mut target: watch::Receiver<CursorTarget>,
 ) {
     let mut sent = Sent::default();
+    // What this round is for, for the diagnostic log. Only after `poll` is the time since the
+    // pointer was read a latency: the others send an old reading again.
+    let mut why = "poll";
     loop {
         let t = *target.borrow_and_update();
         if t.origin.is_none() {
             sent = Sent::default();
         }
-        let state = cursor.borrow_and_update().clone();
+        let polled = cursor.borrow_and_update().clone();
+        let at = polled.as_ref().map(|p| p.at);
         let mut refused = false;
-        for (msg, commit) in state.map(|s| updates(&sent, &s, t)).unwrap_or_default() {
+        for (msg, commit) in polled
+            .map(|p| updates(&sent, &p.state, t))
+            .unwrap_or_default()
+        {
             let json = match serde_json::to_vec(&msg) {
                 Ok(j) => j,
                 Err(e) => {
@@ -189,7 +204,16 @@ async fn send_loop(
                 }
             };
             match transport.send_data(channels::CONTROL, false, json).await {
-                Ok(true) => sent.apply(commit),
+                Ok(true) => {
+                    if let (Commit::Position((x, y)), Some(at)) = (&commit, at) {
+                        ws_diag::diag!(
+                            "cursor_send",
+                            "x={x} y={y} why={why} since_poll_ms={:.2}",
+                            at.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    sent.apply(commit);
+                }
                 Ok(false) | Err(Error::ChannelNotOpen(_)) => refused = true,
                 Err(Error::Stopped) => return,
                 Err(e) => {
@@ -203,12 +227,23 @@ async fn send_loop(
                 _ = tokio::time::sleep(RETRY) => {}
                 r = target.changed() => if r.is_err() { return },
             }
+            why = "retry";
             continue;
         }
-        tokio::select! {
-            r = cursor.changed() => if r.is_err() { return },
-            r = target.changed() => if r.is_err() { return },
-        }
+        why = tokio::select! {
+            r = cursor.changed() => {
+                if r.is_err() {
+                    return;
+                }
+                "poll"
+            }
+            r = target.changed() => {
+                if r.is_err() {
+                    return;
+                }
+                "target"
+            }
+        };
     }
 }
 

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cssCursor, decodeImage, overlayBox } from '../../js/cursor.js';
+import { CursorView, cssCursor, decodeImage, overlayBox } from '../../js/cursor.js';
 
 test('standard shapes use the browser cursor; others the host image', () => {
   assert.equal(cssCursor('nwse-resize', null), 'nwse-resize');
@@ -35,4 +35,48 @@ test('overlay sits at the host position, scaled with the picture', () => {
   assert.ok(hot.left < 0 && hot.top < 218.75);
   assert.equal(overlayBox({ x: -1, y: 5 }, image, display, { width: 1000, height: 1000 }, 1920, 1080), null, 'on another display');
   assert.equal(overlayBox({ x: 5, y: 5 }, null, display, { width: 1000, height: 1000 }, 1920, 1080), null);
+});
+
+test('drawn positions are reported as the host sent them, now and then, and only when shown', (t) => {
+  let now = 1000;
+  let frame = null;
+  t.mock.method(performance, 'now', () => now);
+  const globals = {
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: (cb) => { frame = cb; return 1; },
+    cancelAnimationFrame() {},
+  };
+  const kept = Object.keys(globals).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  Object.assign(globalThis, globals);
+  t.after(() => kept.forEach(([k, d]) => (d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k])));
+
+  const drawn = [];
+  const video = {
+    addEventListener() {}, style: {}, clientWidth: 1920, clientHeight: 1080, videoWidth: 1920, videoHeight: 1080,
+    offsetLeft: 0, offsetTop: 0,
+  };
+  const overlay = { style: {}, getAttribute: () => 'data:', hidden: true };
+  const view = new CursorView({
+    video, overlay, displaySize: () => ({ width: 1920, height: 1080 }), shift: () => ({ x: -100, y: 0 }), onDrawn: (d) => drawn.push(d),
+  });
+  view.images.set(1, { url: 'data:', width: 32, height: 32, hotX: 0, hotY: 0 });
+  // Moves the pointer, and runs the frame it asked for `wait` ms later.
+  const move = (x, wait) => {
+    view.onControl({ type: 'cursorPosition', x, y: 50 });
+    now += wait;
+    frame();
+  };
+  view.onControl({ type: 'cursorShape', kind: 'custom', id: 1 });
+  move(300, 4);
+  assert.deepEqual(drawn, [{ x: 300, y: 50, recvToDrawMs: 4 }]);
+  move(301, 5);
+  assert.equal(drawn.length, 1, 'too soon after the last');
+  now += 100;
+  view.schedule();
+  frame();
+  assert.equal(drawn.length, 1, 'nothing new was drawn');
+  move(50, 5);
+  assert.equal(drawn.length, 1, 'off the display');
+  move(302, 6);
+  assert.deepEqual(drawn[1], { x: 302, y: 50, recvToDrawMs: 6 });
 });

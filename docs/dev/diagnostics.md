@@ -34,7 +34,9 @@ connect, reproduce, then Settings > Save diag log.
 
 | kind | what it says |
 |---|---|
-| `dxgi` | Desktop Duplication delivered an image: gap since the last, `acc` updates folded into it (>1 means DWM produced frames we missed), convert time, `direct` whether the captured image was converted without copying it first, `in_slot` whether the result went straight into the encoder's input texture. Both `true` is one full-frame GPU pass; each `false` adds one (`WS_G50_PASSES=old` makes both `false`; Media Foundation encoders always have `in_slot=false`) |
+| `dxgi` | Desktop Duplication delivered an image: gap since the last, `acc` updates folded into it (>1 means DWM produced frames we missed), `convert_ms` the time to issue the convert, `direct` whether the captured image was converted without copying it first, `in_slot` whether the result went straight into the encoder's input texture. Both `true` is one full-frame GPU pass; each `false` adds one (`WS_G50_PASSES=old` makes both `false`; Media Foundation encoders always have `in_slot=false`); `present_ms` from DWM presenting it (the frame info's `LastPresentTime`) to `AcquireNextFrame` handing it over, on the same performance counter. An image that came while the capture thread was busy or asleep waits in there too, so compare it with the display's refresh interval. The first image after an open or a switch can have been up for a long time; -1 = no time |
+| `gpu_time` | What the GPU did for one frame, by its own timestamps; about one encoded frame in 10, written a frame or more later (Windows only). `idx` as in `frame`, `copy_us` the desktop copy, `blt_us` the convert (`VideoProcessorBlt`), `slot_us` the copy into the encoder's slot, `work_us` the three together, (a pass that `dxgi` says was left out, by `direct` or `in_slot`, has about 0, and with `in_slot=true` so has `wait_us`), `wait_us` between the end of the convert and the start of the slot copy (the frame held, or the GPU busy with something else), `slot_gpu_us` when the slot copy started on the GPU's clock, `slot_cpu_us` when it was handed over on the host's (as `submit_at_us` in `frame`). The two clocks have no common zero: only how their difference changes between frames says something. `disjoint=true` = the GPU's clock changed on the way, no times; `error=` a failed read; `unavailable=` no such queries on this GPU. A pass that another program's work interrupts counts that work too, and the encoder's engine is not in here |
+| `cursor_send` | A pointer position went to the browser (relative mouse mode): `x` `y` as sent, `since_poll_ms` from the poll that saw it to the data channel taking it, `why` it was sent: `poll` (the pointer moved), or `target` (the display, channel or mouse mode changed) and `retry` (the channel had refused a message), where the reading can be old. The wait for the poll itself, up to 8 ms, is not in it |
 | `convert_direct_refused` | The driver refused to convert the captured image itself, with the `error`; it is copied first until the stream is resized or the encoder rebuilt, when the direct way is tried again (so the line can come more than once). A GPU that was reset or removed is not a refusal: that is a `capture_error` |
 | `dxgi_lost` | Windows took Desktop Duplication away (lock screen, UAC prompt, mode change), or `WS_G50_FORCE_LOST_EVERY_MS` pretended so. No fields |
 | `capture_error` | A GPU or encoder error; the encoder is being rebuilt, or if Windows doesn't list the display right now (a driver reset can hide it), as soon as it does. The fourth within 30 s stops the capture instead |
@@ -88,7 +90,10 @@ same for sound: gaps filled, packets discarded and lost, stretching, buffer
 time), `decoder` (on change; a switch to a software decoder is a clue),
 `frame_gap` (no new frame shown for over 50 ms), `pair` (RTT), `host_stats` (the
 host's once-a-second `videoStats`), `stall_ask` (the page asked the host for a
-keyframe because video arrives and nothing decodes), `input_held` (below).
+keyframe because video arrives and nothing decodes), `input_held` (below),
+`cursor_draw` (relative mouse mode: a pointer position, `x` `y` as the host sent
+it, was put on the page; `recvToDrawMs` from its message to then; at most one
+every 100 ms, and the screen shows it with that frame).
 
 `input_held` counts how often input motion had to wait in the page because
 more than 1024 bytes were still queued on the motion channel: `holds` waits
@@ -151,3 +156,20 @@ sound in the browser: it reported no audio counters
 No trouble here doesn't prove the sound was clean: faults in the captured sound
 or after the browser's buffer (the speaker, Bluetooth, the iPhone's microphone
 mode) don't show.
+
+## Summaries
+
+`web/test/hardware/diaglog.mjs` reads both logs. `hostCounters(parseLog(text), from, to)` counts a
+window of the host's (Unix ms), with these latencies among them (`p50`, `p95`, `p99`, `max`):
+
+- `presentToAcquireMs`: DWM's present to capture having the image.
+- `gpu`: the `gpu_time` lines joined with their frames. `workMs` is what the GPU did,
+  `totalMs` capture to encoded, `notWorkMs` the difference; `queueMs` is how much longer than the
+  quickest frames before and after it the slot copy waited to start (a steady drift between the two
+  clocks is taken out), and `encodeMs` runs from the end of that copy to the encoder's completion
+  event. A wait every frame has is in `encodeMs`, not in `queueMs`.
+- `cursorSendMs`: the host's part of the cursor latency.
+
+`cursorLatency(hostLog, browserLog, from, to)` gives the whole of it, from the host's poll to the
+browser's drawing, with its parts. It matches positions by wall-clock time, to about 1 ms, so run
+both on one PC or sync their clocks first.

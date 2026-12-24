@@ -266,11 +266,27 @@ impl Converter {
         let input = self.input.as_mut().expect("input just created");
         let out_view = input.out_view(&self.video_device, target.unwrap_or(&self.output))?;
 
+        let timer = gpu.timer.as_ref();
+        if let Some(t) = timer {
+            t.convert_start();
+        }
+        // The GPU has the image where the encoder reads it: nothing is left to do for the slot.
+        let done = || {
+            let Some(t) = timer else { return };
+            t.converted();
+            if target.is_some() {
+                t.in_slot();
+            }
+        };
         if self.direct {
+            if let Some(t) = timer {
+                t.copied();
+            }
             let converted = input_view(&self.video_device, &input.enumerator, frame)
                 .and_then(|view| blt(&self.video_context, &input.processor, &view, &out_view));
             match converted {
                 Ok(()) => {
+                    done();
                     // The image goes back to Windows next: the GPU must have the work by then.
                     // SAFETY: no preconditions.
                     unsafe { gpu.context.Flush() };
@@ -288,7 +304,11 @@ impl Converter {
         let (copy, view) = input.copy(gpu, &self.video_device)?;
         // SAFETY: the copy was made with the frame's size and format, on the same device.
         unsafe { gpu.context.CopyResource(&copy, frame) };
+        if let Some(t) = timer {
+            t.copied();
+        }
         blt(&self.video_context, &input.processor, &view, &out_view)?;
+        done();
         if target.is_some() {
             // Copying into the encoder's texture did this; nothing else starts the GPU here.
             // SAFETY: no preconditions.

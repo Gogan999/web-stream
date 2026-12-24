@@ -112,6 +112,11 @@ export function counterDelta(entries, from, to, kind, key) {
 
 const round = (v, d = 2) => (v == null ? null : Math.round(v * 10 ** d) / 10 ** d);
 const stats = (xs) => ({ n: xs.length, min: xs.length ? Math.min(...xs) : null, p50: percentile(xs, 50), max: xs.length ? Math.max(...xs) : null });
+// Percentiles of a latency, for the ones judged by their tail as well as their middle.
+const spread = (xs) => ({
+  n: xs.length, p50: round(percentile(xs, 50)), p95: round(percentile(xs, 95)), p99: round(percentile(xs, 99)),
+  max: xs.length ? round(xs.reduce((a, b) => Math.max(a, b))) : null,
+});
 const tally = (xs) => xs.reduce((o, k) => ((o[k] = (o[k] ?? 0) + 1), o), {});
 
 // The IDRs in the window that start a new picture size, display or stream (the first frame after a
@@ -184,10 +189,121 @@ function pacerAge(entries) {
   return { p50: percentile(ages, 50), p95: percentile(ages, 95), p99: percentile(ages, 99), max: ages.length ? Math.max(...ages) : null };
 }
 
+// A frame's submit_at_us comes this soon after the gpu_time line's slot_cpu_us of the same frame, us.
+const SUBMIT_US = 50000;
+// How far around a frame to look for the quickest starts of a slot copy, us: long enough for some of
+// them to find the GPU free, short enough that the two clocks drift apart at a steady rate.
+const CLOCK_US = 5e6;
+// Two starts further apart than this, us, were read on different GPUs' clocks.
+const OTHER_CLOCK_US = 1e6;
+
+// What the GPU did in the window [from, to) against how long its frames took (A1, A2), from the
+// sampled `gpu_time` lines (crates/capture/src/win/gputime.rs). All in ms:
+//   copy, blt, slot, work: the passes, and the three together
+//   wait: between the end of the Blt and the start of the slot copy, on the GPU's clock
+//   total: capture to encoded (held + pre + slot + submit + event + bits), of the same frames
+//   notWork: total - work, the part these passes can't explain
+//   queue: from handing over the slot copy to the GPU starting it, beyond the quickest of the frames
+//     within CLOCK_US. The clocks of the GPU and the CPU have no common zero, so only the difference
+//     between frames is known: a wait that every frame has does not show. They don't run at quite the
+//     same rate either (50 ppm is 0.25 ms in 5 s), so a frame is held against the lowest line from
+//     one before it to one after it. No steady drift can lift that line above the starts that didn't
+//     wait, so queue is never too high. A frame with none on one side gets 0. It
+//     includes a Blt still running from the same frame.
+//   encode: from the end of the slot copy to the completion event: the encoder, with any wait for it
+//     and the quickest start above
+// `unmatched` counts the samples with no `frame` line, `disjoint` those whose clock changed. Frames
+// are matched by index and time, since each capture pipeline counts from 0.
+export function gpuTimes(entries, from, to) {
+  const lines = cutWindow(entries, from, to).filter((e) => e.kind === 'gpu_time');
+  const timed = lines.filter((e) => num(e.f.work_us) != null).map((e) => ({
+    idx: e.f.idx,
+    work: num(e.f.work_us), wait: num(e.f.wait_us), copy: num(e.f.copy_us), blt: num(e.f.blt_us), slot: num(e.f.slot_us),
+    at: num(e.f.slot_cpu_us), start: num(e.f.slot_gpu_us) - num(e.f.slot_cpu_us),
+  })).sort((a, b) => a.at - b.at);
+
+  const wanted = new Set(timed.map((s) => s.idx));
+  const frames = new Map();
+  for (const e of entries) {
+    if (e.kind !== 'frame' || !wanted.has(e.f.idx)) continue;
+    if (!frames.has(e.f.idx)) frames.set(e.f.idx, []);
+    frames.get(e.f.idx).push(e);
+  }
+  timed.forEach((s, i) => {
+    // The samples on one side of this one, on the same clock.
+    const near = (step) => {
+      const out = [];
+      for (let j = i + step; timed[j] && Math.abs(timed[j].at - s.at) <= CLOCK_US; j += step) {
+        if (timed[j].at !== s.at && Math.abs(timed[j].start - s.start) <= OTHER_CLOCK_US) out.push(timed[j]);
+      }
+      return out;
+    };
+    const later = near(1);
+    let quickest = s.start;
+    for (const a of near(-1)) {
+      for (const b of later) quickest = Math.min(quickest, a.start + (b.start - a.start) * (s.at - a.at) / (b.at - a.at));
+    }
+    s.queue = s.start - quickest;
+    const after = (e) => num(e.f.submit_at_us) - s.at;
+    const frame = (frames.get(s.idx) ?? []).filter((e) => num(e.f.submit_at_us) != null && after(e) >= 0 && after(e) <= SUBMIT_US)
+      .sort((a, b) => after(a) - after(b))[0];
+    if (!frame) return;
+    s.total = 1000 * ['held_ms', 'pre_ms', 'slot_ms', 'submit_ms', 'event_ms', 'bits_ms'].reduce((sum, k) => sum + (num(frame.f[k]) ?? 0), 0);
+    s.notWork = s.total - s.work;
+    s.encode = num(frame.f.completed_at_us) - s.at - s.queue - s.slot;
+  });
+  const ms = (key) => spread(timed.map((s) => s[key]).filter((v) => v != null).map((v) => v / 1000));
+  return {
+    n: timed.length,
+    unmatched: timed.filter((s) => s.total == null).length,
+    disjoint: lines.filter((e) => e.f.disjoint === 'true').length,
+    copyMs: ms('copy'), bltMs: ms('blt'), slotMs: ms('slot'), workMs: ms('work'), waitMs: ms('wait'),
+    totalMs: ms('total'), notWorkMs: ms('notWork'), queueMs: ms('queue'), encodeMs: ms('encode'),
+  };
+}
+
+// A drawn position is looked for among the sends of the last second; both logs' times are cut to
+// whole ms, so a send can look up to 1 ms later than the drawing it led to.
+const DRAWN_WITHIN_MS = 1000;
+const ROUNDING_MS = 1;
+
+// Cursor latency in relative mode (A11), from the read of the pointer that saw it move to the
+// browser drawing it, in the window [from, to). `host` and `browser` are parseLog of the host's log
+// and of the one the page saves with ?diag. A position is matched to the last time the host sent it
+// before it was drawn, by wall-clock time, so both must run on one machine or have synced clocks.
+// host: read to sent; network: sent to received; draw: received to the overlay being moved (the
+// screen shows it with that frame, about one refresh later). `unmatched` counts drawn positions with
+// no send, or whose send was an old reading (cursor_send why=target or retry).
+export function cursorLatency(host, browser, from, to) {
+  const sends = new Map();
+  for (const e of host) {
+    if (e.kind !== 'cursor_send') continue;
+    const key = `${e.f.x},${e.f.y}`;
+    if (!sends.has(key)) sends.set(key, []);
+    sends.get(key).push(e);
+  }
+  const matched = [];
+  let unmatched = 0;
+  for (const e of cutWindow(browser, from, to)) {
+    if (e.kind !== 'cursor_draw') continue;
+    let d;
+    try { d = JSON.parse(e.rest); } catch { continue; } // a line cut short
+    const sent = sends.get(`${d.x},${d.y}`)?.findLast((s) => s.wall <= e.wall + ROUNDING_MS);
+    if (!sent || sent.f.why !== 'poll' || e.wall - sent.wall > DRAWN_WITHIN_MS) {
+      unmatched++;
+      continue;
+    }
+    const read = num(sent.f.since_poll_ms);
+    matched.push({ total: e.wall - sent.wall + read, host: read, network: e.wall - sent.wall - d.recvToDrawMs, draw: d.recvToDrawMs });
+  }
+  const ms = (key) => spread(matched.map((m) => m[key]));
+  return { n: matched.length, unmatched, totalMs: ms('total'), hostMs: ms('host'), networkMs: ms('network'), drawMs: ms('draw') };
+}
+
 // The host-side figures for the window [from, to): what the encoder made, what the transport dropped
 // or held back, what the browser asked for, and what the bandwidth estimate did. Kinds and fields:
-// crates/capture/src/session.rs (frame), win/pipeline.rs (hold, dxgi_lost, capture_resize,
-// capture_error, cap_cmd), crates/transport/src/session.rs (late_drop, broken_drop, bwe,
+// crates/capture/src/session.rs (frame), win/pipeline.rs (hold, dxgi, dxgi_lost, capture_resize,
+// capture_error, cap_cmd), win/gputime.rs (gpu_time), crates/host/src/cursor.rs (cursor_send), crates/transport/src/session.rs (late_drop, broken_drop, bwe,
 // video_egress, browser_keyframe_request), crates/transport/src/lib.rs (send, transport_stats,
 // keyframe_needed, frames_lost, video_queue_drop, send_drop, loop_timer_late), crates/host/src/
 // media.rs (media_event, autoscale, bottleneck, encoder_bitrate, media_slow_event).
@@ -283,6 +399,11 @@ export function hostCounters(entries, from, to) {
     autoscale: of('autoscale').map((e) => `${e.f.step}:${e.f.size}`),
     bottlenecks: tally(of('bottleneck').map((e) => e.f.limiter ?? '?')),
     encoderBitrateChanges: of('encoder_bitrate').length,
+    // How long each new desktop image was up before capture had it (A7); -1 is one without a time.
+    presentToAcquireMs: spread(of('dxgi').map((e) => num(e.f.present_ms)).filter((v) => v != null && v >= 0)),
+    // The host's part of the cursor latency (A11); cursorLatency has the rest.
+    cursorSendMs: spread(of('cursor_send').filter((e) => e.f.why === 'poll').map((e) => num(e.f.since_poll_ms)).filter((v) => v != null)),
+    gpu: gpuTimes(entries, from, to),
     dxgiLost: of('dxgi_lost').length,
     captureErrors: of('capture_error').length,
     loopTimerLate: { n: timerLate.length, max: timerLate.length ? Math.max(...timerLate) : null },

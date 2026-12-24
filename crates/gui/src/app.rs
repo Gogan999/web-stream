@@ -11,6 +11,7 @@ use ws_host::serve::{Command, Event};
 
 use crate::firstrun::{self, FirstRun};
 use crate::host::{FileStatus, Host, PairingCode, Status};
+use crate::repaint::{repaint, repaint_after};
 use crate::settings::Settings;
 use crate::settings_ui::{self, Env, Form, Tab, bar, display_label, good_color};
 use crate::update_check::{self, Updater};
@@ -63,10 +64,13 @@ impl App {
             #[cfg(windows)]
             if let Some(Event::Notice(Notice::PairingCode { .. })) = e {
                 crate::win::show_window();
+                // It may still be hidden here, but not for long.
+                ctx.request_repaint();
+                return;
             }
             #[cfg(not(windows))]
             let _ = e;
-            ctx.request_repaint();
+            repaint(&ctx);
         }));
 
         #[cfg(windows)]
@@ -79,9 +83,13 @@ impl App {
         }
         #[cfg(windows)]
         let service = {
-            let repaint = cc.egui_ctx.clone();
-            crate::service_watch::Watcher::start(host.clone(), pair, move || {
-                repaint.request_repaint()
+            let mut unseen = crate::repaint::Unseen::new(cc.egui_ctx.clone());
+            let ctx = cc.egui_ctx.clone();
+            crate::service_watch::Watcher::start(host.clone(), pair, move |changed| {
+                if changed {
+                    repaint(&ctx);
+                }
+                unseen.look()
             })
         };
 
@@ -104,14 +112,14 @@ impl App {
             Vec::new()
         });
 
-        let repaint = cc.egui_ctx.clone();
-        let upnp = upnp::mapper(move || repaint.request_repaint());
+        let ctx = cc.egui_ctx.clone();
+        let upnp = upnp::mapper(move || repaint(&ctx));
         if settings.upnp {
             upnp.want(Some(settings.forwarded_ports()));
         }
 
-        let repaint = cc.egui_ctx.clone();
-        let updater = Updater::new(&data_dir, move || repaint.request_repaint());
+        let ctx = cc.egui_ctx.clone();
+        let updater = Updater::new(&data_dir, move || repaint(&ctx));
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut form = Form::new(settings, data_dir, displays, audio_devices);
         #[cfg(windows)]
@@ -822,7 +830,7 @@ impl App {
             self.certificate_hint_ui(ui);
         }
         if pairing_until.is_some() || code.is_some() {
-            ui.ctx().request_repaint_after(Duration::from_millis(500));
+            repaint_after(ui.ctx(), Duration::from_millis(500));
         }
 
         ui.horizontal_wrapped(|ui| {
@@ -1299,7 +1307,7 @@ impl eframe::App for App {
 
         // A pending restart waits for the old host to stop.
         if self.restart {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            repaint_after(ctx, Duration::from_millis(100));
         }
     }
 

@@ -91,6 +91,7 @@ pub fn main(args: &[String]) -> anyhow::Result<String> {
 /// Logging for `service <args>`: the service writes to service.log; the session host's stdout is
 /// its host.log, the network host's network.log.
 pub fn init_logging(args: &[String]) {
+    crate::panics::log_panics();
     let logs = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -130,6 +131,25 @@ pub fn next_backoff(prev: Duration, ran: Duration) -> Duration {
         Duration::from_secs(1)
     } else {
         (prev * 2).clamp(Duration::from_secs(1), MAX_BACKOFF)
+    }
+}
+
+/// How often the supervisor looks around while things may still be moving.
+pub const SUPERVISE_POLL: Duration = Duration::from_millis(500);
+/// How long after a session change that is.
+const SUPERVISE_SETTLE: Duration = Duration::from_secs(5);
+/// How often it looks once nothing moves: a fallback, for a session change Windows didn't report.
+const SUPERVISE_QUIET: Duration = Duration::from_secs(10);
+
+/// How long the supervisor waits for the host to exit, a session change or a stop before it looks
+/// for itself: `in_console` is whether the host runs in the console's session, `since_change` the
+/// time since the last session change. Right after one, Windows may not name the console's session
+/// yet.
+pub fn supervise_wait(in_console: bool, since_change: Duration) -> Duration {
+    if in_console && since_change >= SUPERVISE_SETTLE {
+        SUPERVISE_QUIET
+    } else {
+        SUPERVISE_POLL
     }
 }
 
@@ -389,8 +409,7 @@ mod imp {
             let event = host.sas_event;
             crate::sas::install(move || super::sas::request(event));
         }
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
+        crate::footprint::multi_thread()
             .build()?
             .block_on(super::control::serve(host.pipe, host.link, host.opts))
     }
@@ -411,8 +430,7 @@ mod imp {
                 .write_all(&[1])
                 .map_err(|e| anyhow::anyhow!("write the alive pipe: {e}"))?;
         }
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
+        crate::footprint::multi_thread()
             .build()?
             .block_on(async move {
                 // SAFETY: the service handed this process the pipe's client end, overlapped, and
@@ -570,6 +588,15 @@ mod tests {
             next_backoff(MAX_BACKOFF, HEALTHY_RUN),
             Duration::from_secs(1)
         );
+    }
+
+    #[test]
+    fn the_supervisor_sleeps_only_when_nothing_moves() {
+        let long = Duration::from_secs(3600);
+        assert_eq!(supervise_wait(true, long), SUPERVISE_QUIET);
+        assert_eq!(supervise_wait(false, long), SUPERVISE_POLL);
+        assert_eq!(supervise_wait(true, Duration::ZERO), SUPERVISE_POLL);
+        assert_eq!(supervise_wait(true, SUPERVISE_SETTLE), SUPERVISE_QUIET);
     }
 
     #[test]

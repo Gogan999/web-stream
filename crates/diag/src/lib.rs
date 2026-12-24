@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Lines waiting for the writer thread.
 const QUEUE: usize = 16 * 1024;
@@ -99,27 +99,23 @@ fn target(value: Option<&OsStr>, marker: impl FnOnce() -> bool) -> Option<Target
     }
 }
 
-/// The writer thread: writes the queued lines to `out` until the queue closes, and how many were
-/// dropped whenever it has been quiet for a while.
+/// The writer thread: writes the queued lines to `out` until the queue closes, and after each batch
+/// how many were dropped.
 fn write_lines(rx: Receiver<String>, out: &mut impl Write, dropped: &AtomicU64) {
-    loop {
-        match rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(line) => {
-                let _ = writeln!(out, "{line}");
-                while let Ok(line) = rx.try_recv() {
-                    let _ = writeln!(out, "{line}");
-                }
-                let _ = out.flush();
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let _ = out.flush();
-                let dropped = dropped.swap(0, Ordering::Relaxed);
-                if dropped > 0 {
-                    let _ = writeln!(out, "- - diag_dropped lines={dropped}");
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+    // No timeout: a timer here would wake the process it measures (GOAL-50 E12).
+    while let Ok(line) = rx.recv() {
+        let _ = writeln!(out, "{line}");
+        while let Ok(line) = rx.try_recv() {
+            let _ = writeln!(out, "{line}");
         }
+        // Lines are dropped only while the queue is full, so the lines still in it usually bring the
+        // count here. One counted just after this waits for the next line, and is never reported if
+        // none comes.
+        let dropped = dropped.swap(0, Ordering::Relaxed);
+        if dropped > 0 {
+            let _ = writeln!(out, "- - diag_dropped lines={dropped}");
+        }
+        let _ = out.flush();
     }
 }
 
@@ -168,6 +164,8 @@ fn open() -> Option<Sink> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     fn sink(queue: usize) -> (Sink, Receiver<String>) {
@@ -224,7 +222,7 @@ mod tests {
             write_lines(rx, &mut log, &dropped);
             log
         });
-        // The count goes back to zero as it is reported, half a second into the quiet.
+        // The count goes back to zero as it is reported, after the lines that were waiting.
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while sink.dropped.load(Ordering::Relaxed) > 0 {
             assert!(std::time::Instant::now() < deadline, "never reported");

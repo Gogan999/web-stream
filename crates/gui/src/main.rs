@@ -7,6 +7,7 @@ mod firstrun;
 mod host;
 mod portcheck;
 mod qr;
+mod repaint;
 #[cfg(windows)]
 mod service_watch;
 mod settings;
@@ -150,8 +151,10 @@ fn run(args: &[String]) -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
-/// Logs to a file in the data dir, started afresh on each launch; `RUST_LOG` filters it.
+/// Logs to a file in the data dir, panics too, started afresh on each launch; `RUST_LOG` filters
+/// it.
 fn init_logging(data_dir: &std::path::Path, file: &str) {
+    ws_host::panics::log_panics();
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "info,str0m=warn".into());
     let builder = tracing_subscriber::fmt().with_env_filter(filter);

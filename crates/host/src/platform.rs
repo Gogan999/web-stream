@@ -47,6 +47,7 @@ mod imp {
     /// The console display state; `u32::MAX` until Windows has said.
     static DISPLAY_STATE: AtomicU32 = AtomicU32::new(u32::MAX);
 
+    /// Called by Windows, so it must not panic: nothing in it can.
     unsafe extern "system" fn power_setting(
         _context: *const c_void,
         kind: u32,

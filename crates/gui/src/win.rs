@@ -12,7 +12,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     DIINSTALLDRIVER_FLAGS, DiInstallDriverW,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HWND,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, FILETIME, GetLastError, HWND, LPARAM, WPARAM,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -20,17 +20,20 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, GetCurrentProcess, INFINITE, OpenProcess, OpenProcessToken,
-    PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    CreateEventW, CreateMutexW, GetCurrentProcess, GetThreadTimes, INFINITE, OpenProcess,
+    OpenProcessToken, OpenThread, PROCESS_SYNCHRONIZE, THREAD_QUERY_LIMITED_INFORMATION,
+    WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{
     FOLDERID_ProgramFilesCommonX86, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW, SW_HIDE, SW_RESTORE,
-    SW_SHOWNORMAL, SetForegroundWindow, ShowWindowAsync,
+    FindWindowW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_OK, MessageBoxW, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL,
+    SetForegroundWindow, ShowWindowAsync, WM_PAINT,
 };
 use windows::core::{BOOL, GUID, HSTRING, w};
+use ws_host::panics::caught;
 use ws_host::serve::Command;
 
 use crate::host::Host;
@@ -301,7 +304,47 @@ pub fn hide_window() {
     }
 }
 
-/// Puts the icon in the tray.
+/// Whether the window is hidden or minimized, so Windows doesn't have it paint.
+pub fn is_unseen() -> bool {
+    // SAFETY: only asks; a window that is gone counts as hidden.
+    window()
+        .is_some_and(|hwnd| unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() })
+}
+
+/// Has the window paint once although nobody sees it, with the message Windows only sends to one
+/// that is seen. Nothing in it is marked for painting then, so handling it has no other effect.
+pub fn paint_unseen() {
+    if let Some(hwnd) = window() {
+        // SAFETY: WM_PAINT has no parameters.
+        if let Err(e) = unsafe { PostMessageW(Some(hwnd), WM_PAINT, WPARAM(0), LPARAM(0)) } {
+            tracing::debug!("could not have the hidden window paint: {e}");
+        }
+    }
+}
+
+/// The CPU time the window's thread has used so far.
+pub fn window_thread_time() -> Option<Duration> {
+    let hwnd = window()?;
+    // SAFETY: only asks; 0 for a window that is gone, which the next call refuses.
+    let id = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    // SAFETY: closed below.
+    let thread = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, id) }.ok()?;
+    let mut times = [FILETIME::default(); 4];
+    let [created, exited, kernel, user] = &mut times;
+    // SAFETY: a valid thread handle and four places to write to.
+    let got = unsafe { GetThreadTimes(thread, created, exited, kernel, user) };
+    // SAFETY: opened above and not used again.
+    let _ = unsafe { CloseHandle(thread) };
+    got.ok()?;
+    // In units of 100 ns.
+    let units = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    Some(Duration::from_nanos(
+        (units(times[2]) + units(times[3])) * 100,
+    ))
+}
+
+/// Puts the icon in the tray. What its handlers do runs inside a call from Windows, so a panic
+/// there has to end there too (see `ws_host::panics`).
 pub fn create_tray(host: Host, ctx: eframe::egui::Context) -> anyhow::Result<()> {
     let open = MenuItem::with_id("open", "Open web-stream host", true, None);
     let pair = MenuItem::with_id("pair", "Pair a device", true, None);
@@ -350,10 +393,10 @@ pub fn create_tray(host: Host, ctx: eframe::egui::Context) -> anyhow::Result<()>
             }
         );
         if left_click {
-            tray_show();
+            caught("a click on the tray icon", &tray_show);
         }
     }));
-    MenuEvent::set_event_handler(Some(move |e: MenuEvent| match e.id.0.as_str() {
+    let clicked = move |id: &str| match id {
         "open" => show(),
         "pair" => {
             host.command(Command::OpenPairing);
@@ -369,6 +412,9 @@ pub fn create_tray(host: Host, ctx: eframe::egui::Context) -> anyhow::Result<()>
         }
         "quit" => quit(&host),
         _ => {}
+    };
+    MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        caught("a click in the tray menu", || clicked(e.id.0.as_str()));
     }));
     Ok(())
 }

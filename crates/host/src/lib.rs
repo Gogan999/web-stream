@@ -8,11 +8,13 @@ mod cursor;
 #[cfg(target_os = "linux")]
 pub mod display_mode;
 mod files;
+pub mod footprint;
 mod input;
 #[cfg(target_os = "linux")]
 pub mod linux;
 mod media;
 pub mod options;
+pub mod panics;
 mod platform;
 pub mod sas;
 mod scale;

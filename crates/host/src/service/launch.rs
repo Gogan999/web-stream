@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::Context;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_NOT_ALL_ASSIGNED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-    HANDLE_FLAG_INHERIT, HLOCAL, LUID, LocalFree, SetHandleInformation, WAIT_OBJECT_0,
+    HANDLE_FLAG_INHERIT, HLOCAL, LUID, LocalFree, SetHandleInformation, WAIT_FAILED, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, SDDL_REVISION_1,
@@ -46,12 +46,12 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateEventW,
+    CreateProcessAsUserW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetCurrentProcess, GetExitCodeProcess, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, SetEvent,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -129,6 +129,24 @@ pub fn console_session() -> Option<u32> {
     (id != u32::MAX).then_some(id)
 }
 
+/// Ends a [`Child::wait_or`] early, from any thread: an auto-reset event. Never closed, since the
+/// service's control handler holds it for as long as the process runs.
+#[derive(Clone, Copy)]
+pub struct Signal(usize);
+
+impl Signal {
+    pub fn new() -> anyhow::Result<Self> {
+        // SAFETY: an unnamed event no child inherits.
+        let event = unsafe { CreateEventW(None, false, false, None) }.context("CreateEvent")?;
+        Ok(Self(event.0 as usize))
+    }
+
+    pub fn set(self) {
+        // SAFETY: our own event, never closed.
+        let _ = unsafe { SetEvent(HANDLE(self.0 as *mut _)) };
+    }
+}
+
 pub struct Child {
     process: Owned,
     job: Owned,
@@ -153,6 +171,17 @@ impl Child {
         let ms = timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32;
         // SAFETY: a valid process handle.
         unsafe { WaitForSingleObject(self.process.0, ms) == WAIT_OBJECT_0 }
+    }
+
+    /// Returns once the host has exited or `signal` is set, or after `timeout`.
+    pub fn wait_or(&self, signal: Signal, timeout: Duration) {
+        let ms = timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+        let handles = [HANDLE(signal.0 as *mut _), self.process.0];
+        // SAFETY: two valid handles.
+        if unsafe { WaitForMultipleObjects(&handles, false, ms) } == WAIT_FAILED {
+            // The caller loops: a wait that fails at once must not make it spin.
+            std::thread::sleep(super::SUPERVISE_POLL);
+        }
     }
 
     pub fn kill(&self) {
@@ -818,7 +847,10 @@ impl Drop for SecurityDescriptor {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
-    use std::os::windows::io::FromRawHandle;
+    use std::os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle};
+    use std::os::windows::process::CommandExt;
+    use std::process::{ChildStdin, Command, Stdio};
+    use std::time::Instant;
 
     use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_NORMAL};
 
@@ -931,5 +963,92 @@ mod tests {
         // Still there once the writer has gone, which is when the service looks.
         drop(file);
         assert!(pipe_has_data(&read));
+    }
+
+    /// Far longer than a wait takes that something ends.
+    const LONG: Duration = Duration::from_secs(60);
+    /// For a wait nothing ends. A failed wait returns after `SUPERVISE_POLL`, so this has to be
+    /// longer to tell the two apart.
+    const SHORT: Duration = Duration::from_secs(1);
+
+    /// A process that runs until its input is dropped: cmd, reading its commands from there.
+    fn child() -> (Child, ChildStdin) {
+        let mut process = Command::new("cmd.exe")
+            .args(["/d", "/q"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .spawn()
+            .unwrap();
+        let input = process.stdin.take().unwrap();
+        let pid = process.id();
+        let process = OwnedHandle::from(process).into_raw_handle();
+        let child = Child {
+            process: Owned(HANDLE(process)),
+            // None: only `kill` uses it.
+            job: Owned(HANDLE::default()),
+            session: 0,
+            pid,
+        };
+        (child, input)
+    }
+
+    /// How long `wait_or` took.
+    fn wait_or(child: &Child, signal: Signal, timeout: Duration) -> Duration {
+        let start = Instant::now();
+        child.wait_or(signal, timeout);
+        start.elapsed()
+    }
+
+    /// Whether a wait of [`SHORT`] ran its full time, give or take the timer's resolution.
+    fn timed_out(took: Duration) -> bool {
+        took >= SHORT - Duration::from_millis(100)
+    }
+
+    #[test]
+    fn a_signal_set_before_the_wait_ends_one_wait() {
+        let (child, _input) = child();
+        let signal = Signal::new().unwrap();
+        signal.set();
+        assert!(wait_or(&child, signal, LONG) < LONG / 2);
+        assert!(timed_out(wait_or(&child, signal, SHORT)), "used up");
+        assert!(!child.wait(Duration::ZERO), "still running");
+    }
+
+    #[test]
+    fn a_signal_from_another_thread_ends_the_wait() {
+        let (child, _input) = child();
+        let signal = Signal::new().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                signal.set();
+            });
+            assert!(wait_or(&child, signal, LONG) < LONG / 2);
+        });
+        assert!(!child.wait(Duration::ZERO), "still running");
+    }
+
+    #[test]
+    fn the_process_exiting_ends_the_wait() {
+        let (child, input) = child();
+        let signal = Signal::new().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                drop(input);
+            });
+            assert!(wait_or(&child, signal, LONG) < LONG / 2);
+        });
+        assert!(child.wait(Duration::ZERO), "exited");
+    }
+
+    #[test]
+    fn a_wait_nothing_ends_times_out() {
+        let (child, _input) = child();
+        let signal = Signal::new().unwrap();
+        assert!(timed_out(wait_or(&child, signal, SHORT)));
+        assert!(!child.wait(Duration::ZERO), "still running");
     }
 }

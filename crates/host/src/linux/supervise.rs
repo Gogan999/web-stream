@@ -41,8 +41,7 @@ pub fn run(paths: &Paths) -> anyhow::Result<()> {
     }
     prepare_dirs(paths, uid, gid)?;
     let exe = std::env::current_exe().context("this program's path")?;
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
+    crate::footprint::multi_thread()
         .build()?
         .block_on(supervise(paths, &exe, uid, gid))
 }
@@ -357,8 +356,7 @@ pub fn network(args: &[String]) -> anyhow::Result<()> {
         bail!("the service's network side never serves a web root, updates or pairs at start");
     }
     let upnp = upnp_on.then(|| upnp::start(Settings::forwarded_ports(&opts)));
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
+    crate::footprint::multi_thread()
         .build()?
         .block_on(async move {
             // SAFETY: `service run` handed this process the bridge as stdin and the admin link as

@@ -11,6 +11,8 @@ use crate::host::{Host, Status};
 
 /// How often the service is asked about.
 const POLL: Duration = Duration::from_secs(3);
+/// How soon it is asked again when `looked` wants another turn.
+const SOON: Duration = Duration::from_secs(1);
 
 /// Cheap to clone.
 #[derive(Clone)]
@@ -24,8 +26,15 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    /// Asks about the service once before returning.
-    pub fn start(host: Host, pair: bool, repaint: impl Fn() + Send + 'static) -> Self {
+    /// Asks about the service once before returning. `looked` runs on the watching thread after
+    /// each time it asked, with whether the answer changed; it returns true to run again in a
+    /// second.
+    /// (The window's own upkeep rides along there, so this app has one such timer, not two.)
+    pub fn start(
+        host: Host,
+        pair: bool,
+        mut looked: impl FnMut(bool) -> bool + Send + 'static,
+    ) -> Self {
         let (poke, pokes) = mpsc::channel();
         let watcher = Self {
             installed: Arc::new(Mutex::new(query())),
@@ -44,10 +53,8 @@ impl Watcher {
                         std::mem::replace(&mut *installed, now) != now
                     };
                     w.act(&host, now);
-                    if changed {
-                        repaint();
-                    }
-                    match pokes.recv_timeout(POLL) {
+                    let wait = if looked(changed) { SOON } else { POLL };
+                    match pokes.recv_timeout(wait) {
                         Ok(()) | Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => return,
                     }

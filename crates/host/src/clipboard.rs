@@ -278,7 +278,7 @@ mod imp {
         lparam: LPARAM,
     ) -> LRESULT {
         // SAFETY: called by Windows on the window's thread.
-        unsafe {
+        let handle = || unsafe {
             match msg {
                 WM_CLIPBOARDUPDATE => {
                     SetTimer(
@@ -304,7 +304,8 @@ mod imp {
                 }
                 _ => DefWindowProcW(hwnd, msg, wparam, lparam),
             }
-        }
+        };
+        crate::panics::caught("the clipboard window", handle).unwrap_or(LRESULT(0))
     }
 
     unsafe fn changed(hwnd: HWND) {
@@ -368,16 +369,26 @@ mod imp {
         }
     }
 
+    /// Closes the clipboard when dropped, so also when what was done with it panicked: left open,
+    /// no other program could use it.
+    struct Opened;
+
+    impl Drop for Opened {
+        fn drop(&mut self) {
+            // SAFETY: made only once this thread has opened it.
+            let _ = unsafe { CloseClipboard() };
+        }
+    }
+
     /// Runs `f` with the clipboard open, retrying while another program holds it.
     unsafe fn with_clipboard<T>(hwnd: HWND, f: impl FnOnce() -> T) -> Result<T, String> {
         let mut last = String::new();
         for _ in 0..OPEN_TRIES {
-            // SAFETY: closed again below on every path that opened it.
+            // SAFETY: closed again by `Opened`.
             match unsafe { OpenClipboard(Some(hwnd)) } {
                 Ok(()) => {
-                    let out = f();
-                    let _ = unsafe { CloseClipboard() };
-                    return Ok(out);
+                    let _opened = Opened;
+                    return Ok(f());
                 }
                 Err(e) => {
                     last = e.to_string();

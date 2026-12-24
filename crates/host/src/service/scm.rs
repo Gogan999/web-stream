@@ -1,5 +1,10 @@
 //! Installing the service, and the service itself: a supervisor that keeps one session host running
 //! on the PC's own screen.
+//!
+//! The supervisor sleeps until the host exits, Windows reports a session change or asks it to stop,
+//! and looks around by itself only every few seconds (`super::supervise_wait`). It used to look
+//! twice a second, all day, on a PC nobody streams from; `WS_G50_WAKEUPS=old` restores that (see
+//! `crate::footprint`).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -36,8 +41,6 @@ const ACCESS: ServiceAccess = ServiceAccess::QUERY_STATUS
     .union(ServiceAccess::CHANGE_CONFIG)
     .union(ServiceAccess::DELETE);
 
-/// How often the supervisor checks the console session and the host.
-const POLL: Duration = Duration::from_millis(500);
 /// How long the host gets to quit before it is killed.
 const QUIT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -424,6 +427,9 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Called by Windows. A panic in here is logged and then aborts the process, on purpose: that is
+/// what makes the service control manager start the service again, while one caught here would leave
+/// a service that says it runs and does nothing.
 fn service_main(_: Vec<OsString>) {
     if let Err(e) = run_service() {
         tracing::error!("service stopped: {e:#}");
@@ -437,13 +443,32 @@ enum Wake {
 
 fn run_service() -> anyhow::Result<()> {
     let (tx, rx) = mpsc::channel();
+    let polls = crate::footprint::wakeups_old();
+    // Not a diagnostic line, see `wakeups_old`.
+    tracing::info!("measurement switch WS_G50_WAKEUPS: old={polls}");
+    // Without it the supervisor polls, as before.
+    let signal = if polls {
+        None
+    } else {
+        launch::Signal::new()
+            .inspect_err(|e| tracing::warn!("the service polls its host: {e:#}"))
+            .ok()
+    };
+    let wake = move |wake| {
+        let _ = tx.send(wake);
+        // After the send, so whoever it wakes finds the message.
+        if let Some(signal) = signal {
+            signal.set();
+        }
+    };
+    // Called by Windows, so it must not panic: nothing in it can.
     let handler = move |control| match control {
         ServiceControl::Stop | ServiceControl::Shutdown => {
-            let _ = tx.send(Wake::Stop);
+            wake(Wake::Stop);
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::SessionChange(_) => {
-            let _ = tx.send(Wake::SessionChange);
+            wake(Wake::SessionChange);
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -471,7 +496,7 @@ fn run_service() -> anyhow::Result<()> {
         ok,
     );
     let result = Supervisor::new().map(|mut s| {
-        s.run(&rx);
+        s.run(&rx, signal);
         set(
             ServiceState::StopPending,
             ServiceControlAccept::empty(),
@@ -584,8 +609,9 @@ impl Supervisor {
         })
     }
 
-    /// Returns when the service is asked to stop.
-    fn run(&mut self, wake: &mpsc::Receiver<Wake>) {
+    /// Returns when the service is asked to stop. `signal` is set with every message in `wake`.
+    fn run(&mut self, wake: &mpsc::Receiver<Wake>, signal: Option<launch::Signal>) {
+        let mut changed = Instant::now();
         loop {
             self.reap();
             let console = launch::console_session();
@@ -602,9 +628,24 @@ impl Supervisor {
             if let Some(session) = start_in(running, console, Instant::now(), self.next_start) {
                 self.start_host(session);
             }
-            match wake.recv_timeout(POLL) {
-                Ok(Wake::Stop) | Err(RecvTimeoutError::Disconnected) => return,
-                Ok(Wake::SessionChange) | Err(RecvTimeoutError::Timeout) => {}
+            let mut next = match (&self.host, signal) {
+                (Some(host), Some(signal)) => {
+                    let in_console = console == Some(host.child.session);
+                    let wait = super::supervise_wait(in_console, changed.elapsed());
+                    host.child.wait_or(signal, wait);
+                    wake.recv_timeout(Duration::ZERO)
+                }
+                // Nothing to wait on but the next start.
+                _ => wake.recv_timeout(super::SUPERVISE_POLL),
+            };
+            // All of them: one signal may stand for several messages.
+            loop {
+                match next {
+                    Ok(Wake::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+                    Ok(Wake::SessionChange) => changed = Instant::now(),
+                    Err(RecvTimeoutError::Timeout) => break,
+                }
+                next = wake.recv_timeout(Duration::ZERO);
             }
         }
     }

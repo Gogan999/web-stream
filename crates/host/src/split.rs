@@ -19,6 +19,7 @@ use ws_signaling::Notice;
 use ws_transport::{LANES, RemoteCmd, Transport, TransportEvent, TransportStats, Trouble};
 
 use crate::files::FileCommand;
+use crate::footprint;
 use crate::media;
 use crate::options::ServeOptions;
 use crate::serve::{self, Command, Event, Network};
@@ -31,7 +32,7 @@ const MAX_DOWN: usize = 4 << 20;
 const READ_QUEUE: usize = 256;
 /// Buffer size for each direction of the bridge pipe.
 const PIPE_BUFFER: usize = 64 * 1024;
-/// The longest the network side goes without checking the connection state.
+/// The longest the network side goes without checking the state of a connection.
 const STATE_POLL: Duration = Duration::from_millis(200);
 /// The least time between `State` messages sent.
 const BACKLOG_SPACING: Duration = Duration::from_millis(5);
@@ -433,6 +434,12 @@ impl StateReporter {
         })
     }
 
+    /// Whether the state can change without anything else waking the network side: only a
+    /// connection's can, until the media side has heard that it is gone.
+    fn needs_poll(&self, connected: bool) -> bool {
+        connected || self.sent.0
+    }
+
     /// Look at the current state; return what to send, if anything.
     fn check(
         &mut self,
@@ -546,6 +553,11 @@ pub async fn serve_network_with(
     };
     let mut poll = tokio::time::interval(STATE_POLL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // With no browser there is nothing to look at, and five looks a second were most of what this
+    // process did all day (GOAL-50 E12). A connection announces itself with an event, which brings
+    // the loop round, and by then a tick is overdue: the first look comes at once.
+    let always_poll = footprint::wakeups_old();
+    ws_diag::diag!("g50_switch", "name=WS_G50_WAKEUPS old={always_poll}");
     let result = loop {
         let hold_end = reporter.due();
         tokio::select! {
@@ -620,7 +632,9 @@ pub async fn serve_network_with(
                     );
                 }
             }
-            _ = poll.tick() => report_state(&mut reporter, false),
+            _ = poll.tick(), if always_poll || reporter.needs_poll(transport.is_connected()) => {
+                report_state(&mut reporter, false);
+            }
             () = transport.backlog_changed() => report_state(&mut reporter, true),
             () = tokio::time::sleep_until(hold_end.unwrap_or_else(tokio::time::Instant::now)), if hold_end.is_some() => {
                 report_state(&mut reporter, true);
@@ -1199,6 +1213,19 @@ mod tests {
             r.check(t2 + BACKLOG_SPACING + ms(2), false, b(ms(70)), true),
             Some((false, [Duration::ZERO; LANES]))
         );
+    }
+
+    #[test]
+    fn the_state_is_polled_only_around_a_connection() {
+        let now = tokio::time::Instant::now();
+        let none = [Duration::ZERO; LANES];
+        let mut r = StateReporter::new();
+        assert!(!r.needs_poll(false), "nobody has connected");
+        assert!(r.needs_poll(true));
+        assert_eq!(r.check(now, true, none, false), Some((true, none)));
+        assert!(r.needs_poll(false), "the media side still thinks it is up");
+        assert_eq!(r.check(now, false, none, false), Some((false, none)));
+        assert!(!r.needs_poll(false));
     }
 
     #[test]

@@ -73,11 +73,15 @@ pub(super) fn api() -> Result<&'static Api> {
 }
 
 fn load_api() -> std::result::Result<Api, String> {
+    // SAFETY: the name is a NUL-terminated literal, and only System32 is searched, so what loads is
+    // Windows' own Media Foundation.
     let lib = unsafe { LoadLibraryExW(w!("mfplat.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
         .map_err(|e| format!("Media Foundation is not installed (mfplat.dll): {e}"))?;
     // The module stays loaded for the life of the process.
     macro_rules! entry {
         ($name:literal as $ty:ty) => {{
+            // SAFETY: `lib` was loaded above and is never freed, and the name is a NUL-terminated
+            // literal.
             let f = unsafe { GetProcAddress(lib, s!($name)) }.ok_or(concat!($name, " missing"))?;
             // SAFETY: the signature matches mfapi.h.
             unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(f) }
@@ -93,6 +97,8 @@ fn load_api() -> std::result::Result<Api, String> {
         create_surface_buffer: entry!("MFCreateDXGISurfaceBuffer" as CreateSurfaceBufferFn),
         enum2: entry!("MFTEnum2" as EnumFn),
     };
+    // SAFETY: `startup` is mfplat's MFStartup with the signature from mfapi.h, and takes the
+    // version and flags by value.
     unsafe { startup(MF_VERSION, MFSTARTUP_LITE) }
         .ok()
         .map_err(|e| format!("MFStartup: {e}"))?;
@@ -112,12 +118,16 @@ unsafe fn owned<T: Interface>(hr: HRESULT, raw: *mut c_void, what: &'static str)
     if raw.is_null() {
         return Err(CaptureError::Platform(format!("{what} returned nothing")));
     }
+    // SAFETY: the caller vouches that a non-null `raw` is an owned `T`, and null was turned away
+    // above.
     Ok(unsafe { T::from_raw(raw) })
 }
 
 impl Api {
     fn attributes(&self) -> Result<IMFAttributes> {
         let mut raw = ptr::null_mut();
+        // SAFETY: the pointer is MFCreateAttributes with its mfapi.h signature. It is called before
+        // `raw` is read, so `raw` is null or the one owned IMFAttributes it returned.
         unsafe {
             owned(
                 (self.create_attributes)(&mut raw, 1),
@@ -129,16 +139,22 @@ impl Api {
 
     fn media_type(&self) -> Result<IMFMediaType> {
         let mut raw = ptr::null_mut();
+        // SAFETY: the pointer is MFCreateMediaType with its mfapi.h signature. It is called before
+        // `raw` is read, so `raw` is null or the one owned IMFMediaType it returned.
         unsafe { owned((self.create_media_type)(&mut raw), raw, "MFCreateMediaType") }
     }
 
     pub(super) fn sample(&self) -> Result<IMFSample> {
         let mut raw = ptr::null_mut();
+        // SAFETY: the pointer is MFCreateSample with its mfapi.h signature. It is called before
+        // `raw` is read, so `raw` is null or the one owned IMFSample it returned.
         unsafe { owned((self.create_sample)(&mut raw), raw, "MFCreateSample") }
     }
 
     pub(super) fn memory_buffer(&self, size: u32) -> Result<IMFMediaBuffer> {
         let mut raw = ptr::null_mut();
+        // SAFETY: the pointer is MFCreateMemoryBuffer with its mfapi.h signature. It is called
+        // before `raw` is read, so `raw` is null or the one owned IMFMediaBuffer it returned.
         unsafe {
             owned(
                 (self.create_memory_buffer)(size, &mut raw),
@@ -151,6 +167,9 @@ impl Api {
     fn device_manager(&self, device: &ID3D11Device) -> Result<IMFDXGIDeviceManager> {
         let mut token = 0;
         let mut raw = ptr::null_mut();
+        // SAFETY: the pointer is MFCreateDXGIDeviceManager with its mfapi.h signature, and `token`
+        // and `raw` are live out parameters. It is called before `raw` is read, so `raw` is null or
+        // the one owned manager it returned.
         let manager: IMFDXGIDeviceManager = unsafe {
             owned(
                 (self.create_device_manager)(&mut token, &mut raw),
@@ -158,6 +177,8 @@ impl Api {
                 "MFCreateDXGIDeviceManager",
             )
         }?;
+        // SAFETY: `token` is the one this manager was created with, and the manager takes its own
+        // reference to `device`, which `Gpu::new` made multithread protected.
         unsafe { manager.ResetDevice(device, token) }.map_err(mf_err("ResetDevice"))?;
         Ok(manager)
     }
@@ -165,6 +186,9 @@ impl Api {
     /// A sample whose one buffer is `texture`, read in place by the encoder.
     fn texture_sample(&self, texture: &ID3D11Texture2D) -> Result<IMFSample> {
         let mut raw = ptr::null_mut();
+        // SAFETY: `texture` is live for the call and is the ID3D11Texture2D the IID names, with the
+        // one subresource 0; the buffer takes its own reference. The call comes before `raw` is
+        // read, so `raw` is null or the one owned buffer it returned.
         let buffer: IMFMediaBuffer = unsafe {
             owned(
                 (self.create_surface_buffer)(
@@ -178,6 +202,7 @@ impl Api {
                 "MFCreateDXGISurfaceBuffer",
             )
         }?;
+        // SAFETY: plain calls on the live buffer; the length set is the maximum it just reported.
         unsafe {
             let length = buffer.GetMaxLength().map_err(mf_err("GetMaxLength"))?;
             buffer
@@ -185,6 +210,7 @@ impl Api {
                 .map_err(mf_err("SetCurrentLength"))?;
         }
         let sample = self.sample()?;
+        // SAFETY: both objects are live, and the sample takes its own reference to the buffer.
         unsafe { sample.AddBuffer(&buffer) }.map_err(mf_err("AddBuffer"))?;
         Ok(sample)
     }
@@ -195,6 +221,7 @@ impl Api {
         let mut blob = [0u8; 8];
         blob[..4].copy_from_slice(&luid.LowPart.to_le_bytes());
         blob[4..].copy_from_slice(&luid.HighPart.to_le_bytes());
+        // SAFETY: the key and the 8-byte LUID are borrowed for the call, which copies them.
         unsafe { attributes.SetBlob(&MFT_ENUM_ADAPTER_LUID, &blob) }
             .map_err(mf_err("MFT_ENUM_ADAPTER_LUID"))?;
         let input = MFT_REGISTER_TYPE_INFO {
@@ -207,6 +234,9 @@ impl Api {
         };
         let mut list: *mut *mut c_void = ptr::null_mut();
         let mut count = 0u32;
+        // SAFETY: the pointer is MFTEnum2 with its mfapi.h signature. The type infos and the
+        // attribute store are live locals it only reads, and `list` and `count` are live out
+        // parameters.
         unsafe {
             (self.enum2)(
                 MFT_CATEGORY_VIDEO_ENCODER,
@@ -223,13 +253,17 @@ impl Api {
         if list.is_null() {
             return Ok(Vec::new());
         }
-        // SAFETY: MFTEnum2 returned `count` owned IMFActivate pointers in a CoTaskMemAlloc array.
         let found = (0..count as usize)
             .filter_map(|i| {
+                // SAFETY: MFTEnum2 returned `count` pointers at `list`, and `i` is below `count`.
                 let raw = unsafe { *list.add(i) };
+                // SAFETY: each pointer in the array is an IMFActivate reference the caller owns,
+                // and each is taken once.
                 (!raw.is_null()).then(|| unsafe { IMFActivate::from_raw(raw) })
             })
             .collect();
+        // SAFETY: MFTEnum2 allocated `list` with CoTaskMemAlloc, and it is not read again: the
+        // references in it were moved out above.
         unsafe { CoTaskMemFree(Some(list as *const c_void)) };
         Ok(found)
     }
@@ -253,6 +287,9 @@ fn subtype(codec: VideoCodec) -> GUID {
 
 /// Joins the calling thread to the process's multithreaded COM apartment.
 pub(super) fn init_com() {
+    // SAFETY: the reserved pointer is null and the flag is valid. A thread already in another
+    // apartment only gets an error, and nothing on this path uninitializes COM, so it stays up for
+    // the objects made later.
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
 }
 
@@ -314,6 +351,8 @@ impl Settings {
 
 /// Sets one encoder property, logging a refusal.
 pub(super) fn set_value(codec_api: &ICodecAPI, api: &GUID, value: VARIANT, what: &str) -> bool {
+    // SAFETY: `api` and `value` are live for the call, and an encoder copies what it keeps of the
+    // VARIANT.
     match unsafe { codec_api.SetValue(api, &value) } {
         Ok(()) => true,
         Err(e) => {
@@ -324,11 +363,13 @@ pub(super) fn set_value(codec_api: &ICodecAPI, api: &GUID, value: VARIANT, what:
 }
 
 fn set_pair(t: &IMFMediaType, key: &GUID, high: u32, low: u32) -> windows::core::Result<()> {
+    // SAFETY: a live media type, with the key borrowed and the value passed by value.
     unsafe { t.SetUINT64(key, (u64::from(high) << 32) | u64::from(low)) }
 }
 
 /// BT.709 limited range, matching what the video processor writes.
 fn set_bt709(t: &IMFMediaType) {
+    // SAFETY: a live media type; the keys are statics and the values are passed by value.
     unsafe {
         let _ = t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
         let _ = t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
@@ -341,6 +382,7 @@ fn set_video_format(t: &IMFMediaType, s: &Settings) -> windows::core::Result<()>
     set_pair(t, &MF_MT_FRAME_SIZE, s.width, s.height)?;
     set_pair(t, &MF_MT_FRAME_RATE, s.fps, 1)?;
     set_pair(t, &MF_MT_PIXEL_ASPECT_RATIO, 1, 1)?;
+    // SAFETY: a live media type; the key is a static and the value is passed by value.
     unsafe { t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32) }?;
     set_bt709(t);
     Ok(())
@@ -423,6 +465,8 @@ pub(super) fn configure(
 
     let out = api.media_type()?;
     let negotiate = || -> windows::core::Result<()> {
+        // SAFETY: `out` is a live media type of our own, and the GUIDs are borrowed for calls that
+        // copy them.
         unsafe {
             out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             out.SetGUID(&MF_MT_SUBTYPE, &subtype(s.codec))?;
@@ -438,18 +482,25 @@ pub(super) fn configure(
             }
         }
         set_video_format(&out, s)?;
+        // SAFETY: `output` is the stream ID the transform gave, and it takes its own reference to
+        // `out`.
         unsafe { transform.SetOutputType(output, &out, 0) }
     };
     negotiate()
         .map_err(|e| CaptureError::NoEncoder(format!("{:?} output type refused: {e}", s.codec)))?;
 
     let offered = (0..64)
+        // SAFETY: `input` is the stream ID the transform gave; past its last type it returns an
+        // error, which ends the search.
         .map_while(|i| unsafe { transform.GetInputAvailableType(input, i) }.ok())
+        // SAFETY: `t` is a live media type, and the key is a static.
         .find(|t| unsafe { t.GetGUID(&MF_MT_SUBTYPE) }.is_ok_and(|g| g == MFVideoFormat_NV12));
     let input_type = match offered {
         Some(t) => t,
         None => {
             let t = api.media_type()?;
+            // SAFETY: `t` is a live media type of our own, and the GUIDs are borrowed for calls
+            // that copy them.
             unsafe {
                 t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
                     .and_then(|()| t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12))
@@ -459,6 +510,8 @@ pub(super) fn configure(
         }
     };
     set_video_format(&input_type, s)
+        // SAFETY: `input` is the stream ID the transform gave, and it takes its own reference to
+        // `input_type`.
         .and_then(|()| unsafe { transform.SetInputType(input, &input_type, 0) })
         .map_err(|e| CaptureError::NoEncoder(format!("NV12 input refused: {e}")))?;
     Ok(fixed)
@@ -467,6 +520,7 @@ pub(super) fn configure(
 /// The transform's first input and output stream IDs.
 pub(super) fn stream_ids(transform: &IMFTransform) -> (u32, u32) {
     let (mut input, mut output) = ([0u32], [0u32]);
+    // SAFETY: the binding passes each slice with its length, so at most one ID is written to each.
     match unsafe { transform.GetStreamIDs(&mut input, &mut output) } {
         Ok(()) => (input[0], output[0]),
         Err(_) => (0, 0),
@@ -493,6 +547,7 @@ pub(super) struct OutputStream {
 
 impl OutputStream {
     pub(super) fn new(transform: &IMFTransform, id: u32, s: &Settings) -> Result<Self> {
+        // SAFETY: a plain query on a live transform; the result is returned by value.
         let info =
             unsafe { transform.GetOutputStreamInfo(id) }.map_err(mf_err("GetOutputStreamInfo"))?;
         let provides = info.dwFlags
@@ -510,6 +565,7 @@ impl OutputStream {
         } else {
             let sample = api.sample()?;
             let buffer = api.memory_buffer(self.size)?;
+            // SAFETY: both objects are live, and the sample takes its own reference to the buffer.
             unsafe { sample.AddBuffer(&buffer) }.map_err(mf_err("AddBuffer"))?;
             Some(sample)
         };
@@ -520,10 +576,14 @@ impl OutputStream {
             pEvents: ManuallyDrop::new(None),
         }];
         let mut status = 0;
+        // SAFETY: `buffers` holds one initialized entry for this stream, with a sample of our own
+        // unless the transform provides them. What it stores there is an owned reference, taken out
+        // below.
         let result = unsafe { transform.ProcessOutput(0, &mut buffers, &mut status) };
         let [mut buffer] = buffers;
         // SAFETY: each field is taken once and the buffer is not used afterwards.
         let sample = unsafe { ManuallyDrop::take(&mut buffer.pSample) };
+        // SAFETY: the only take of this field, and the buffer is not used afterwards.
         drop(unsafe { ManuallyDrop::take(&mut buffer.pEvents) });
         match result {
             Ok(()) => sample.map(Pulled::Sample).ok_or(CaptureError::Platform(
@@ -531,8 +591,11 @@ impl OutputStream {
             )),
             Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(Pulled::NeedInput),
             Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                // SAFETY: a plain query on a live transform for its own output stream.
                 let t = unsafe { transform.GetOutputAvailableType(self.id, 0) }
                     .map_err(mf_err("GetOutputAvailableType"))?;
+                // SAFETY: `t` is a type this transform just offered for the stream, and it takes
+                // its own reference.
                 unsafe { transform.SetOutputType(self.id, &t, 0) }
                     .map_err(mf_err("SetOutputType after a stream change"))?;
                 Ok(Pulled::StreamChange)
@@ -544,29 +607,40 @@ impl OutputStream {
 
 /// The bitstream of an output sample and whether the encoder marked it a keyframe.
 pub(super) fn sample_data(sample: &IMFSample) -> Result<(Vec<u8>, Option<bool>)> {
+    // SAFETY: a live sample, and the key is a static.
     let clean = unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }
         .ok()
         .map(|v| v != 0);
+    // SAFETY: a live sample; the buffer comes back as an owned reference.
     let buffer = unsafe { sample.ConvertToContiguousBuffer() }
         .map_err(mf_err("ConvertToContiguousBuffer"))?;
     let mut data = ptr::null_mut();
     let mut length = 0;
+    // SAFETY: both out parameters are live locals, and the lock is undone below once the bytes are
+    // copied.
     unsafe { buffer.Lock(&mut data, None, Some(&mut length)) }.map_err(mf_err("Lock"))?;
-    // SAFETY: the buffer is locked and `data` holds `length` bytes until Unlock.
     let bytes = if data.is_null() {
         Vec::new()
     } else {
+        // SAFETY: the buffer is locked, and `data` is not null and holds `length` bytes until
+        // Unlock.
         unsafe { std::slice::from_raw_parts(data, length as usize) }.to_vec()
     };
+    // SAFETY: undoes the one Lock above; `bytes` is a copy, so nothing points into the buffer any
+    // more.
     unsafe { buffer.Unlock() }.map_err(mf_err("Unlock"))?;
     Ok((bytes, clean))
 }
 
 /// The stream's parameter sets (sequence header for AV1) as the output type carries them.
 pub(super) fn sequence_header(transform: &IMFTransform, output: u32) -> Option<Vec<u8>> {
+    // SAFETY: a plain query on a live transform; the type comes back as an owned reference.
     let t = unsafe { transform.GetOutputCurrentType(output) }.ok()?;
+    // SAFETY: a live media type, and the key is a static.
     let size = unsafe { t.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) }.ok()?;
     let mut blob = vec![0u8; size as usize];
+    // SAFETY: the binding passes `blob` with its length, which is the size the type just gave for
+    // this key.
     unsafe { t.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut blob, None) }.ok()?;
     Some(blob)
 }
@@ -726,6 +800,8 @@ impl<M: Send + 'static> MfEncoder<M> {
                 }
                 Err(e) => {
                     tracing::debug!(encoder = %name, "Media Foundation encoder did not open: {e}");
+                    // SAFETY: the candidate is given up: `open_transform` failed, so the transform
+                    // it made is already released.
                     let _ = unsafe { activate.ShutdownObject() };
                     errors.push(format!("{name}: {e}"));
                 }
@@ -767,6 +843,7 @@ impl<M: Send + 'static> MfEncoder<M> {
             this.slots.push(Slot { texture, sample });
         }
         let stream = OutputStream::new(&transform, output, &this.settings)?;
+        // SAFETY: the types are set and the streaming messages take no parameter.
         unsafe {
             transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
@@ -788,6 +865,8 @@ impl<M: Send + 'static> MfEncoder<M> {
             std::thread::Builder::new()
                 .name("ws-encode-out".into())
                 .spawn(move || {
+                    // SAFETY: the pseudo handle of the calling thread is always valid and needs no
+                    // closing.
                     let _ =
                         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
                     super::enter_mmcss();
@@ -915,6 +994,8 @@ impl<M: Send + 'static> MfEncoder<M> {
         }
         let duration = 10_000_000 / i64::from(self.settings.fps);
         let sample = &self.slots[index].sample;
+        // SAFETY: a live sample of a slot the encoder is done with, so nothing else reads its
+        // times.
         unsafe {
             sample
                 .SetSampleTime(timestamp as i64 * duration)
@@ -922,6 +1003,9 @@ impl<M: Send + 'static> MfEncoder<M> {
         }
         .map_err(mf_err("sample time"))?;
         self.shared.take_request()?;
+        // SAFETY: `take_request` took a METransformNeedInput event, which is when an asynchronous
+        // transform accepts input. The slot is free, so the sample is not in the encoder already,
+        // and the transform takes its own reference.
         if let Err(e) = unsafe { self.transform.ProcessInput(self.input, sample, 0) } {
             self.shared.want(1);
             return Err(mf_err("ProcessInput")(e));
@@ -973,6 +1057,7 @@ impl<M: Send + 'static> Drop for MfEncoder<M> {
         self.pending.take();
         self.stopping.store(true, Ordering::Release);
         if let Some(thread) = self.output.take() {
+            // SAFETY: the GUID is live for the call, and QueueEvent allows a null value.
             let woke = unsafe {
                 self.events
                     .QueueEvent(MEUnknown.0 as u32, &GUID::zeroed(), S_OK, ptr::null())
@@ -981,6 +1066,8 @@ impl<M: Send + 'static> Drop for MfEncoder<M> {
             let mut stopped = woke && wait_finished(&thread, Duration::from_secs(1));
             if !stopped {
                 if let Ok(shutdown) = self.transform.cast::<IMFShutdown>() {
+                    // SAFETY: a live interface of the transform. The output thread holds its own
+                    // references, so the call ends its wait without freeing anything it uses.
                     let _ = unsafe { shutdown.Shutdown() };
                 }
                 stopped = wait_finished(&thread, Duration::from_secs(1));
@@ -991,6 +1078,9 @@ impl<M: Send + 'static> Drop for MfEncoder<M> {
                 tracing::warn!("Media Foundation encoder output thread did not stop");
             }
         }
+        // SAFETY: the transform and its activation object are still held here, and SET_D3D_MANAGER
+        // takes 0 to let go of the device. An output thread that did not stop holds its own
+        // references, and an asynchronous transform may be called from both threads.
         unsafe {
             let _ = self
                 .transform
@@ -1032,9 +1122,13 @@ fn open_transform(
     manager: &IMFDXGIDeviceManager,
     settings: &Settings,
 ) -> Result<Opened> {
+    // SAFETY: a live activation object from MFTEnum2; the binding asks for the IID of the type
+    // returned.
     let transform: IMFTransform =
         unsafe { activate.ActivateObject() }.map_err(mf_err("ActivateObject"))?;
+    // SAFETY: a plain query on a live transform.
     let attributes = unsafe { transform.GetAttributes() }.map_err(mf_err("GetAttributes"))?;
+    // SAFETY: a live attribute store, and the keys passed are statics.
     let flag = |key: &GUID| unsafe { attributes.GetUINT32(key) }.is_ok_and(|v| v != 0);
     if !flag(&MF_TRANSFORM_ASYNC) {
         return Err(CaptureError::NoEncoder("not an asynchronous MFT".into()));
@@ -1044,6 +1138,8 @@ fn open_transform(
             "does not take D3D11 textures".into(),
         ));
     }
+    // SAFETY: the attribute store is live. SET_D3D_MANAGER takes the manager's IUnknown as an
+    // integer: it is live for the call, and the transform takes its own reference.
     unsafe {
         attributes
             .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
@@ -1069,20 +1165,25 @@ fn open_transform(
 fn friendly_name(activate: &IMFActivate) -> String {
     let mut name = windows::core::PWSTR::null();
     let mut len = 0;
+    // SAFETY: `name` and `len` are live out parameters, and the string returned is ours to free.
     if unsafe { activate.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut name, &mut len) }
         .is_err()
         || name.is_null()
     {
         return "Media Foundation encoder".into();
     }
+    // SAFETY: the call succeeded and `name` is not null, so it is a NUL-terminated string.
     let text = unsafe { name.to_string() }.unwrap_or_default();
+    // SAFETY: GetAllocatedString allocated the string with CoTaskMemAlloc, and `text` is a copy.
     unsafe { CoTaskMemFree(Some(name.0 as *const c_void)) };
     text
 }
 
 fn adapter_luid(device: &ID3D11Device) -> Result<LUID> {
     let dxgi: IDXGIDevice = device.cast().map_err(mf_err("IDXGIDevice"))?;
+    // SAFETY: a plain query on a live DXGI device.
     let adapter = unsafe { dxgi.GetAdapter() }.map_err(mf_err("GetAdapter"))?;
+    // SAFETY: a plain query on a live adapter; the description is returned by value.
     let desc = unsafe { adapter.GetDesc() }.map_err(mf_err("GetDesc"))?;
     Ok(desc.AdapterLuid)
 }
@@ -1109,6 +1210,9 @@ impl OutputThread {
         mut on_output: impl FnMut(Finished<M>),
     ) {
         let error = loop {
+            // SAFETY: this thread holds its own reference to the event source, so the wait can
+            // outlast the encoder's; dropping the encoder queues an event or shuts the transform
+            // down to end it.
             let event = unsafe { self.com.events.GetEvent(MF_EVENT_FLAG_NONE) };
             if self.stopping.load(Ordering::Acquire) {
                 return;
@@ -1117,6 +1221,7 @@ impl OutputThread {
                 Ok(event) => event,
                 Err(e) => break format!("encoder events: {e}"),
             };
+            // SAFETY: a live event this thread owns.
             let status = unsafe { event.GetStatus() }.unwrap_or(S_OK);
             if status.is_err() {
                 break format!(
@@ -1124,6 +1229,7 @@ impl OutputThread {
                     windows::core::Error::from(status)
                 );
             }
+            // SAFETY: a live event this thread owns.
             let kind = MF_EVENT_TYPE(unsafe { event.GetType() }.unwrap_or(0) as i32);
             if kind == METransformNeedInput {
                 self.shared.want(1);
@@ -1225,6 +1331,8 @@ mod tests {
             Err(e) => return skip(e.to_string()),
         };
         init_com();
+        // SAFETY: COM is initialized on this thread just above, and the binding asks for the IID of
+        // the type returned.
         match unsafe { CoCreateInstance(&CLSID_MSH264EncoderMFT, None, CLSCTX_INPROC_SERVER) } {
             Ok(t) => Some((api, t)),
             Err(e) => skip(format!("no software H.264 encoder ({e})")),
@@ -1234,6 +1342,8 @@ mod tests {
     fn frame(api: &Api, n: u32) -> IMFSample {
         let size = W * H * 3 / 2;
         let buffer = api.memory_buffer(size).unwrap();
+        // SAFETY: the buffer was made with `size` bytes, so Lock gives that many, and nothing else
+        // touches them until Unlock.
         unsafe {
             let mut data = ptr::null_mut();
             buffer.Lock(&mut data, None, None).unwrap();
@@ -1245,6 +1355,7 @@ mod tests {
             buffer.SetCurrentLength(size).unwrap();
         }
         let sample = api.sample().unwrap();
+        // SAFETY: live objects of our own; the sample takes its own reference to the buffer.
         unsafe {
             sample.AddBuffer(&buffer).unwrap();
             sample.SetSampleTime(i64::from(n) * 333_333).unwrap();
@@ -1272,17 +1383,22 @@ mod tests {
         let ids = stream_ids(&transform);
         let fixed = configure(api, &transform, &codec_api, ids, &settings).unwrap();
         assert!(!fixed);
+        // SAFETY: a plain query on a live transform for its own output stream.
         let current = unsafe { transform.GetOutputCurrentType(ids.1) }.unwrap();
         assert_eq!(
+            // SAFETY: a live media type, and the key is a static.
             unsafe { current.GetGUID(&MF_MT_SUBTYPE) }.unwrap(),
             MFVideoFormat_H264
         );
+        // SAFETY: a plain query on a live transform for its own input stream.
         let input = unsafe { transform.GetInputCurrentType(ids.0) }.unwrap();
         assert_eq!(
+            // SAFETY: a live media type, and the key is a static.
             unsafe { input.GetGUID(&MF_MT_SUBTYPE) }.unwrap(),
             MFVideoFormat_NV12
         );
         let stream = OutputStream::new(&transform, ids.1, &settings).unwrap();
+        // SAFETY: the types are set and the streaming messages take no parameter.
         unsafe {
             transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
@@ -1297,6 +1413,7 @@ mod tests {
             loop {
                 match stream.pull(api, &transform).unwrap() {
                     Pulled::Sample(sample) => {
+                        // SAFETY: a live sample this closure owns.
                         let time = unsafe { sample.GetSampleTime() }.unwrap_or(-1);
                         let (mut data, marked) = sample_data(&sample).unwrap();
                         let keyframe = is_keyframe(VideoCodec::H264, &data, marked, false);
@@ -1323,9 +1440,12 @@ mod tests {
                     "a keyframe"
                 ));
             }
+            // SAFETY: a synchronous transform with its earlier output pulled, so it takes input; it
+            // keeps its own reference to the sample.
             unsafe { transform.ProcessInput(ids.0, &frame(api, n), 0) }.unwrap();
             collect(&mut out);
         }
+        // SAFETY: a live transform, and the drain message takes no parameter.
         unsafe { transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }.unwrap();
         collect(&mut out);
 

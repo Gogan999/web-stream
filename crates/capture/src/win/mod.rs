@@ -220,6 +220,7 @@ fn init_process() {
     };
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        // SAFETY: takes a constant by value, and only fails if the awareness was already set.
         let _ =
             unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         // Opt out of EcoQoS and timer-resolution throttling.
@@ -229,6 +230,8 @@ fn init_process() {
                 | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
             StateMask: 0,
         };
+        // SAFETY: the pseudo handle is always valid, and the pointer and size are those of `state`,
+        // the structure this class takes, live for the call.
         let _ = unsafe {
             SetProcessInformation(
                 GetCurrentProcess(),
@@ -276,6 +279,8 @@ fn set_gpu_scheduling_class() {
         }
     };
     for &(name, class) in wanted {
+        // SAFETY: gdi32 exports the function with the signature declared above. The pseudo handle
+        // is always valid, and a class it does not allow comes back as a status.
         let status = unsafe { D3DKMTSetProcessSchedulingPriorityClass(GetCurrentProcess(), class) };
         if status >= 0 {
             tracing::info!("GPU scheduling class set to {name}");
@@ -291,6 +296,8 @@ fn set_gpu_scheduling_class() {
 pub(crate) fn enter_mmcss() {
     use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
     let mut index = 0;
+    // SAFETY: the task name is a NUL-terminated literal, and `index` is a live out parameter that
+    // starts at 0, as a new task must.
     if let Err(e) = unsafe { AvSetMmThreadCharacteristicsW(windows::core::w!("Games"), &mut index) }
     {
         tracing::debug!("MMCSS Games class refused: {e}");
@@ -315,6 +322,8 @@ impl Gpu {
     pub(crate) fn new(adapter: &IDXGIAdapter1) -> Result<Self> {
         let mut device = None;
         let mut context = None;
+        // SAFETY: the adapter is live, and with one the driver type must be UNKNOWN and the
+        // software module null, as here. The feature levels and out parameters live for the call.
         unsafe {
             D3D11CreateDevice(
                 adapter,
@@ -333,12 +342,14 @@ impl Gpu {
             device.ok_or(CaptureError::Platform("no D3D11 device".into()))?;
         let context = context.ok_or(CaptureError::Platform("no D3D11 context".into()))?;
         if let Ok(mt) = context.cast::<ID3D11Multithread>() {
+            // SAFETY: a live interface of the context just made, which nothing else uses yet.
             let _ = unsafe { mt.SetMultithreadProtected(true) };
         }
         if let Ok(dxgi) = device.cast::<IDXGIDevice>() {
             // Above 0 this needs the privilege to raise base priority, so it
             // is refused for an ordinary user's tray app: say so once.
             static LOGGED: std::sync::Once = std::sync::Once::new();
+            // SAFETY: a live interface of the device just made; a refusal is returned as an error.
             let result = unsafe { dxgi.SetGPUThreadPriority(7) };
             LOGGED.call_once(|| match &result {
                 Ok(()) => tracing::info!("GPU thread priority 7 granted"),

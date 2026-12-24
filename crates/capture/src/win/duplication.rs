@@ -79,7 +79,8 @@ impl Duplicator {
     pub(crate) fn new(output: &IDXGIOutput1, gpu: &Gpu, retry: Retry) -> Result<Self> {
         let mut failed = 0;
         let dup = loop {
-            // SAFETY: the output and device are live.
+            // SAFETY: both objects are live, and the duplication takes its own reference to the
+            // device.
             match unsafe { output.DuplicateOutput(&gpu.device) } {
                 Err(e) if refused_for_now(e.code()) => {
                     failed += 1;
@@ -115,6 +116,8 @@ impl Duplicator {
         self.release();
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
+        // SAFETY: `release` above handed the last frame back, as the next acquire needs, and `info`
+        // and `resource` are live out parameters.
         match unsafe {
             self.dup
                 .AcquireNextFrame(timeout_ms, &mut info, &mut resource)
@@ -146,6 +149,8 @@ impl Duplicator {
     /// Hands the frame back to DWM.
     pub(crate) fn release(&mut self) {
         if std::mem::take(&mut self.holding) {
+            // SAFETY: `holding` was set, so a frame is acquired and not yet released; taking the
+            // flag makes this its only release.
             let _ = unsafe { self.dup.ReleaseFrame() };
         }
     }

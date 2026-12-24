@@ -221,6 +221,7 @@ impl Converter {
             MiscFlags: 0,
         };
         let mut output = None;
+        // SAFETY: `desc` and `output` are live for the call, and no initial data is passed.
         unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut output)) }
             .map_err(win_err("CreateTexture2D NV12"))?;
         Ok(Self {
@@ -254,6 +255,7 @@ impl Converter {
         target: Option<&ID3D11Texture2D>,
     ) -> Result<()> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: a live texture, filling a live local.
         unsafe { frame.GetDesc(&mut desc) };
         let stale = self.input.as_ref().is_none_or(|i| {
             i.desc.Width != desc.Width
@@ -334,8 +336,11 @@ impl Converter {
             Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
         };
         let vd = &self.video_device;
+        // SAFETY: `content` is live for the call, which copies it.
         let enumerator = unsafe { vd.CreateVideoProcessorEnumerator(&content) }
             .map_err(win_err("CreateVideoProcessorEnumerator"))?;
+        // SAFETY: the enumerator was just made on this device, and index 0 is its first rate
+        // conversion.
         let processor = unsafe { vd.CreateVideoProcessor(&enumerator, 0) }
             .map_err(win_err("CreateVideoProcessor"))?;
 
@@ -347,6 +352,8 @@ impl Converter {
             bottom: b as i32,
         };
         let vc = &self.video_context;
+        // SAFETY: the processor was just made on this context's device and has the one stream 0
+        // these calls set up. The rectangles and the color are borrowed for calls that copy them.
         unsafe {
             vc.VideoProcessorSetStreamFrameFormat(
                 &processor,

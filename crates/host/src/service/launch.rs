@@ -225,6 +225,7 @@ fn spawn_as(
     let env = Environment::new(token)?;
     let log = open_log(log)?;
     let log_handle = HANDLE(log.as_raw_handle());
+    // SAFETY: `log` is open and owned here, so its handle is valid.
     unsafe { SetHandleInformation(log_handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
         .context("log handle")?;
     let job = kill_on_close_job()?;
@@ -339,6 +340,8 @@ fn host_token(session: u32) -> anyhow::Result<Owned> {
     }
     .context("DuplicateTokenEx")?;
     let token = Owned(dup);
+    // SAFETY: `token` was just duplicated with full access, and the pointer and size are those of
+    // `session`, the u32 this class takes.
     unsafe {
         SetTokenInformation(
             token.0,
@@ -722,6 +725,7 @@ fn set_label(path: &Path, sddl: &str, want_dir: bool) -> anyhow::Result<()> {
     unsafe { GetSecurityDescriptorSacl(sd.0, &mut present, &mut sacl, &mut defaulted) }
         .context("GetSecurityDescriptorSacl")?;
     let path_w = wide(&path.display().to_string());
+    // SAFETY: the path is NUL-terminated and outlives the call; the handle is closed by `Owned`.
     let handle = Owned(
         unsafe {
             CreateFileW(
@@ -748,6 +752,8 @@ fn set_label(path: &Path, sddl: &str, want_dir: bool) -> anyhow::Result<()> {
             if want_dir { "folder" } else { "file" }
         );
     }
+    // SAFETY: the path is NUL-terminated, and `sacl` is null or points into `sd`; both outlive the
+    // call.
     unsafe {
         SetNamedSecurityInfoW(
             PCWSTR(path_w.as_ptr()),

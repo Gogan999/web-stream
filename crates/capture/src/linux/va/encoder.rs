@@ -429,6 +429,7 @@ impl<M: Send + 'static> VaEncoder<M> {
         rc.target_percentage = 100;
         rc.window_size =
             ((u64::from(hrd_bits) * 1000) / u64::from(rc.bits_per_second.max(1))).max(1) as u32;
+        // SAFETY: both union members are plain bits, zeroed above, so `bits` may be written as is.
         unsafe {
             let f = &mut rc.rc_flags.bits;
             f.set_disable_frame_skip(1);
@@ -499,6 +500,9 @@ impl<M: Send + 'static> Drop for VaEncoder<M> {
         let d = &self.display;
         d.destroy_context(self.context);
         for &id in &self.coded {
+            // SAFETY: the buffer was made on this display, which is still open, and its `Buffer`
+            // was forgotten, so this is its only destroy. The output thread, the one that maps it,
+            // was joined above.
             unsafe { (d.lib().vaDestroyBuffer)(d.raw(), id) };
         }
         d.destroy_surfaces(&mut self.recon);
@@ -568,13 +572,18 @@ fn finish<M>(display: &Display, p: &Pending<M>) -> Result<(Bytes, Instant)> {
     let lib = display.lib();
     let status = match lib.vaSyncBuffer {
         Some(sync) => {
+            // SAFETY: the display is open while it is borrowed, and the coded buffer belongs to the
+            // slot this frame holds, which is destroyed only after this thread is joined.
             let s = unsafe { sync(display.raw(), p.coded, FRAME_TIMEOUT.as_nanos() as u64) };
             if s == VA_STATUS_ERROR_UNIMPLEMENTED as VAStatus {
+                // SAFETY: the display is open while it is borrowed, and the pool surface is
+                // destroyed only after this thread is joined.
                 unsafe { (lib.vaSyncSurface)(display.raw(), p.surface) }
             } else {
                 s
             }
         }
+        // SAFETY: as above: the display is open and the surface outlives this thread.
         None => unsafe { (lib.vaSyncSurface)(display.raw(), p.surface) },
     };
     if status == VA_STATUS_ERROR_TIMEDOUT as VAStatus {
@@ -587,6 +596,8 @@ fn finish<M>(display: &Display, p: &Pending<M>) -> Result<(Bytes, Instant)> {
     let completed = Instant::now();
     let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
     display.check(
+        // SAFETY: the display is open and the coded buffer is live and not mapped, as each frame's
+        // map is undone below; `mapped` is a live out parameter.
         unsafe { (lib.vaMapBuffer)(display.raw(), p.coded, &mut mapped) },
         "vaMapBuffer (coded)",
     )?;
@@ -608,6 +619,8 @@ fn finish<M>(display: &Display, p: &Pending<M>) -> Result<(Bytes, Instant)> {
         }
     }
     display.check(
+        // SAFETY: the buffer was mapped above, and `out` is a copy, so nothing points into it any
+        // more.
         unsafe { (lib.vaUnmapBuffer)(display.raw(), p.coded) },
         "vaUnmapBuffer (coded)",
     )?;

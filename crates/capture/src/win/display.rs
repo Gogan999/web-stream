@@ -37,6 +37,7 @@ pub(crate) struct Output {
 }
 
 pub(crate) fn enumerate() -> Result<Vec<Output>> {
+    // SAFETY: takes nothing; the binding asks for the IID of the type returned.
     let factory: IDXGIFactory1 =
         unsafe { CreateDXGIFactory1() }.map_err(win_err("CreateDXGIFactory1"))?;
     let config = display_config();
@@ -44,11 +45,13 @@ pub(crate) fn enumerate() -> Result<Vec<Output>> {
     let mut next_fallback_id = 1000;
 
     for ai in 0.. {
+        // SAFETY: a plain query on the live factory; past the last adapter it returns an error.
         let adapter = match unsafe { factory.EnumAdapters1(ai) } {
             Ok(a) => a,
             Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
             Err(e) => return Err(win_err("EnumAdapters1")(e)),
         };
+        // SAFETY: a plain query on the live adapter; the description is returned by value.
         let adesc = unsafe { adapter.GetDesc1() }.map_err(win_err("GetDesc1"))?;
         if adesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
             continue;
@@ -56,11 +59,13 @@ pub(crate) fn enumerate() -> Result<Vec<Output>> {
         let adapter_name = adapter_name(&adesc.Description);
 
         for oi in 0.. {
+            // SAFETY: a plain query on the live adapter; past the last output it returns an error.
             let output = match unsafe { adapter.EnumOutputs(oi) } {
                 Ok(o) => o,
                 Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
                 Err(e) => return Err(win_err("EnumOutputs")(e)),
             };
+            // SAFETY: a plain query on the live output; the description is returned by value.
             let odesc = unsafe { output.GetDesc() }.map_err(win_err("IDXGIOutput::GetDesc"))?;
             if !odesc.AttachedToDesktop.as_bool() {
                 continue;
@@ -145,6 +150,7 @@ struct PathConfig {
 fn display_config() -> HashMap<String, PathConfig> {
     let mut map = HashMap::new();
     let (mut np, mut nm) = (0u32, 0u32);
+    // SAFETY: both counts are live out parameters.
     if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) }
         != ERROR_SUCCESS
     {
@@ -152,6 +158,8 @@ fn display_config() -> HashMap<String, PathConfig> {
     }
     let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
     let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+    // SAFETY: `paths` and `modes` have the `np` and `nm` elements the call is told it may fill, and
+    // both counts are live.
     let rc = unsafe {
         QueryDisplayConfig(
             QDC_ONLY_ACTIVE_PATHS,
@@ -177,6 +185,8 @@ fn display_config() -> HashMap<String, PathConfig> {
             },
             ..Default::default()
         };
+        // SAFETY: the header is the first field of the live `source`, and its type and size say the
+        // call may fill that whole structure.
         if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0 {
             continue;
         }
@@ -189,6 +199,8 @@ fn display_config() -> HashMap<String, PathConfig> {
             },
             ..Default::default()
         };
+        // SAFETY: the header is the first field of the live `target`, and its type and size say the
+        // call may fill that whole structure.
         let monitor_name = if unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } == 0 {
             wide(&target.monitorFriendlyDeviceName)
         } else {

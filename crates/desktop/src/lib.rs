@@ -24,6 +24,10 @@ mod imp {
 
     impl Drop for Attached {
         fn drop(&mut self) {
+            // SAFETY: this runs on the thread that was moved, as `Attached` lives in its
+            // thread-local. `original` came from GetThreadDesktop, which needs no closing, and
+            // `opened` is a handle we opened and close once. If the thread cannot go back, the
+            // close is refused instead of pulling the desktop from under it.
             unsafe {
                 let _ = SetThreadDesktop(self.original);
                 let _ = CloseDesktop(self.opened);
@@ -89,6 +93,7 @@ mod imp {
         // SAFETY: `input` is a valid desktop handle.
         if let Err(e) = unsafe { SetThreadDesktop(input) } {
             tracing::debug!("cannot switch to the input desktop: {e}");
+            // SAFETY: we opened `input`, and the switch to it just failed, so nothing uses it.
             let _ = unsafe { CloseDesktop(input) };
             return false;
         }

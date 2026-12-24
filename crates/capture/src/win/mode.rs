@@ -45,6 +45,8 @@ pub(crate) fn set_display_mode(id: DisplayId, width: u32, height: u32) -> Result
         dmBitsPerPel: want.bits_per_pixel,
         ..Default::default()
     };
+    // SAFETY: `name` is a NUL-terminated HSTRING, and `dm` is live with its size set and only the
+    // fields its mask names filled in.
     let rc = unsafe { ChangeDisplaySettingsExW(&name, Some(&dm), None, CDS_FULLSCREEN, None) };
     check(rc, "change resolution")?;
     tracing::info!(
@@ -60,6 +62,8 @@ pub(crate) fn set_display_mode(id: DisplayId, width: u32, height: u32) -> Result
 pub(crate) fn restore_display_mode(id: DisplayId) -> Result<()> {
     init_process();
     let name = HSTRING::from(display::find(id)?.gdi_name);
+    // SAFETY: `name` is a NUL-terminated HSTRING; no mode is passed, which restores the one in the
+    // registry.
     let rc = unsafe { ChangeDisplaySettingsExW(&name, None, None, CDS_TYPE(0), None) };
     check(rc, "restore resolution")?;
     tracing::info!(display = id.0, "display resolution restored");
@@ -71,6 +75,8 @@ fn enum_mode(name: &HSTRING, which: ENUM_DISPLAY_SETTINGS_MODE) -> Option<DEVMOD
         dmSize: size_of::<DEVMODEW>() as u16,
         ..Default::default()
     };
+    // SAFETY: `name` is a NUL-terminated HSTRING, and `dm` is live with its size set, so the call
+    // writes no more than that.
     unsafe { EnumDisplaySettingsW(name, which, &mut dm) }
         .as_bool()
         .then_some(dm)

@@ -280,6 +280,8 @@ fn query_orientations(display: &Display, context: VAContextID) -> Orientations {
     };
     // SAFETY: plain data; zero and null are valid for every field.
     let mut caps: PipelineCaps = unsafe { std::mem::zeroed() };
+    // SAFETY: the function has its va_vpp.h signature, the context was just made on this open
+    // display, no filters are passed, and `caps` is a live out parameter.
     let status = unsafe { query(display.raw(), context, std::ptr::null_mut(), 0, &mut caps) };
     if display
         .check(status, "vaQueryVideoProcPipelineCaps")
@@ -296,6 +298,7 @@ fn query_orientations(display: &Display, context: VAContextID) -> Orientations {
 fn dmabuf_size(fd: i32) -> u32 {
     // SAFETY: lseek on a DMA-BUF reports its size and leaves nothing to undo for importers.
     let size = unsafe { libc::lseek(fd, 0, libc::SEEK_END) };
+    // SAFETY: puts the offset back on the same open descriptor.
     unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
     u32::try_from(size.max(0)).unwrap_or(u32::MAX)
 }

@@ -55,6 +55,7 @@ const QUIT_EVENT: windows::core::PCWSTR = w!("Local\\web-stream-host-gui-quit");
 
 /// Quits like the tray's Quit when setup or uninstall signals the quit event.
 pub fn listen_for_quit(host: Host) {
+    // SAFETY: the name is a NUL-terminated static, and no security attributes are passed.
     let event = match unsafe { CreateEventW(None, true, false, QUIT_EVENT) } {
         Ok(h) => h.0 as isize,
         Err(e) => return tracing::debug!("quit event: {e}"),
@@ -63,6 +64,8 @@ pub fn listen_for_quit(host: Host) {
         .name("ws-quit-event".into())
         .spawn(move || {
             let event = windows::Win32::Foundation::HANDLE(event as *mut _);
+            // SAFETY: the event opened above is never closed, so the handle is still valid, and
+            // handles belong to the process rather than the thread that opened them.
             unsafe { WaitForSingleObject(event, INFINITE) };
             tracing::info!("quitting for the installer");
             hide_window();
@@ -123,6 +126,7 @@ pub fn single_instance() -> bool {
     if take_instance_mutex() {
         return true;
     }
+    // SAFETY: the title is a NUL-terminated HSTRING that lives until the call returns.
     if let Ok(hwnd) = unsafe { FindWindowW(None, &HSTRING::from(TITLE)) } {
         show_hwnd(hwnd);
     }
@@ -130,9 +134,12 @@ pub fn single_instance() -> bool {
 }
 
 fn take_instance_mutex() -> bool {
+    // SAFETY: the name is a NUL-terminated literal, and no security attributes are passed.
     let created = unsafe { CreateMutexW(None, false, w!("Local\\web-stream-host-gui")) };
     let Ok(handle) = created else { return false };
+    // SAFETY: reads this thread's last error; nothing ran since CreateMutexW that would change it.
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        // SAFETY: we opened this handle and it was not stored anywhere, so this is its only close.
         unsafe {
             let _ = CloseHandle(handle);
         }
@@ -146,6 +153,8 @@ fn take_instance_mutex() -> bool {
 pub fn release_instance() {
     let h = INSTANCE.swap(0, Ordering::Relaxed);
     if h != 0 {
+        // SAFETY: only `take_instance_mutex` stores a handle here, one we own, and the swap took it
+        // out so it is closed once.
         unsafe {
             let _ = CloseHandle(windows::Win32::Foundation::HANDLE(h as *mut _));
         }
@@ -162,6 +171,8 @@ pub fn retake_instance() {
 /// Starts the downloaded setup as administrator, quietly, relaunching the app when it is done;
 /// returns once it started, not when it ends.
 pub fn run_setup(setup: &std::path::Path) -> anyhow::Result<()> {
+    // SAFETY: every string is a NUL-terminated literal or an HSTRING that lives until the call
+    // returns, and no owner window is passed.
     let r = unsafe {
         ShellExecuteW(
             None,
@@ -182,6 +193,8 @@ pub fn run_setup(setup: &std::path::Path) -> anyhow::Result<()> {
 }
 
 pub fn error_box(text: &str) {
+    // SAFETY: both strings are NUL-terminated HSTRINGs that live until the call returns, and no
+    // owner window is passed.
     unsafe {
         MessageBoxW(
             None,
@@ -193,6 +206,8 @@ pub fn error_box(text: &str) {
 }
 
 pub fn info_box(text: &str) {
+    // SAFETY: both strings are NUL-terminated HSTRINGs that live until the call returns, and no
+    // owner window is passed.
     unsafe {
         MessageBoxW(
             None,
@@ -205,9 +220,12 @@ pub fn info_box(text: &str) {
 
 /// Waits up to `timeout` for process `pid` to exit.
 pub fn wait_for_exit(pid: u32, timeout: Duration) {
+    // SAFETY: takes only values; the handle returned is closed below.
     let Ok(process) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
         return;
     };
+    // SAFETY: OpenProcess gave us this handle with the right to wait on it, and it is not used
+    // after the close.
     unsafe {
         WaitForSingleObject(process, timeout.as_millis().min(u32::MAX as u128) as u32);
         let _ = CloseHandle(process);
@@ -217,11 +235,15 @@ pub fn wait_for_exit(pid: u32, timeout: Duration) {
 /// Whether this process runs as an elevated administrator.
 pub fn is_elevated() -> bool {
     let mut token = Default::default();
+    // SAFETY: the pseudo handle needs no closing, and `token` is a live out parameter, closed
+    // below.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
         return false;
     }
     let mut elevation = TOKEN_ELEVATION::default();
     let mut len = 0u32;
+    // SAFETY: the token is open, and the buffer is a live TOKEN_ELEVATION, what this class returns,
+    // with its own size.
     let ok = unsafe {
         GetTokenInformation(
             token,
@@ -232,6 +254,7 @@ pub fn is_elevated() -> bool {
         )
     }
     .is_ok();
+    // SAFETY: OpenProcessToken gave us this handle, and it is not used after the close.
     unsafe {
         let _ = CloseHandle(token);
     }
@@ -246,6 +269,8 @@ pub fn run_elevated(args: &[String]) -> anyhow::Result<()> {
         .iter()
         .map(|a| ws_host::service::quote_arg(a))
         .collect();
+    // SAFETY: every string is a NUL-terminated literal or an HSTRING that lives until the call
+    // returns, and no owner window is passed.
     let r = unsafe {
         ShellExecuteW(
             None,
@@ -282,6 +307,8 @@ fn window() -> Option<HWND> {
 }
 
 fn show_hwnd(hwnd: HWND) {
+    // SAFETY: both calls take the window by value and only fail if it is gone by now, so a stale
+    // handle is harmless.
     unsafe {
         let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         let _ = SetForegroundWindow(hwnd);
@@ -298,6 +325,8 @@ pub fn show_window() {
 /// Hides the window; the tray icon brings it back.
 pub fn hide_window() {
     if let Some(hwnd) = window() {
+        // SAFETY: takes the window by value and only fails if it is gone by now, so a stale handle
+        // is harmless.
         unsafe {
             let _ = ShowWindowAsync(hwnd, SW_HIDE);
         }
@@ -453,6 +482,8 @@ pub fn hand_over(host: &Host) -> ! {
 
 pub fn autostart_enabled() -> bool {
     let mut size = 0u32;
+    // SAFETY: HKEY_CURRENT_USER is always open and the strings are NUL-terminated HSTRINGs that
+    // live until the call returns. No data buffer is passed, so only `size` is written.
     let r = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
@@ -476,6 +507,8 @@ pub fn set_autostart(enabled: bool) -> anyhow::Result<()> {
         let command = HSTRING::from(format!("\"{}\" --hidden", exe.display()));
         // Bytes, including the terminating NUL.
         let bytes = (command.len() + 1) * 2;
+        // SAFETY: `key` and `name` are NUL-terminated HSTRINGs, and `command` holds `bytes` bytes
+        // counting its terminating NUL; all three outlive the call, which copies them.
         unsafe {
             RegSetKeyValueW(
                 HKEY_CURRENT_USER,
@@ -488,6 +521,8 @@ pub fn set_autostart(enabled: bool) -> anyhow::Result<()> {
         }
         .ok()?;
     } else if autostart_enabled() {
+        // SAFETY: HKEY_CURRENT_USER is always open, and both strings are NUL-terminated HSTRINGs
+        // that outlive the call.
         unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, &name) }.ok()?;
     }
     Ok(())
@@ -513,6 +548,8 @@ pub fn steam_mic_inf() -> anyhow::Result<std::path::PathBuf> {
 /// Windows needs a restart.
 pub fn install_driver(inf: &std::path::Path) -> anyhow::Result<bool> {
     let mut reboot = BOOL(0);
+    // SAFETY: the path is a NUL-terminated HSTRING that lives until the call returns, `reboot` is a
+    // live out parameter, and no owner window is passed.
     unsafe {
         DiInstallDriverW(
             None,

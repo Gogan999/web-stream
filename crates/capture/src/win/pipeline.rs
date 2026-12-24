@@ -46,6 +46,7 @@ pub(crate) fn start(
     init_process();
     let _ = mono_now();
     PipelineHandle::spawn(move |cmd_rx, ready_tx| {
+        // SAFETY: the pseudo handle of the calling thread is always valid and needs no closing.
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
         super::enter_mmcss();
         ws_desktop::follow_input_desktop();

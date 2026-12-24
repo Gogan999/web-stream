@@ -120,6 +120,7 @@ fn load() -> std::result::Result<Lib, String> {
     // SAFETY: libva's initializers have no preconditions.
     let va = unsafe { libloading::Library::new("libva.so.2") }
         .map_err(|e| format!("VA-API not installed (libva.so.2): {e}"))?;
+    // SAFETY: as above: libva-drm's initializers have no preconditions.
     let drm = unsafe { libloading::Library::new("libva-drm.so.2") }
         .map_err(|e| format!("VA-API DRM support not installed (libva-drm.so.2): {e}"))?;
     macro_rules! sym {
@@ -181,6 +182,8 @@ pub(crate) struct Display {
 
 // SAFETY: libva displays may be used from several threads; drivers lock internally.
 unsafe impl Send for Display {}
+// SAFETY: shared use only passes the display handle to libva, which may be called from several
+// threads, and `vendor` never changes.
 unsafe impl Sync for Display {}
 
 impl Display {
@@ -200,13 +203,18 @@ impl Display {
                 node.display()
             )));
         }
+        // SAFETY: the display is not null, and `quiet` has the callback's signature, lives as long
+        // as the process and ignores the null context.
         unsafe {
             (lib.vaSetErrorCallback)(dpy, Some(quiet), std::ptr::null_mut());
             (lib.vaSetInfoCallback)(dpy, Some(quiet), std::ptr::null_mut());
         }
         let (mut major, mut minor) = (0, 0);
+        // SAFETY: the display is not null, and both version numbers are live out parameters.
         let status = unsafe { (lib.vaInitialize)(dpy, &mut major, &mut minor) };
         if status != VA_STATUS_SUCCESS as VAStatus {
+            // SAFETY: libva wants a display released this way even after a failed initialize; it is
+            // not used again.
             unsafe { (lib.vaTerminate)(dpy) };
             return Err(CaptureError::NoEncoder(format!(
                 "VA-API driver failed to initialize on {}: {}",
@@ -214,10 +222,13 @@ impl Display {
                 error_str(lib, status)
             )));
         }
+        // SAFETY: the display was just initialized.
         let vendor = unsafe { (lib.vaQueryVendorString)(dpy) };
         let vendor = if vendor.is_null() {
             String::new()
         } else {
+            // SAFETY: not null, so a NUL-terminated string libva keeps for the display; it is
+            // copied at once.
             unsafe { CStr::from_ptr(vendor) }
                 .to_string_lossy()
                 .into_owned()
@@ -250,9 +261,12 @@ impl Display {
     }
 
     pub(crate) fn profiles(&self) -> Vec<VAProfile> {
+        // SAFETY: the display is open until `self` drops.
         let max = unsafe { (self.lib.vaMaxNumProfiles)(self.dpy) }.max(0);
         let mut list = vec![0; max as usize];
         let mut n = 0;
+        // SAFETY: `list` has the vaMaxNumProfiles entries libva asks for, and `n` is a live out
+        // parameter.
         let status =
             unsafe { (self.lib.vaQueryConfigProfiles)(self.dpy, list.as_mut_ptr(), &mut n) };
         if status != VA_STATUS_SUCCESS as VAStatus {
@@ -263,9 +277,12 @@ impl Display {
     }
 
     pub(crate) fn entrypoints(&self, profile: VAProfile) -> Vec<VAEntrypoint> {
+        // SAFETY: the display is open until `self` drops.
         let max = unsafe { (self.lib.vaMaxNumEntrypoints)(self.dpy) }.max(0);
         let mut list = vec![0; max as usize];
         let mut n = 0;
+        // SAFETY: `list` has the vaMaxNumEntrypoints entries libva asks for, and `n` is a live out
+        // parameter.
         let status = unsafe {
             (self.lib.vaQueryConfigEntrypoints)(self.dpy, profile, list.as_mut_ptr(), &mut n)
         };
@@ -287,6 +304,7 @@ impl Display {
             type_: kind,
             value: 0,
         };
+        // SAFETY: the display is open, and `attrib` is the one live attribute the call is told of.
         let status = unsafe {
             (self.lib.vaGetConfigAttributes)(self.dpy, profile, entrypoint, &mut attrib, 1)
         };
@@ -301,6 +319,8 @@ impl Display {
         attribs: &mut [VAConfigAttrib],
     ) -> Result<Config> {
         let mut id = 0;
+        // SAFETY: the display is open, `attribs` is passed with its own length, and `id` is a live
+        // out parameter.
         let status = unsafe {
             (self.lib.vaCreateConfig)(
                 self.dpy,
@@ -316,6 +336,8 @@ impl Display {
     }
 
     pub(crate) fn destroy_config(&self, config: &Config) {
+        // SAFETY: the config was made on this display, and its one owner destroys it last, after
+        // the context that uses it.
         unsafe { (self.lib.vaDestroyConfig)(self.dpy, config.id) };
     }
 
@@ -335,6 +357,8 @@ impl Display {
         } else {
             (std::ptr::null_mut(), 0)
         };
+        // SAFETY: the display is open, `ids` has room for the `count` surfaces asked for, and
+        // `attribs` points at the one live attribute or is null with a count of 0.
         let status = unsafe {
             (self.lib.vaCreateSurfaces)(
                 self.dpy,
@@ -374,6 +398,9 @@ impl Display {
             },
         ];
         let mut id = VA_INVALID_SURFACE;
+        // SAFETY: the display is open, `id` has room for the one surface asked for, and `attribs`
+        // is passed with its own length. The descriptor it points at is borrowed past the call, as
+        // are the file descriptors in it.
         let status = unsafe {
             (self.lib.vaCreateSurfaces)(
                 self.dpy,
@@ -392,6 +419,8 @@ impl Display {
 
     pub(crate) fn destroy_surfaces(&self, ids: &mut [VASurfaceID]) {
         if !ids.is_empty() {
+            // SAFETY: the display is open, and each caller passes surfaces it made here and then
+            // forgets them, so none is destroyed twice.
             unsafe { (self.lib.vaDestroySurfaces)(self.dpy, ids.as_mut_ptr(), ids.len() as c_int) };
         }
     }
@@ -404,6 +433,8 @@ impl Display {
         targets: &mut [VASurfaceID],
     ) -> Result<VAContextID> {
         let mut id = 0;
+        // SAFETY: the display is open, `config` was made on it, `targets` is passed with its own
+        // length, and `id` is a live out parameter.
         let status = unsafe {
             (self.lib.vaCreateContext)(
                 self.dpy,
@@ -421,6 +452,8 @@ impl Display {
     }
 
     pub(crate) fn destroy_context(&self, id: VAContextID) {
+        // SAFETY: the context was made on this display, and its one owner destroys it once, when it
+        // drops.
         unsafe { (self.lib.vaDestroyContext)(self.dpy, id) };
     }
 
@@ -448,6 +481,9 @@ impl Display {
         size: usize,
     ) -> Result<Buffer<'_>> {
         let mut id = VA_INVALID_ID;
+        // SAFETY: the display is open and `id` is a live out parameter. `data` is null or points at
+        // `size` readable bytes that libva copies: a borrowed struct, slice or vector in every
+        // caller.
         let status = unsafe {
             (self.lib.vaCreateBuffer)(self.dpy, context, kind, size as c_uint, 1, data, &mut id)
         };
@@ -490,14 +526,20 @@ impl Display {
         let mut ids: Vec<VABufferID> = buffers.iter().map(|b| b.id).collect();
         let l = self.lib;
         self.check(
+            // SAFETY: the display is open, and the caller passes a context and surface it made here
+            // and still owns.
             unsafe { (l.vaBeginPicture)(self.dpy, context, target) },
             "vaBeginPicture",
         )?;
         let rendered = self.check(
+            // SAFETY: the picture was begun above, and `ids` is passed with its own length; the
+            // buffers it names are borrowed, so they are live.
             unsafe { (l.vaRenderPicture)(self.dpy, context, ids.as_mut_ptr(), ids.len() as c_int) },
             "vaRenderPicture",
         );
         let ended = self.check(
+            // SAFETY: ends the picture begun above on the same context, also when rendering it was
+            // refused.
             unsafe { (l.vaEndPicture)(self.dpy, context) },
             "vaEndPicture",
         );
@@ -507,6 +549,8 @@ impl Display {
 
 impl Drop for Display {
     fn drop(&mut self) {
+        // SAFETY: the display was initialized in `open`, and everything made on it holds or borrows
+        // `self`, so this is the last call; the descriptor it uses is closed after it.
         unsafe { (self.lib.vaTerminate)(self.dpy) };
     }
 }
@@ -523,6 +567,8 @@ pub(crate) struct Buffer<'a> {
 
 impl Drop for Buffer<'_> {
     fn drop(&mut self) {
+        // SAFETY: the buffer was made on this display, which the borrow keeps open. An owner that
+        // keeps the ID forgets the `Buffer`, so this is its only destroy.
         unsafe { (self.display.lib.vaDestroyBuffer)(self.display.dpy, self.id) };
     }
 }
@@ -539,10 +585,12 @@ fn int_attrib(kind: VASurfaceAttribType, value: i32) -> VASurfaceAttrib {
 }
 
 fn error_str(lib: &Lib, status: VAStatus) -> String {
+    // SAFETY: the signature matches va.h, and any status may be asked about.
     let s = unsafe { (lib.vaErrorStr)(status) };
     let text = if s.is_null() {
         String::new()
     } else {
+        // SAFETY: not null, so one of libva's static NUL-terminated strings.
         unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned()
     };
     format!("{text} (VAStatus {status:#x})")

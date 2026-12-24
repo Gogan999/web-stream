@@ -233,6 +233,8 @@ fn parse_format(raw: &[u8]) -> Result<InputFormat> {
     let base: WAVEFORMATEX = unsafe { std::ptr::read_unaligned(raw.as_ptr() as *const _) };
     let (tag, bits) = (base.wFormatTag as u32, base.wBitsPerSample);
     let float = if tag == WAVE_FORMAT_EXTENSIBLE && raw.len() >= size_of::<WAVEFORMATEXTENSIBLE>() {
+        // SAFETY: the condition above checked that `raw` is long enough for the whole structure,
+        // and the read may be unaligned.
         let ext: WAVEFORMATEXTENSIBLE =
             unsafe { std::ptr::read_unaligned(raw.as_ptr() as *const _) };
         let sub = ext.SubFormat;

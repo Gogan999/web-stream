@@ -137,6 +137,7 @@ impl Av1 {
                     .bits
                     .interpolation_filter()
             });
+            // SAFETY: as above: both union members are plain bits.
             let ext2 = attr(VAConfigAttribEncAV1Ext2)
                 .map(|value| unsafe { VAConfigAttribValEncAV1Ext2 { value }.bits });
             (
@@ -350,6 +351,7 @@ impl Av1 {
         s.intra_period = 0x7fff;
         s.ip_period = 1;
         s.bits_per_second = stream.bits_per_second();
+        // SAFETY: both union members are plain bits, zeroed above, so `bits` may be written as is.
         unsafe {
             let f = &mut s.seq_fields.bits;
             f.set_enable_order_hint(1);
@@ -396,11 +398,14 @@ impl Codec for Av1 {
         p.reference_frames = [VA_INVALID_SURFACE; 8];
         if let Some(r) = pic.reference.filter(|_| !key) {
             p.reference_frames[0] = r;
+            // SAFETY: both union members are plain bits, zeroed above, so `bits` may be written as
+            // is.
             unsafe { p.ref_frame_ctrl_l0.fields.set_search_idx0(1) };
         }
         p.primary_ref_frame = PRIMARY_REF_NONE;
         p.order_hint = order_hint;
         p.refresh_frame_flags = if key { 0xff } else { 0x01 };
+        // SAFETY: both union members are plain bits, zeroed above, so `bits` may be written as is.
         unsafe {
             let f = &mut p.picture_flags.bits;
             f.set_frame_type(if key { 0 } else { 1 });
@@ -414,6 +419,7 @@ impl Codec for Av1 {
         p.base_qindex = self.base_qindex();
         p.min_base_qindex = 1;
         p.max_base_qindex = 255;
+        // SAFETY: both union members are plain bits, zeroed above, so `bits` may be written as is.
         unsafe { p.mode_control_flags.bits.set_tx_mode(self.tx_mode) };
         p.tile_cols = self.tiles.widths.len() as u8;
         p.tile_rows = self.tiles.heights.len() as u8;
@@ -431,6 +437,7 @@ impl Codec for Av1 {
             p.size_in_bits_frame_hdr_obu = header.frame_header_bits;
             p.byte_offset_frame_hdr_obu_size = header.obu_size_byte;
         }
+        // SAFETY: both union members are plain bits, zeroed above, so `bits` may be written as is.
         unsafe { p.tile_group_obu_hdr_info.bits.set_obu_has_size_field(1) };
         out.push(display.buffer(context, VAEncPictureParameterBufferType, &p)?);
 

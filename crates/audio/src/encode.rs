@@ -172,6 +172,13 @@ impl OpusFrameEncoder {
         self.pending.len() / CHANNELS
     }
 
+    /// The capture time of the next sample to be pushed, going by the samples so far. `None` before
+    /// the first packet.
+    pub fn clock_end(&self) -> Option<MicrosMono> {
+        let pending = self.pending_samples() as u64 * 1_000_000 / u64::from(SAMPLE_RATE);
+        self.next_capture.map(|t| t + pending)
+    }
+
     pub fn next_sequence(&self) -> u64 {
         self.next_sequence
     }

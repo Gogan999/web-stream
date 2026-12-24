@@ -329,6 +329,8 @@ pub struct Buffer {
     pub device_position: u64,
     /// Capture time in 100 ns units.
     pub qpc: u64,
+    /// GetCurrentPadding before it was read.
+    pub queued: u32,
 }
 
 #[derive(Default)]
@@ -347,7 +349,17 @@ pub struct Recording {
 impl Recording {
     /// When the buffer with sample `index` was read.
     pub fn arrival(&self, index: usize) -> Instant {
-        self.buffers[self.buffers.partition_point(|b| b.first <= index) - 1].at
+        self.buffer(index).at
+    }
+
+    /// When Windows says it captured sample `index`, in seconds on the clock of [`qpc_seconds`].
+    pub fn captured(&self, index: usize) -> f64 {
+        let b = self.buffer(index);
+        b.qpc as f64 / 1e7 + (index - b.first) as f64 / 48_000.0
+    }
+
+    fn buffer(&self, index: usize) -> &Buffer {
+        &self.buffers[self.buffers.partition_point(|b| b.first <= index) - 1]
     }
 }
 
@@ -393,6 +405,8 @@ pub fn record(
         while unsafe { capture.GetNextPacketSize()? } > 0 {
             let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
             let (mut device_position, mut qpc) = (0, 0);
+            // SAFETY: COM call on a started client.
+            let queued = unsafe { client.GetCurrentPadding()? };
             // SAFETY: every pointer is to a local that outlives the call.
             unsafe {
                 capture.GetBuffer(
@@ -410,6 +424,7 @@ pub fn record(
                 flags,
                 device_position,
                 qpc,
+                queued,
             });
             if data.is_null() {
                 out.left.resize(out.left.len() + frames as usize, 0.0);

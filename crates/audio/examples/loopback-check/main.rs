@@ -81,7 +81,7 @@ mod windows_main {
                 level: option("--level").map_or(Ok(0.5), |v| v.parse())?,
                 twin_ms: option("--twin-ms").map_or(Ok(100), |v| v.parse())?,
                 bursts: option("--bursts").map_or(Ok(1), |v| v.parse())?,
-                off: option("--off").map_or(Ok(5), |v| v.parse())?,
+                off: option("--off").map_or(Ok(5.0), |v| v.parse())?,
                 awake: args.iter().any(|a| a == "--awake"),
                 alone: args.iter().any(|a| a == "--alone"),
             }),
@@ -95,7 +95,7 @@ mod windows_main {
         load: usize,
         level: f64,
         bursts: usize,
-        off: u64,
+        off: f64,
         twin_ms: u64,
         alone: bool,
         awake: bool,
@@ -203,7 +203,7 @@ mod windows_main {
 
         let load = Load::start(
             options.load,
-            options.bursts * (options.seconds + options.off as usize) + 30,
+            options.bursts * (options.seconds + options.off.ceil() as usize) + 30,
         )?;
         std::thread::sleep(Duration::from_secs(if options.load > 0 { 3 } else { 0 }));
         let start = Instant::now();
@@ -244,7 +244,7 @@ mod windows_main {
                 let mut bursts = vec![];
                 for i in 0..options.bursts {
                     if i > 0 {
-                        std::thread::sleep(Duration::from_secs(options.off));
+                        std::thread::sleep(Duration::from_secs_f64(options.off));
                     }
                     if stop_playing.load(Ordering::Relaxed) {
                         break;
@@ -403,8 +403,21 @@ mod windows_main {
                 .codec_mut()
                 .get_lookahead()?;
             let clocks = (Instant::now(), wasapi::qpc_seconds());
+            let mono = ws_proto::mono_now() as f64 / 1e3;
             let (mut played, mut delivered) = (vec![], vec![]);
+            let (mut errors, mut leads) = (vec![], vec![]);
+            let mut in_front = vec![];
             for s in scored {
+                let (mut error, mut lead) = (vec![], vec![]);
+                // Silent packets sent together with the first one that has sound in it.
+                let start = -s.score.offset - f64::from(lookahead);
+                let sound = (s.first + start.max(0.0) as usize) / FRAME_SAMPLES;
+                let silent = received[..sound]
+                    .iter()
+                    .rev()
+                    .take_while(|r| received[sound].at - r.at < Duration::from_millis(3))
+                    .count();
+                in_front.push(silent * FRAME_SAMPLES / 48);
                 let clean = s.score.faults.last().map_or(0, |f| f.end) + 2 * FRAME_SAMPLES;
                 let recorded = engine.and_then(|(r, scored)| {
                     let e = scored.iter().find(|e| std::ptr::eq(e.burst, s.burst))?;
@@ -432,8 +445,40 @@ mod windows_main {
                         let index = e.first + (sample - e.score.offset) as usize;
                         let from = recording.arrival(index);
                         delivered.push((self.seconds(r.at) - self.seconds(from)) * 1e3);
+                        lead.push(
+                            r.packet.capture_time as f64 / 1e3 + 10.0 - mono
+                                + (clocks.0 - from).as_secs_f64() * 1e3,
+                        );
+                        let captured =
+                            recording.captured(index) - (FRAME_SAMPLES - 1) as f64 / 48_000.0;
+                        let stamp = r.packet.capture_time as f64 / 1e3 - mono;
+                        error.push(stamp - (captured - clocks.1) * 1e3);
                     }
                 }
+                for (mut ms, all) in [(error, &mut errors), (lead, &mut leads)] {
+                    ms.sort_by(f64::total_cmp);
+                    if !ms.is_empty() {
+                        all.push([0, ms.len() / 2, ms.len() - 1].map(|i| ms[i]));
+                    }
+                }
+            }
+            println!("  silence sent in front of each returning sound (ms): {in_front:?}");
+            // Two ideas of when a sample was captured: when Windows had it ready, and the time it
+            // gives itself, which is when the sample is to be heard.
+            for (name, all) in [("got", &leads), ("dates", &errors)] {
+                if all.is_empty() {
+                    continue;
+                }
+                println!(
+                    "  capture_time ahead of when Windows {name} the sound (ms): {:.1} to {:.1}; \
+                     median per burst {}",
+                    all.iter().map(|e| e[0]).fold(f64::MAX, f64::min),
+                    all.iter().map(|e| e[2]).fold(f64::MIN, f64::max),
+                    all.iter()
+                        .map(|e| format!("{:.1}", e[1]))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
             }
             for (name, mut ms) in [
                 ("the device played", played),
@@ -501,6 +546,7 @@ mod windows_main {
                     );
                 }
             }
+            self.backlog(r);
             let gaps = r.buffers.windows(2).map(|w| w[1].at - w[0].at);
             let late = gaps.clone().filter(|g| g.as_millis() >= 30).count();
             println!(
@@ -528,6 +574,47 @@ mod windows_main {
                 },
             );
             (flagged, scored)
+        }
+
+        /// Prints how old Windows says each packet is when it is read, and what GetCurrentPadding
+        /// says next to it when packets start again after a pause.
+        fn backlog(&self, r: &Recording) {
+            let clocks = (Instant::now(), wasapi::qpc_seconds());
+            let age = |b: &wasapi::Buffer| {
+                let read = clocks.1 - (clocks.0 - b.at).as_secs_f64();
+                (read - b.qpc as f64 / 1e7) * 1e3
+            };
+            let mut ages: Vec<f64> = r.buffers.iter().map(age).collect();
+            ages.sort_by(f64::total_cmp);
+            if ages.is_empty() {
+                return;
+            }
+            println!(
+                "  first sample's age by Windows' clock when read (ms): {:.1} to {:.1}, median {:.1}",
+                ages[0],
+                ages[ages.len() - 1],
+                ages[ages.len() / 2]
+            );
+            let wakes = r
+                .buffers
+                .iter()
+                .enumerate()
+                .filter(|(i, b)| *i == 0 || (b.at - r.buffers[i - 1].at).as_millis() >= 100);
+            for (i, b) in wakes.take(12) {
+                let next: Vec<String> = r.buffers[i..]
+                    .iter()
+                    .take(6)
+                    .map(|n| {
+                        let after = (n.at - b.at).as_secs_f64() * 1e3;
+                        format!("+{after:.0} {}/{}/{:.1}", n.frames, n.queued, age(n))
+                    })
+                    .collect();
+                println!(
+                    "    {:9.3} s  sound returns: +ms frames/padding/age {}",
+                    self.seconds(b.at),
+                    next.join(", ")
+                );
+            }
         }
 
         fn app(

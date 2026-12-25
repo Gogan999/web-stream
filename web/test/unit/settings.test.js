@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SOURCE_PRESET, PRIORITIES, PRIORITY_QUALITY, QUALITY_PRIORITY, autoKbps, fitToDisplay, streamSize, videoConfig, sameConfig, audioConfig, load, save, pageStorage, sanitize, decodableCodecs, DEFAULTS } from '../../js/settings.js';
+import { SOURCE_PRESET, PRIORITIES, PRIORITY_QUALITY, QUALITY_PRIORITY, autoKbps, fitToDisplay, streamSize, videoConfig, sameConfig, audioConfig, load, save, pageStorage, sanitize, decodableCodecs, choosePriority, chosenByHand, DEFAULTS } from '../../js/settings.js';
 
 test('auto bitrate is 20 Mb/s at 1080p60 and grows with pixel rate', () => {
   assert.equal(autoKbps(1920, 1080, 60), 20000);
@@ -152,6 +152,41 @@ test('the Source priority bundle asks for host-native pixels at up to 60 fps wit
   const cfg = videoConfig(settings, { screen: { width: 1280, height: 720 }, display: { width: 2560, height: 1440 } });
   assert.equal(cfg.quality, 'source');
   assert.deepEqual([cfg.width, cfg.height, cfg.fps, cfg.minScalePercent], [2560, 1440, 60, 100]);
+});
+
+test('leaving Source puts back what it replaced, except what was changed by hand', () => {
+  const before = { ...DEFAULTS, resolution: '1080', fps: 120, minScale: 50, bitrate: '30000' };
+  const s = { ...before };
+  const map = new Map();
+  const mem = { getItem: (k) => map.get(k) ?? null, setItem: (k, v) => map.set(k, v) };
+  choosePriority(s, 'source');
+  assert.deepEqual([s.priority, s.resolution, s.fps, s.minScale, s.bitrate], ['source', 'native', 60, 100, 'auto']);
+  choosePriority(s, 'source');
+  // The page may be loaded again in between.
+  save(s, mem);
+  const later = load(mem);
+  assert.deepEqual(later, s);
+  choosePriority(later, 'sharp');
+  assert.deepEqual(later, { ...before, priority: 'sharp' });
+
+  // Changed by hand while Source was on, even to the very value Source had set.
+  s.fps = 90;
+  chosenByHand(s, 'fps');
+  chosenByHand(s, 'minScale');
+  choosePriority(s, 'balanced');
+  assert.deepEqual(s, { ...before, fps: 90, minScale: 100 });
+
+  // Source from before this was remembered: nothing to put back, nothing changed.
+  const old = sanitize({ priority: 'source', ...SOURCE_PRESET });
+  assert.equal(old.beforeSource, null);
+  chosenByHand(old, 'fps');
+  choosePriority(old, 'smooth');
+  assert.deepEqual([old.priority, old.resolution, old.minScale], ['smooth', 'native', 100]);
+
+  // Checked like the settings themselves, and gone with Source.
+  assert.deepEqual(sanitize({ priority: 'source', beforeSource: { fps: 59, minScale: 75, codec: 'av1' } }).beforeSource, { fps: 60, minScale: 75 });
+  assert.equal(sanitize({ priority: 'source', beforeSource: 'x' }).beforeSource, null);
+  assert.equal(sanitize({ priority: 'sharp', beforeSource: { fps: 90 } }).beforeSource, null);
 });
 
 test('connect automatically is on unless it was turned off', () => {

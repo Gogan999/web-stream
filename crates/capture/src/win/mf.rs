@@ -35,6 +35,7 @@ use super::encode::{
 use super::gputime::GpuTimer;
 use crate::bitstream;
 use crate::caps::CodecSupport;
+use crate::encode::nearest_taken;
 use crate::{CaptureError, Result};
 
 type CreateObjectFn = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
@@ -977,9 +978,12 @@ impl<M: Send + 'static> MfEncoder<M> {
         // SAFETY: a call on a live context, with nothing passed.
         unsafe { context.Flush() };
         if let Some(kbps) = kbps.filter(|k| *k != self.kbps) {
-            if self.set_rate(kbps) {
-                self.kbps = kbps;
-            }
+            let taken = if self.set_rate(kbps) {
+                Some(kbps)
+            } else {
+                nearest_taken(self.kbps, kbps, |k| self.set_rate(k))
+            };
+            self.kbps = taken.unwrap_or(self.kbps);
         }
         if force_idr {
             set_value(

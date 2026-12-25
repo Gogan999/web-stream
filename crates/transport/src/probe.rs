@@ -57,6 +57,10 @@
 //! it. [`FLOOR_BPS`] keeps a collapsed estimate from starting the steps at next to nothing. The
 //! stats come once a second, so for up to that long after a drop the share is of the old estimate.
 //!
+//! After [`crate::recover`] restarts the estimator, the new one sends its start-up probes, so the
+//! desired bitrate goes through the same phase again ([`DesiredBitrate::restart`]), held to the best
+//! estimate of the last minute so that the probes look no further than twice that.
+//!
 //! str0m does not say when it probes, but a probe shows in what it sends: padding goes out as
 //! resends of earlier video on the resend (RTX) streams, or on SSRC 0. [`Resends`] counts those for
 //! the `probe` diagnostic line. Real resends use the same streams, so on a lossy link it shows both.
@@ -137,7 +141,9 @@ fn is_busy(bytes: u64, time: Duration, estimate: u64) -> bool {
 pub struct DesiredBitrate {
     follows: bool,
     ceiling: u64,
-    /// Stats reports since connecting, up to [`STARTUP_REPORTS`].
+    /// Held to this as well while the start-up probes of a restarted estimator go out.
+    limit: Option<u64>,
+    /// Stats reports since connecting or since a restart, up to [`STARTUP_REPORTS`].
     reports: u32,
     /// The estimate in the last report, once the start-up probes are done.
     estimate: Option<u64>,
@@ -159,6 +165,7 @@ impl DesiredBitrate {
         Self {
             follows,
             ceiling,
+            limit: None,
             reports: 0,
             estimate: None,
             steady: None,
@@ -171,10 +178,23 @@ impl DesiredBitrate {
         self.ceiling = bps;
     }
 
+    pub fn ceiling(&self) -> u64 {
+        self.ceiling
+    }
+
+    /// str0m's estimator starts over: back to the start-up phase, but at `limit` at most.
+    pub fn restart(&mut self, limit: u64) {
+        self.limit = Some(limit.max(FLOOR_BPS));
+        self.reports = 0;
+        self.estimate = None;
+        self.steady = None;
+        self.stuck_at = None;
+    }
+
     /// What str0m should be told now, in bits per second.
     pub fn bps(&self) -> u64 {
         match (self.estimate, self.stuck_at) {
-            (None, _) => self.ceiling,
+            (None, _) => self.limit.map_or(self.ceiling, |l| l.min(self.ceiling)),
             (Some(_), Some(level)) => desired_bps(self.ceiling, level, true),
             (Some(estimate), None) => desired_bps(self.ceiling, estimate, false),
         }
@@ -190,6 +210,10 @@ impl DesiredBitrate {
         let Some(estimate) = estimate else {
             return;
         };
+        self.reports = (self.reports + 1).min(STARTUP_REPORTS);
+        if self.reports == STARTUP_REPORTS {
+            self.limit = None;
+        }
         if !self.follows {
             return;
         }
@@ -215,7 +239,6 @@ impl DesiredBitrate {
                 self.stuck_at = None;
             }
         }
-        self.reports = (self.reports + 1).min(STARTUP_REPORTS);
         if self.reports == STARTUP_REPORTS {
             self.estimate = Some(estimate);
         }
@@ -463,6 +486,30 @@ mod tests {
         );
         d.set_ceiling(5_000_000);
         assert_eq!(d.bps(), 5_000_000);
+    }
+
+    #[test]
+    fn a_restart_goes_through_the_start_up_phase_again_under_a_limit() {
+        const BEST: u64 = 12_000_000;
+        for (follows, after) in [(true, 11_400_000), (false, CEILING)] {
+            let mut d = DesiredBitrate::with_follow(CEILING, follows);
+            // Stuck, which a restart ends too.
+            feed(&mut d, 600_000, 60_000, 20);
+            d.restart(BEST);
+            assert_eq!(d.bps(), BEST);
+            assert_eq!(
+                feed(&mut d, BEST, 0, 5),
+                [BEST, BEST, BEST, after, after],
+                "follows: {follows}"
+            );
+            // The ceiling still holds, and a tiny best does not stop the probes.
+            d.restart(2 * CEILING);
+            assert_eq!(d.bps(), CEILING);
+            d.set_ceiling(5_000_000);
+            assert_eq!(d.bps(), 5_000_000);
+            d.restart(100_000);
+            assert_eq!(d.bps(), FLOOR_BPS);
+        }
     }
 
     /// An RTP datagram of `len` bytes.

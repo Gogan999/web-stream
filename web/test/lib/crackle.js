@@ -549,12 +549,14 @@ const HEADROOM = 0.75;
 // `videoAt`, when the picture starts to move, until the estimate is down to what the link has.
 // `recoverS`: from the last time the link got faster, or from `videoAt` if that is later, until the
 // estimate lets the video have 90% of `videoKbps`. `lowestBps` is the lowest estimate since the link
-// first got slower.
-export function linkTimes({ targets, reported }, rate, { videoAt, videoKbps }) {
+// first got slower. With `endAt`, when the run ended, later estimates don't count, and there is also
+// `watchedS`: how long it went on after the moment `recoverS` counts from, so the least a video took that
+// never came back, and never less than one that did.
+export function linkTimes({ targets, reported }, rate, { videoAt, videoKbps, endAt }) {
   const until = (from, good) => {
     const before = targets.findLast((t) => t.at <= from);
     if (before && good(before.bps)) return 0;
-    const then = targets.find((t) => t.at > from && good(t.bps));
+    const then = targets.find((t) => t.at > from && t.at <= (endAt ?? Infinity) && good(t.bps));
     return then ? Number((then.at - from).toFixed(2)) : null;
   };
   const link = rate.findLast(([at]) => at <= videoAt)?.[1];
@@ -564,6 +566,7 @@ export function linkTimes({ targets, reported }, rate, { videoAt, videoKbps }) {
   return {
     cutS: link ? until(videoAt, (bps) => bps <= link * 1000) : null,
     recoverS: faster && videoKbps ? until(Math.max(faster[0], videoAt), (bps) => bps * HEADROOM >= 0.9 * videoKbps * 1000) : null,
+    ...(endAt != null && faster ? { watchedS: Number(Math.max(0, endAt - Math.max(faster[0], videoAt)).toFixed(2)) } : {}),
     lowestBps: slower ? [...since(targets), ...since(reported)].reduce((min, bps) => Math.min(min ?? bps, bps), null) : null,
   };
 }

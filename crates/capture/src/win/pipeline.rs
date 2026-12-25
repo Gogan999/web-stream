@@ -32,7 +32,7 @@ use crate::pacing::{Backpressure, BitrateGate, EncodeJob, Scheduler, Wake};
 use crate::session::{
     Command, FrameMeta, HOLD_POLL_MS, MAX_INVALIDATE, PipelineHandle, Report, deliver,
 };
-use crate::{CaptureError, Result};
+use crate::{CaptureError, Result, Tally};
 
 /// Starts capturing `display` on a new capture thread.
 pub(crate) fn start(
@@ -41,6 +41,7 @@ pub(crate) fn start(
     max: (u32, u32),
     frames: mpsc::Sender<EncodedFrame>,
     backlog: SendBacklog,
+    tally: Tally,
 ) -> Result<PipelineHandle> {
     let mut steps = OpenSteps::new("start");
     init_process();
@@ -51,7 +52,8 @@ pub(crate) fn start(
         super::enter_mmcss();
         ws_desktop::follow_input_desktop();
         steps.step("thread", "");
-        let mut session = match Session::open(display, config, max, frames, backlog, &mut steps) {
+        let opened = Session::open(display, config, max, frames, backlog, tally, &mut steps);
+        let mut session = match opened {
             Ok(s) => {
                 let _ = ready_tx.send(Ok(()));
                 s
@@ -225,6 +227,7 @@ struct Session {
     /// Bitrate changes waiting to reach the encoder.
     bitrate: BitrateGate,
     backlog: SendBacklog,
+    tally: Tally,
     backpressure: Backpressure,
     frame_index: u64,
     /// The next frame must not reference frames from this index on.
@@ -254,6 +257,7 @@ impl Session {
         max: (u32, u32),
         frames: mpsc::Sender<EncodedFrame>,
         backlog: SendBacklog,
+        tally: Tally,
         steps: &mut OpenSteps,
     ) -> Result<Self> {
         let output = display::find(id)?;
@@ -287,6 +291,7 @@ impl Session {
             max,
             frames,
             backlog,
+            tally,
             backpressure: Backpressure::default(),
             frame_index: 0,
             recovers_from: None,
@@ -348,6 +353,7 @@ impl Session {
                     } else {
                         "max_hold"
                     };
+                    self.tally.frame_held();
                     diag!(
                         "hold",
                         "end {how} after_ms={:.2} backlog_ms={:.2}",
@@ -426,6 +432,7 @@ impl Session {
                     );
                 }
                 self.tries = 0;
+                self.tally.new_image();
                 self.sched.new_image(captured);
             }
             Acquired::Nothing => {}
@@ -911,13 +918,17 @@ impl Session {
         }
         if let Some(kbps) = kbps {
             let actual = self.enc.encoder.bitrate_kbps();
-            if actual != kbps {
-                tracing::warn!("bitrate change to {kbps} kbps failed");
+            if self.bitrate.settled(now, kbps, actual) {
+                tracing::warn!(
+                    asked_kbps = kbps,
+                    running_kbps = actual,
+                    "the encoder refused a bitrate"
+                );
             }
             diag!("cap_cmd", "bitrate kbps={kbps} applied={actual}");
             self.config.bitrate_kbps = actual;
             self.sched.set_bitrate(actual);
-            self.bitrate.applied(now, actual);
+            self.tally.set_encoder_kbps(actual);
         }
         self.frame_index += 1;
         // A frame lost on the way out comes back as a report.

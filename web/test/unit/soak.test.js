@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { armOrder, audioP95, audioSecond, interFrame, judge, parseArgs, parseArms, queryFor, queueFigures, summaryLines, upStepDelays } from '../hardware/soak.mjs';
+import { armOrder, audioP95, audioSecond, interFrame, judge, leadShape, parseArgs, parseArms, queryFor, queueFigures, sourceQuery, summaryLines, upStepDelays, wantedTargets } from '../hardware/soak.mjs';
 
 // getStats' running sums after `played` samples, each held `ms` in the jitter buffer.
 const audio = (played, ms, more = {}) => ({
@@ -46,6 +46,68 @@ test('a capacity script goes on every profile, in its label, and must fit the wi
   assert.equal(parseArgs(args).profileList[0].capacity, undefined);
   assert.throws(() => parseArgs([...args, '--capacity', '2000@140']), /not inside the 140 s window/);
   assert.throws(() => parseArgs([...args, '--capacity', '2000']), /not kbps@seconds/);
+});
+
+test('swells go on every profile, and a link can have a short name', () => {
+  const args = ['--out', 'x', '--profiles', '40000:0:60'];
+  const [p] = parseArgs([...args, '--swell', '50/400/12']).profileList;
+  assert.equal(p.label, '40000-0-60-swell50x400x12');
+  assert.deepEqual(p.swell, { heightMs: 50, riseMs: 400, everyS: 12 });
+  assert.equal(parseArgs(args).profileList[0].swell, undefined);
+  assert.throws(() => parseArgs([...args, '--swell', '50/400']), /not height/);
+
+  const named = parseArgs([...args, '--capacity', '800@15,20000@16.5', '--link-name', 'slow1.5']).profileList[0];
+  assert.equal(named.label, 'slow1.5');
+  assert.equal(named.capacity.length, 2);
+  assert.throws(() => parseArgs([...args, '--link-name', 'a/b']), /names folders/);
+  assert.throws(() => parseArgs([...args, '--link-name', '..']), /names folders/);
+  assert.throws(() => parseArgs(['--out', 'x', '--link-name', 'a']), /single profile/);
+});
+
+test('a drift takes the place of a capacity script', () => {
+  const args = ['--out', 'x', '--profiles', '0:0:60:2000', '--drift', '2000/24000/4'];
+  const [p] = parseArgs(args).profileList;
+  assert.equal(p.label, '0-0-60-q2000-drift2000x24000x4');
+  assert.deepEqual(p.drift, { lowKbps: 2000, highKbps: 24000, everyS: 4 });
+  assert.throws(() => parseArgs([...args, '--capacity', '2000@5']), /both set the rate/);
+  assert.equal(parseArgs(args).exactLink, undefined);
+  assert.equal(parseArgs([...args, '--exact-link']).exactLink, true);
+});
+
+test('the lead: clean, as the window, or its link at rest', () => {
+  const shape = { delayMs: 30, loss: 0.01, rateKbps: 40000, queueMs: 300, swell: {}, exact: true };
+  const lead = (...more) => leadShape(shape, parseArgs(['--out', 'x', ...more]));
+  assert.deepEqual(lead(), {});
+  assert.equal(lead('--shaped-lead'), shape);
+  assert.deepEqual(lead('--calm-lead'), { delayMs: 30, rateKbps: 40000, queueMs: 300, exact: true });
+});
+
+test('which target is too low: not for a still picture, nor for a link that carries no more', () => {
+  const wanted = (o) => wantedTargets({ from: 1000, to: 11000, link: [{ t: 1000, rateKbps: 40000 }], motion: 'on', motionAt: 990, audioKbps: 510, ...o })
+    .map((w) => [w.t, w.lowKbps]);
+  assert.deepEqual(wanted({}), [[1000, 1000]]);
+  assert.deepEqual(wanted({ motion: 'off' }), [[1000, 0]]);
+  assert.deepEqual(wanted({ motion: '6/2' }), [[1000, 1000], [6990, 0], [8990, 1000]]);
+  // Unlimited, 1.5 Mb/s, which is 1 beside the sound, 0.8, and less than the sound alone.
+  const link = [[900, 0], [2000, 1500], [4000, 800], [6000, 400], [7000, 3000]].map(([t, rateKbps]) => ({ t, rateKbps }));
+  assert.deepEqual(wanted({ link }), [[1000, 1000], [2000, 660], [4000, 193], [6000, 0], [7000, 1000]]);
+  // A quarter of the setting, or of what a slow link leaves.
+  assert.deepEqual(wantedTargets({ from: 0, to: 9, motion: 'on', motionAt: 0, audioKbps: 510, kbps: 20000, link: [{ t: 0, rateKbps: 40000 }, { t: 5, rateKbps: 1510 }] })
+    .map((w) => w.quarterKbps), [5000, 250]);
+  // A script that starts a moment after the window: its first rate holds from the beginning.
+  assert.deepEqual(wanted({ link: [{ t: 1003, rateKbps: 800 }] }), [[1000, 193], [1003, 193]]);
+});
+
+test('the source page: only the beeps unless asked for more', () => {
+  const query = (...more) => parseArgs(['--out', 'x', ...more]).sourceQuery;
+  assert.equal(query(), '&beep=1');
+  assert.equal(query('--motion', '6/2', '--sound', 'noise', '--beep-every', '6'), '&beep=6&motion=6/2&sound=noise');
+  assert.equal(query('--motion', 'off'), '&beep=1&motion=0/1');
+  const named = new URLSearchParams(query('--sound-device', 'Speakers (A & B)'));
+  assert.equal(named.get('sink'), 'Speakers (A & B)');
+  for (const bad of ['6', '6/0', '0/2', '1.5/2', 'yes']) assert.throws(() => query('--motion', bad), /--motion/, bad);
+  assert.throws(() => query('--sound', 'loud'), /--sound/);
+  assert.equal(sourceQuery({ beepEvery: 1, motion: 'on', sound: 'beeps' }), '&beep=1');
 });
 
 test('the first step up after each rise, before the capacity changes again', () => {
@@ -104,6 +166,11 @@ test('a run is judged by what its window held', () => {
   assert.equal(reasons(host({ captureErrors: 1, captureBreaks: { inResize: 0, recoveries } })).length, 1, 'one outage, one reason');
 
   // Without a readable stamp: nothing was measured, unless the picture was shrunk or is HEVC and decodes.
+  // Two of thousands are chance: no figure of theirs may count.
+  const few = { frames: 2, unreadable: 4867 };
+  assert.deepEqual(reasons({ stamps: few }), ['only 2 of 4869 stamps readable in the window']);
+  assert.deepEqual(reasons({ stamps: { frames: 4000, unreadable: 13 } }), []);
+  assert.deepEqual(judge({ ...good, heights: [540], stamps: few }).warnings, ['only 2 of 4869 stamps readable in the window']);
   const unread = (video, heights = [1080]) => judge({ ...good, heights, stamps: { frames: 0 }, client: { videoKbps: 2482, video } });
   const none = ['no stamped frames in the window'];
   assert.deepEqual(unread({ framesDecoded: 2900, codec: 'video/H264' }), { reasons: none, warnings: [] });
@@ -118,6 +185,27 @@ test('the relay\'s queue: its figures, and in the summary only where a run has t
   assert.equal(line(summaryLines([oldRecord]), 'relay queue p95 ms'), undefined);
   const current = { ...structuredClone(oldRecord), proxy: { queueMs: { n: 9, p50: 1, p95: 31.5, p99: 40, max: 44 } } };
   assert.equal(line(summaryLines([oldRecord, current]), 'relay queue p95 ms'), '31.5 [31.5-31.5]');
+});
+
+test('the encoder\'s target: in the summary only where a run has it', () => {
+  assert.equal(line(summaryLines([oldRecord]), 'target mean kb/s'), undefined);
+  assert.equal(line(summaryLines([oldRecord]), 'audioKbps'), undefined);
+  const current = structuredClone(oldRecord);
+  current.source = { motion: '6/2', sound: 'noise' };
+  current.client.audioKbps = 447.8;
+  current.host.target = {
+    meanKbps: 4353, lowSeconds: 6.99, lowSpells: 2, longestLowSeconds: 4.43, restarts: 1,
+    starved: { wantedSeconds: 30, seconds: 5.5, spells: 2, longestSeconds: 4.1, usedShare: 1.1 },
+    falls: [{ t: 1, fromKbps: 9000, backSeconds: 3.5 }, { t: 2, fromKbps: 9000, backSeconds: null }],
+  };
+  const both = summaryLines([oldRecord, current]);
+  assert.equal(line(both, 'target < 1000 kb/s, s'), '6.99 [6.99-6.99]');
+  assert.equal(line(both, 'longest such spell s'), '4.43 [4.43-4.43]');
+  assert.equal(line(both, 'too low while wanted, s'), '5.5 [5.5-5.5]');
+  assert.equal(line(both, 'longest too low s'), '4.1 [4.1-4.1]');
+  assert.equal(line(both, 'estimator restarts/run'), '1 [1-1]');
+  assert.equal(line(both, 'audioKbps'), '447.8 [447.8-447.8]');
+  assert.equal(line(both, 'target back to 80% after a fall below 1000 kb/s:'), '3.5 [3.5-3.5] s, in 1 of 2 falls');
 });
 
 test('options still parse without the browser harness loaded', () => {

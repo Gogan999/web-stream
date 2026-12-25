@@ -63,6 +63,8 @@ use linux as platform;
 #[cfg(windows)]
 use win as platform;
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use thiserror::Error;
 use tokio::sync::mpsc;
 use ws_proto::lock::IgnorePoison;
@@ -457,6 +459,55 @@ fn validate(config: &VideoConfig) -> Result<()> {
     Ok(())
 }
 
+/// What a pipeline did since it was last asked, from [`VideoPipeline::take_stats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PipelineStats {
+    /// New desktop images, encoded or not: a still desktop has none, whatever is repeated.
+    pub images: u32,
+    /// Frames that had to wait for the transport's send queue before they were encoded.
+    pub held: u32,
+    /// The bitrate the encoder runs at now. A change waits for the next frame, up to a second on a
+    /// still desktop, and an encoder can refuse one.
+    pub encoder_kbps: u32,
+}
+
+/// [`PipelineStats`] on their way from the capture thread.
+#[derive(Debug, Clone, Default)]
+struct Tally(std::sync::Arc<TallyCells>);
+
+#[derive(Debug, Default)]
+struct TallyCells {
+    images: AtomicU32,
+    held: AtomicU32,
+    encoder_kbps: AtomicU32,
+}
+
+#[cfg_attr(
+    not(any(windows, target_os = "linux", feature = "synthetic")),
+    allow(dead_code)
+)]
+impl Tally {
+    fn new_image(&self) {
+        self.0.images.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn frame_held(&self) {
+        self.0.held.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn set_encoder_kbps(&self, kbps: u32) {
+        self.0.encoder_kbps.store(kbps, Ordering::Relaxed);
+    }
+
+    fn take(&self) -> PipelineStats {
+        PipelineStats {
+            images: self.0.images.swap(0, Ordering::Relaxed),
+            held: self.0.held.swap(0, Ordering::Relaxed),
+            encoder_kbps: self.0.encoder_kbps.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// The running pipeline: the platform's, or the synthetic source's.
 enum Pipeline {
     #[cfg(any(windows, target_os = "linux"))]
@@ -476,6 +527,7 @@ enum Control {
 /// Handle to a running capture + encode pipeline.
 pub struct VideoPipeline {
     inner: Pipeline,
+    tally: Tally,
 }
 
 #[cfg_attr(
@@ -492,24 +544,39 @@ impl VideoPipeline {
         backlog: SendBacklog,
     ) -> Result<Self> {
         validate(&config)?;
+        let tally = Tally::default();
+        tally.set_encoder_kbps(config.bitrate_kbps);
         #[cfg(feature = "synthetic")]
         if synthetic::enabled() {
             let _ = max;
             return Ok(Self {
                 inner: Pipeline::Synthetic(synthetic::PipelineHandle::start(
-                    display, config, frames, backlog,
+                    display,
+                    config,
+                    frames,
+                    backlog,
+                    tally.clone(),
                 )?),
+                tally,
             });
         }
         #[cfg(any(windows, target_os = "linux"))]
         {
             Ok(Self {
-                inner: Pipeline::Platform(platform::start(display, config, max, frames, backlog)?),
+                inner: Pipeline::Platform(platform::start(
+                    display,
+                    config,
+                    max,
+                    frames,
+                    backlog,
+                    tally.clone(),
+                )?),
+                tally,
             })
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
-            let _ = (display, max, frames, backlog);
+            let _ = (display, max, frames, backlog, tally);
             Err(CaptureError::Unsupported)
         }
     }
@@ -582,6 +649,11 @@ impl VideoPipeline {
             #[cfg(feature = "synthetic")]
             Pipeline::Synthetic(ref p) => p.set_bitrate(kbps),
         }
+    }
+
+    /// What the pipeline did since the last call, for the host's stats once a second.
+    pub fn take_stats(&self) -> PipelineStats {
+        self.tally.take()
     }
 
     /// Stops encoding while keeping the capture and the encoder open, or starts it again: the

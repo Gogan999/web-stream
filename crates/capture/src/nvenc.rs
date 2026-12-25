@@ -15,6 +15,7 @@ use ws_nvenc_sys as nv;
 use ws_proto::lock::IgnorePoison;
 use ws_proto::{VideoCodec, VideoConfig};
 
+use crate::encode::nearest_taken;
 pub(crate) use crate::encode::{EncodeTiming, Encoded, Finished};
 use crate::experiment::{Overrides, Settings};
 use crate::{CaptureError, Result};
@@ -881,7 +882,7 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
                 tracing::debug!("larger keyframe budget refused: {e}");
             }
         } else if let Some(kbps) = kbps {
-            if let Err(e) = self.reconfigure_rate(kbps, self.vbv_frames, 1) {
+            if let Err(e) = self.change_rate(kbps) {
                 tracing::debug!("bitrate change to {kbps} kbps refused: {e}");
             }
         }
@@ -910,7 +911,7 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
         let status = unsafe { call!(self.api, nvEncEncodePicture(self.encoder, &mut pic)) };
         if big_keyframe {
             // `rate` again, not `self.kbps()`: a refused keyframe budget left the old rate.
-            if let Err(e) = self.reconfigure_rate(rate, self.vbv_frames, 1) {
+            if let Err(e) = self.change_rate(rate) {
                 tracing::warn!("restoring the frame budget after a keyframe failed: {e}");
             }
         }
@@ -958,6 +959,18 @@ impl<D: Device, M: Send + 'static> NvEncoder<D, M> {
 
     fn kbps(&self) -> u32 {
         self.config.rcParams.averageBitRate / 1000
+    }
+
+    /// Changes the bitrate for ordinary frames. If `kbps` is refused, goes as near to it as the
+    /// encoder takes, and still returns the error.
+    fn change_rate(&mut self, kbps: u32) -> Result<()> {
+        let result = self.reconfigure_rate(kbps, self.vbv_frames, 1);
+        if result.is_err() {
+            nearest_taken(self.kbps(), kbps, |k| {
+                self.reconfigure_rate(k, self.vbv_frames, 1).is_ok()
+            });
+        }
+        result
     }
 
     fn reconfigure_rate(&mut self, kbps: u32, vbv_frames: f64, keyframe_scale: u8) -> Result<()> {
@@ -1362,6 +1375,7 @@ mod tests {
     thread_local! {
         static CALLS: RefCell<Vec<Call>> = const { RefCell::new(Vec::new()) };
         static REFUSE_NEXT_RATE: Cell<bool> = const { Cell::new(false) };
+        static REFUSE_ABOVE_KBPS: Cell<u32> = const { Cell::new(u32::MAX) };
         /// Pictures copied into a slot.
         static COPIES: Cell<u32> = const { Cell::new(0) };
     }
@@ -1385,7 +1399,7 @@ mod tests {
                 keyframe_scale: rc.lowDelayKeyFrameScale,
             })
         });
-        if REFUSE_NEXT_RATE.take() {
+        if REFUSE_NEXT_RATE.take() || rc.averageBitRate / 1000 > REFUSE_ABOVE_KBPS.get() {
             nv::NVENCSTATUS::NV_ENC_ERR_INVALID_PARAM
         } else {
             nv::NVENCSTATUS::NV_ENC_SUCCESS
@@ -1506,6 +1520,21 @@ mod tests {
             .unwrap();
         assert_eq!(CALLS.take(), [rate(5_000, 4), Call::Encode, rate(5_000, 1)]);
         assert_eq!(e.bitrate_kbps(), 5_000);
+    }
+
+    #[test]
+    fn a_bitrate_above_the_codecs_limit_does_not_leave_the_old_one() {
+        // With an ordinary frame and with a keyframe, whose larger budget is refused too.
+        for keyframe in [false, true] {
+            let mut e = encoder(500);
+            REFUSE_ABOVE_KBPS.set(44_000);
+            e.submit_to(0, Some(&()), 0, keyframe, false, Some(86_790))
+                .unwrap();
+            let kbps = e.bitrate_kbps();
+            assert!((40_000..=44_000).contains(&kbps), "{keyframe}: {kbps}");
+            assert_eq!(e.config.rcParams.lowDelayKeyFrameScale, 1);
+        }
+        REFUSE_ABOVE_KBPS.set(u32::MAX);
     }
 
     /// [`encoder`] with both slots free, and what it queues for the output thread.

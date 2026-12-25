@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { LIMITS, lossLevel, rttLevel, decodeSlow, encodeSlow, decodeLimitMs, moving, bandwidthShort, bitrateReduced } from '../../js/health.js';
+import { LIMITS, lossLevel, rttLevel, decodeSlow, encodeSlow, decodeLimitMs, encodeStaysShort, moving, bandwidthShort, bitrateReached, bitrateUsed, bitrateReduced } from '../../js/health.js';
 import { problem } from '../../js/autotune.js';
 import { assess } from '../../js/stats.js';
 
@@ -24,6 +24,15 @@ test('decode and encode are judged against the frame interval', () => {
   assert.equal(decodeSlow(5, 0), false);
 });
 
+test('a slower encode is short enough only near the time before and well under a frame', () => {
+  assert.equal(encodeStaysShort(6, 3, 60), true);
+  assert.equal(encodeStaysShort(6.1, 3, 60), false);
+  assert.equal(encodeStaysShort(8, 6, 60), true);
+  assert.equal(encodeStaysShort(8.5, 8, 60), false);
+  assert.equal(encodeStaysShort(4, 3, 144), false);
+  for (const args of [[null, 3, 60], [3, null, 60], [3, 3, 0]]) assert.equal(encodeStaysShort(...args), false);
+});
+
 test('bandwidth counts only while the picture moves', () => {
   assert.equal(moving(60, 60), true);
   assert.equal(moving(10, 60), false);
@@ -31,6 +40,16 @@ test('bandwidth counts only while the picture moves', () => {
   assert.equal(bandwidthShort(17500, 20000, true), false);
   assert.equal(bandwidthShort(3000, 20000, false), false);
   assert.equal(bandwidthShort(null, 20000, true), false);
+});
+
+test('reaching and using a bitrate; what the host does not say counts as yes', () => {
+  assert.equal(bitrateReached(18000, 20000), true);
+  assert.equal(bitrateReached(17900, 20000), false);
+  assert.equal(bitrateReached(null, 20000), true);
+  assert.equal(bitrateUsed(16000, 20000), true);
+  assert.equal(bitrateUsed(15900, 20000), false);
+  assert.equal(bitrateUsed(null, 20000), true);
+  assert.equal(bitrateUsed(100, null), true);
 });
 
 test('a low bitrate target is a limit only while the encoder uses it', () => {

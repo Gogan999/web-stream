@@ -263,7 +263,7 @@ async function measure(arm, run) {
       late: late('at'),
       lateOut: late('out'),
       ...bandwidth,
-      link: arm.video && limited ? linkTimes(bandwidth, rate, { videoAt: stillS, videoKbps: arm.video }) : null,
+      link: arm.video && limited ? linkTimes(bandwidth, rate, { videoAt: stillS, videoKbps: arm.video, endAt: range.to + TAIL_S }) : null,
       stretches: stretches(rows, range),
       trace: rows,
     };

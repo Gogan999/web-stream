@@ -18,6 +18,17 @@ Host, any of:
 The log is `ws-diag-<unix seconds>.log` next to that exe (the temp folder if
 that isn't writable). The normal log says `WS_DIAG on: diagnostic log at ...`.
 
+As a service, web-stream is two processes with a normal log each (where they are:
+[Windows service](../guide/windows-service.md)). `host.log` is the part on the
+screen: capture, encoder, sound, input and the stream summary below.
+`network.log` is the part that talks to the browser, and so has what the
+transport says, such as a restarted bandwidth estimator. With `ws-diag.on` there
+is one diagnostic log, that of the part on the screen: the network part, kept to
+its own folder, can create one in neither place. So the transport's diagnostic lines (`bwe` and those
+that start with it, `transport_stats`, `video_egress`, `probe`, `red_gate`,
+`audio_egress`, ...) come only when a single process hosts, from the tray app or
+a terminal.
+
 Browser: open the page with `?diag` (for example `https://host:8443/?diag`),
 connect, reproduce, then Settings > Save diag log.
 
@@ -53,14 +64,17 @@ connect, reproduce, then Settings > Save diag log.
 | `frames_lost`, `keyframe_needed` | What the transport asked the encoder for, and the cause (`browser`, `repair_timed_out`, `keyframe_lost`, `connected`, ...; `suppressed` = within 300 ms of the last ask) |
 | `browser_keyframe_request` | PLI/FIR from the browser |
 | `cap_cmd` | The capture thread got a keyframe, recover (invalidated or not) or bitrate command, or heard a frame was `lost` on the way out |
-| `bwe`, `encoder_bitrate`, `transport_stats`, `video_egress` | Bandwidth estimate, encoder rate changes, and once-a-second totals (NACKs, PLIs, loss, RTT; `transport_stats` ends with `audio_pkts`/`audio_bytes`, the Opus packets and bytes written since the last one, so digital silence under DTX shows as about 10 packets a second) |
+| `bwe`, `encoder_bitrate`, `transport_stats`, `video_egress` | Bandwidth estimate, encoder rate changes, and once-a-second totals (NACKs, PLIs, loss, RTT; `transport_stats` ends with `audio_pkts`/`audio_bytes`, the Opus packets and bytes written since the last one, so digital silence under DTX shows as about 10 packets a second). `encoder_bitrate` ends with `sound`, the kb/s the video leaves of the estimate for game sound (`None` = not counted: game audio is off, or `WS_G50_AUDIO_SHARE=old`) |
 | `probe` | Packets went out on the video resend (RTX) streams, or as padding on SSRC 0, since the last stats report. That is where str0m's bandwidth probes show, but answers to NACKs too, so check `nacks` in `video_egress` for the same second; a probe also uses any video and audio sent during it, which is not counted. `pkts` and `bytes` in all (UDP payload; keep-alive padding of up to 120 bytes a packet is left out), `burst_pkts`, `burst_bytes` and `burst_ago_ms` the largest burst (packets at most 10 ms apart) and how long before this line it began, `desired_bps` the bitrate str0m was told to aim for until now (a periodic probe goes at twice that for 15 ms), `bwe_bps` the estimate. So one probe is at most `desired_bps` x 0.03 s / 8 bytes plus a packet and headers. `RUST_LOG=info,str0m::pacer::leaky=trace` puts every probe's own configuration (`Probe start`: kind and target bitrate) in the normal log |
+| `bwe_restart` | The bandwidth estimate fell to a fraction of what it was while the link looked healthy (round trip near its smallest, hardly any loss), so str0m's estimator was started over: `bps=` the collapsed estimate, `best_bps=` the best of the last minute, `start_bps=` where the new one starts, `limit_bps=` how far its probes may go, `rtt_ms=`, `rtt_min_ms=`, `loss=`, `wait_s=` the shortest time since the last restart that was allowed |
+| `bwe_restart_result` | How that restart turned out, about 2 s later: `result=` `recovered` (at least twice the collapsed estimate), `still_low` or `ended` (the connection went down first), `bps=` the estimate then, `was_bps=` the collapsed one, `ms=` since the restart |
+| `bwe_blind` | The browser's feedback arrived in two reports in a row, but too late for str0m to use: it remembers the last 1000 packets sent, and those spanned at least 150 ms more than the smallest round trip, so there is a deep queue. Its estimate stands still then whatever the link does, so the estimator starts over from `start_bps=`, a quarter of the `bps=` it had (300 kb/s at least). An outage, or a link that is only long and fast, does not cause it |
 | `loop_timer_late` | The transport's timer fired more than 4 ms late (pool busy or coarse timer) |
 | `fine_timer` | The transport took (`held=true`) or let go of 1 ms timer resolution; `scoped=false` means `WS_G50_TIMER=old`, held for the whole run |
 | `parked` | Capture kept from a dropped connection stopped by itself and was dropped (`why=stopped`), so the next connection opens its own |
 | `media_slow_event` | The media task took over 5 ms on one event, holding up those behind it |
 | `send_drop` | The socket refused a packet |
-| `g50_switch` | A measurement switch was read: `name=WS_G50_TTFF old=` whether it restores the old start order (logged either way), `name=WS_G50_PARK old=` whether a parked capture keeps encoding (logged either way, the first time a connection's video is parked), `name=WS_G50_RESAMPLE old=` whether audio that Windows won't convert to 48 kHz is resampled by linear interpolation as before instead of the windowed-sinc filter (logged either way, the first time something needs resampling), `name=WS_G50_PROBE old=` whether bandwidth probes are sized from the bitrate ceiling all session, as before, rather than from the estimate once the start-up probes are done (logged either way, when the first session starts), `name=WS_G50_FLAP old=` whether the two controllers of the picture size (bitrate, and encoder or decoder) go back to knowing only their own steps up when they judge that a size didn't hold (logged either way, the first time either changes the size), `name=WS_G50_PASSES old=` whether a frame crosses the GPU in three passes again, and `name=WS_G50_RECOVER old=` whether capture recovers with the earlier fixed waits (both logged either way, when the first capture opens), `name=WS_G50_WORKERS old=` whether tokio starts one worker thread per core again instead of at most 4 (logged either way, once per process), `name=WS_G50_WAKEUPS old=` whether the network process polls while idle again (the same; the service, which the switch also covers, writes no diagnostic log and says `measurement switch WS_G50_WAKEUPS: old=` in `service.log` at its start), `name=WS_G50_AUTOCONVERT off=` whether game audio is captured in the output device's own format without asking Windows to convert it to 48 kHz first (`WS_G50_AUTOCONVERT=off`; logged either way, when the first loopback capture opens in a process; read only while diagnostics are on. It is there to reach the resampler: the device must be set to a rate other than 48 kHz, e.g. 44.1 kHz, or nothing is resampled), or `name=WS_G50_START_KBPS kbps=` the start bandwidth estimate it sets for a connection with no kept one (100 to 50000; logged only when it applies, and anything else is ignored with a warning) |
+| `g50_switch` | A measurement switch was read: `name=WS_G50_TTFF old=` whether it restores the old start order (logged either way), `name=WS_G50_PARK old=` whether a parked capture keeps encoding (logged either way, the first time a connection's video is parked), `name=WS_G50_RESAMPLE old=` whether audio that Windows won't convert to 48 kHz is resampled by linear interpolation as before instead of the windowed-sinc filter (logged either way, the first time something needs resampling), `name=WS_G50_PROBE old=` whether bandwidth probes are sized from the bitrate ceiling all session, as before, rather than from the estimate once the start-up probes are done (logged either way, when the first session starts), `name=WS_G50_FLAP old=` whether the two controllers of the picture size (bitrate, and encoder or decoder) go back to knowing only their own steps up when they judge that a size didn't hold (logged either way, the first time either changes the size), `name=WS_G50_PASSES old=` whether a frame crosses the GPU in three passes again, and `name=WS_G50_RECOVER old=` whether capture recovers with the earlier fixed waits (both logged either way, when the first capture opens), `name=WS_G50_WORKERS old=` whether tokio starts one worker thread per core again instead of at most 4 (logged either way, once per process), `name=WS_G50_WAKEUPS old=` whether the network process polls while idle again (the same; the service, which the switch also covers, writes no diagnostic log and says `measurement switch WS_G50_WAKEUPS: old=` in `service.log` at its start), `name=WS_G50_AUTOCONVERT off=` whether game audio is captured in the output device's own format without asking Windows to convert it to 48 kHz first (`WS_G50_AUTOCONVERT=off`; logged either way, when the first loopback capture opens in a process; read only while diagnostics are on. It is there to reach the resampler: the device must be set to a rate other than 48 kHz, e.g. 44.1 kHz, or nothing is resampled), `name=WS_G50_AUDIO_SHARE old=` whether the video target is 0.75 of the bandwidth estimate whatever the sound takes, as before, instead of also staying under 0.95 of it less the rate game sound really sent of late (twice that while it goes out twice), with a floor of 300 kb/s instead of 500 (logged either way, the first time a target is worked out with game audio on), `name=WS_G50_RESTART old=` whether a collapsed bandwidth estimate is left to recover by itself, as before: with `WS_G50_RESTART=old` none of the `bwe_...` lines above come, and the host only ever gets str0m's averaged estimate (logged either way, when the first session starts; the normal log says so for `old`), or `name=WS_G50_START_KBPS kbps=` the start bandwidth estimate it sets for a connection with no kept one (100 to 50000; logged only when it applies, and anything else is ignored with a warning) |
 | `red_gate` | Once per process, the first time a session starts: the audio redundancy (RED) gate in use. `settling_audio` which gate: `false` is the default, also under its other name `WS_G50_RED=old`; `true` is `WS_G50_RED=early`, where audio loss while the session settles turns RED on and stats reports without a loss figure count as loss-free, `on_loss` the loss fraction a report needs to count (`WS_G50_RED_ON_LOSS`, 0 to 1), `on_run` how many such reports in a row turn it on (`WS_G50_RED_ON_RUN`, at least 1), `settling` how many first reports the mixed loss does not count for (`WS_G50_RED_SETTLING`, at least 1), `clear` how many reports in a row without any loss, after settling and with at least 100 packets sent, turn off what audio loss while settling turned on (used with `settling_audio=true` only; `WS_G50_RED_CLEAR`, at least 1; 30 or more leaves it to the usual quiet spell). A switch value that does not parse or is out of range is ignored with a warning and the shipped one kept |
 | `audio_egress` | An audio stats event from str0m: `nacks`, `packets`, `bytes` sent, `loss` the per-stream fraction, `rtt_ms`, `lost` the browser's cumulative count of audio packets lost from its latest RTCP receiver report (`None` before the first), `max_seq` that report's highest sequence number (it moves when a new report lands, so the gap between moves is the browser's report interval), `report` the stats reports counted so far (below `settling` the session is settling) |
 | `audio_latency` | At most once a second while game audio is sent: `n` packets since the last line, and `p50_ms`, `p95_ms`, `max_ms` of the time from capturing a packet's first sample to handing the packet on. The time of capture is worked out when the buffer is read, from all that was waiting in Windows' buffer then, and not taken from WASAPI's own time, which for loopback is when the sample will be heard, some 20 to 40 ms ahead. So the figure includes the packet's own length (10 or 20 ms), the wait in the buffer, and the filter delay if the sound is resampled, but a capture thread that wakes up late is not seen until the next buffer has arrived. Not the same as the packet's `capture_time`, which counts samples and may be some 20 ms ahead, or behind. `to=rtp`: handed to the WebRTC stack. `to=pipe`: the service, where the media process writes the line and hands packets to the network process; the pipe and that process's queue come on top. Packets of digital silence don't count |
@@ -131,6 +145,68 @@ frames, or 3.5 s of any bytes, as before.
 Line the two up by wall-clock time; the machines' clocks may differ by a
 little, so anchor on a keyframe (`frame idr=true` on the host,
 `keyFramesDecoded` going up in the browser).
+
+## The stream, in the normal host log
+
+Always on, for what happens on a phone away from home. With the service these
+lines are in `host.log`. At most one line a minute while a browser is connected,
+and one for the whole connection when it ends:
+
+```
+stream, last minute: seconds=60 moved_s=50 delivered_fps=50.6 sent_fps=52.0 target_kbps=500/15000/15000 under_1m_s=10 estimate_kbps=667/21200/21234 rtt_ms=40/40/180 loss_pct=2.0 loss_max_pct=12.0 held=150 dropped=20 size=1920x1080:50s,720x400:10s route=udp:50s,tcp:10s sound_set_kbps=510 sound_kbps=440/480/480 sound_twice_s=10
+stream, whole connection: seconds=812 moved_s=301 ...
+the browser changed the bitrate limit from_kbps=20000 to_kbps=40000
+```
+
+A minute gets no line if the picture never moved, no frame was dropped and the
+target stayed at 1 Mb/s or more (or at the browser's limit, if that is lower).
+The figures come once a second and are those of the main monitor, but for the
+estimate, round trip, loss, `dropped`, `route` and the sound, which are the whole
+connection's. `a/b/c` is the least, the median (to three digits) and the most, and
+a figure that never came is left out.
+
+- `seconds`: how many the line covers. `moved_s`: those with 10 or more new
+  desktop images.
+- `delivered_fps`: frames the browser decoded, `sent_fps`: frames handed to the
+  network, both averaged over the seconds that moved. `delivered_fps` leaves out
+  seconds in which the page was in the background or did not report.
+- `target_kbps`: the bitrate the encoder was asked for. `under_1m_s`: seconds it
+  was under 1 Mb/s.
+- `estimate_kbps`: str0m's bandwidth estimate as it is. The target is up to 0.75
+  of the estimate the host was given, which is mostly the average of the last 3 s,
+  so for a few seconds the target can lag behind.
+- `rtt_ms`, `loss_pct`, `loss_max_pct`: round trip, and packets lost on the way
+  to the browser, on average and in the worst second. A low `estimate_kbps` with
+  a normal round trip and no loss is the estimate's fault, not the link's.
+- `held`: frames that waited for the network's queue before they were encoded.
+  `dropped`: frames that never went out, those of a second monitor among them. So
+  with two monitors a line with `moved_s=0` can be there for the second one.
+- `size`: the picture sizes streamed, with the seconds of each if there were
+  several. `route`: `udp` or `tcp`, in the same way; TCP means the network lets
+  no UDP through.
+- `sound_set_kbps`: the bitrate game audio is set to. `sound_kbps`: what it
+  really took, one copy of it. `sound_twice_s`: seconds it went out twice.
+  `sound=off`: game audio is off.
+
+The bandwidth estimator has its own lines, in `network.log` with the service, so
+look there too before saying that nothing was wrong with the estimate:
+
+```
+bandwidth estimate collapsed on a healthy link; estimator restarted estimate_kbps=600 best_kbps=24000 rtt_ms=62 rtt_min_ms=55 loss=0.0 now_kbps=9800 result="recovered"
+feedback too late for the bandwidth estimator; sending less estimate_kbps=5700 now_kbps=1425
+WS_G50_RESTART=old: a collapsed bandwidth estimate is left to recover
+```
+
+The first comes about 2 s after the restart, with the figures of `bwe_restart` and
+`bwe_restart_result` above. The second is `bwe_blind`. The third is there once if
+the measurement switch is set.
+
+`the encoder refused a bitrate asked_kbps=... running_kbps=...` is a warning, at
+most once a minute: the encoder went as near to the rate as it could and tries
+again a second later, over and over if it could not move at all. The host asks for no more than
+the codec allows (300 Mb/s for H.264, 40 for H.265 and AV1), so it should not
+come up. `cargo run -p ws-capture --release --example bitrate-limits` shows what
+the PC's NVIDIA encoder takes.
 
 ## Sound, in the normal host log
 

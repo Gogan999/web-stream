@@ -51,8 +51,8 @@ milliseconds. Latency on loopback is capture-to-display with no real network in 
 
 `web/test/lib/impair.js` is a UDP proxy between the browser and the host's media port (the probe
 rewrites the offer's candidates to point at it). It adds delay and jitter, drops packets, limits
-bandwidth with a router-like queue (towards the browser), or cuts the link, deterministically
-(seeded). `web/test/media/network.test.js` runs the stream through 2% loss with 60 ms round trip, a
+bandwidth with a router-like queue (towards the browser), makes delay or rate change over time as on a
+mobile link, or cuts the link, deterministically (seeded). `web/test/media/network.test.js` runs the stream through 2% loss with 60 ms round trip, a
 2.5 Mb/s link for an 8 Mb/s stream, and a 3 s outage. It runs as an ordinary user, so it works
 in any CI and needs no `tc netem`.
 
@@ -137,8 +137,44 @@ from the browser, the stamps, the proxy and the host's log in `run.json` and `so
 - A run is kept but marked `valid: false`, with its `reasons`, when it measured nothing or when capture broke
   in the window, because the freezes that causes are not the link's. That includes an outage that began in a
   resize, which has no `dxgi_lost` line in the host's log, and one that began before the window and ended in it.
+- So is one at full size with fewer stamps readable than not, as the few that read may be chance. Something was in
+  front of the source page, or the stream's own picture is too broken: it is the picture if `sourceRaised` is 0.
+  `unreadable.jpg` in its folder shows the strip with the stamps.
+- The source page on the captured display is kept in front of every other window while a run goes on, so a terminal
+  can't hide the stamps. Only that window is made topmost, and it is an ordinary one again when the run ends.
+  `sourceRaised` in `run.json` counts how often another window had got in front of it all the same.
 - An HEVC run without readable stamps stays valid if frames were decoded. It has a warning and no stamp
   latency.
+
+A mobile link does more than lose packets. These options, all off by default, make one, and someone who
+shakes a window over it:
+
+- `--swell 50/400/12` lets the delay to the browser rise by about 50 ms in about 400 ms and fall as fast,
+  about every 12 s. Nothing is lost and the rate stays, so a bandwidth estimate that collapses then is wrong.
+- `--drift 2000/24000/4` lets the rate wander between 2 and 24 Mb/s, on to another about every 4 s. With a
+  deep queue (`--profiles 0:0:60:2000`, the last figure is ms) a rate that is too high shows as delay and not
+  as loss, as behind most base stations. `linkRates` in `run.json` has the rate over time.
+- Both come from the run's seed, so the arms of a repetition meet the same ones. The packets then go out
+  exactly when due instead of by timers, which are up to 16 ms late on Windows. `--exact-link` does that for a
+  link with neither, for comparing with one that has them; it keeps a core busy.
+- `--calm-lead` gives the lead the link's round trip. Use it for anything about the bandwidth estimate: else the
+  round trip jumps as the window starts, which cuts the estimate and spoils the host's smallest round trip.
+- `--capacity 800@15,20000@16.5` plays rates at their times (fades), and `--link-name NAME` gives a link with
+  such a long name a short one.
+- `--motion 6/2` moves the picture for 6 s and holds it for 2, from the start of the window. The stamp goes on.
+- `--sound noise` plays noise at about -55 dBFS under the beeps. Beeps alone leave Opus far under its set
+  bitrate; with noise it sends about 90% of it. `--sound-device "<whole name>"` plays into and captures from that
+  output, so with a virtual one nothing is heard.
+- `--host-bin FILE --web-root DIR` tests another version with the page it came with. Its log may lack the newer
+  lines: the figures below need only `encoder_bitrate` and `frame`.
+
+`host.target` in `run.json` is what the encoder was asked for: its mean, the seconds under 1 Mb/s (`lowSeconds`,
+`longestLowSeconds`), the restarts of the bandwidth estimator, and each fall with the time until it was back at
+80%. A low target is no fault while the picture holds still or on a link that carries no more, so judge by
+`target.starved`: it counts only the time in which the picture moved, and takes a target for too low under 1 Mb/s
+or, on a slow link, under two thirds of what the sound leaves. Its `usedShare` should be near 1 or above; far
+below, the encoder had no use for more and the seconds mean nothing. `quarterSeconds` finds collapses that stop short of
+1 Mb/s: the time under a quarter of what the link and the setting allow.
 
 ### Connecting, many times
 

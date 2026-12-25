@@ -28,6 +28,14 @@
 // child that holds ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED (SetThreadExecutionState) until it is
 // killed or this process exits: no power setting changes, and Windows drops the request with the
 // process.
+//
+// Keeping the source in front: a window over the source page, such as the terminal the harness was
+// started from, hides the stamps, and the run then measures that window. keepOnTop() holds one window
+// this process opened above the others until its stop(). It touches no other window and takes no focus.
+//
+// WS_HARNESS_REPO names the checkout this folder was copied from, for a harness that runs from a copy:
+// conditions.json then has that checkout's commit and changes.
+import { randomUUID } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { statSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -38,6 +46,7 @@ import { chromium } from 'playwright';
 
 export const here = dirname(fileURLToPath(import.meta.url));
 export const repo = resolve(here, '../../..');
+const checkout = process.env.WS_HARNESS_REPO || repo;
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const run = promisify(execFile);
 
@@ -107,8 +116,8 @@ export async function listDisplays() {
 // The commit and the local changes (git status --porcelain), so a run on a dirty tree says so.
 export async function gitState() {
   try {
-    const commit = (await run('git', ['rev-parse', 'HEAD'], { cwd: repo })).stdout.trim();
-    const changes = (await run('git', ['status', '--porcelain'], { cwd: repo })).stdout.split(/\r?\n/).filter(Boolean);
+    const commit = (await run('git', ['rev-parse', 'HEAD'], { cwd: checkout })).stdout.trim();
+    const changes = (await run('git', ['status', '--porcelain'], { cwd: checkout })).stdout.split(/\r?\n/).filter(Boolean);
     return { commit, dirty: changes.length > 0, changes };
   } catch (e) {
     return { commit: null, dirty: null, error: String(e.message ?? e) };
@@ -160,6 +169,89 @@ export function keepDisplaysAwake() {
   // -EncodedCommand (UTF-16LE base64) so the quotes in the script survive Windows argument quoting.
   const encoded = Buffer.from(script, 'utf16le').toString('base64');
   return watchChild(spawn('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true }));
+}
+
+// Finds the window by a title nothing else has, makes it topmost, and looks twice a second whether
+// another one got in front of it all the same (also a topmost one): then it goes back up, and says so.
+// A hidden or cloaked window, or one beside it, is not in front. The end of stdin is the sign to stop:
+// the window is an ordinary one again then, if it is still there.
+const ON_TOP = `
+$ErrorActionPreference = 'Stop'
+Add-Type @'
+using System; using System.Text; using System.Runtime.InteropServices;
+public static class WsTop {
+  public struct RECT { public int L, T, R, B; }
+  delegate bool Each(IntPtr w, IntPtr p);
+  [DllImport("user32.dll")] static extern bool EnumWindows(Each f, IntPtr p);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr w, StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr w);
+  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr w);
+  [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr w, uint which);
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr w, out RECT r);
+  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr w, IntPtr after, int x, int y, int cx, int cy, uint flags);
+  [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr w, int what, out int value, int size);
+  public static IntPtr Find(string title) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows((w, p) => {
+      var s = new StringBuilder(512);
+      if (IsWindowVisible(w) && GetWindowText(w, s, 512) > 0 && s.ToString().Contains(title)) found = w;
+      return found == IntPtr.Zero;
+    }, IntPtr.Zero);
+    return found;
+  }
+  // 0x13: no move, no size, no activation. -1 is HWND_TOPMOST, -2 HWND_NOTOPMOST.
+  public static bool Set(IntPtr w, bool top) { return SetWindowPos(w, new IntPtr(top ? -1 : -2), 0, 0, 0, 0, 0x13); }
+  public static bool Covered(IntPtr mine) {
+    RECT m, r; int cloaked;
+    if (!GetWindowRect(mine, out m)) return false;
+    for (IntPtr w = GetWindow(mine, 3); w != IntPtr.Zero; w = GetWindow(w, 3)) {
+      if (!IsWindowVisible(w) || !GetWindowRect(w, out r) || r.R <= r.L || r.B <= r.T) continue;
+      if (DwmGetWindowAttribute(w, 14, out cloaked, 4) == 0 && cloaked != 0) continue;
+      if (r.L < m.R && r.R > m.L && r.T < m.B && r.B > m.T) return true;
+    }
+    return false;
+  }
+}
+'@
+$eof = [Console]::OpenStandardInput().ReadAsync((New-Object byte[] 1), 0, 1)
+$w = [IntPtr]::Zero
+for ($i = 0; $i -lt 50 -and $w -eq [IntPtr]::Zero -and -not $eof.IsCompleted; $i++) { $w = [WsTop]::Find($env:WS_ON_TOP); if ($w -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 100 } }
+if ($w -eq [IntPtr]::Zero) { exit 2 }
+if (-not [WsTop]::Set($w, $true)) { exit 3 }
+[Console]::Out.WriteLine('up')
+while (-not $eof.Wait(500) -and [WsTop]::IsWindow($w)) {
+  if ([WsTop]::Covered($w)) { [void][WsTop]::Set($w, $true); [Console]::Out.WriteLine('again') }
+}
+if ([WsTop]::IsWindow($w)) { [void][WsTop]::Set($w, $false) }
+`;
+
+// Holds the window of `page` (from openOn) in front of all others until stop(). Resolves once it is, as
+// { error, raised, stop() }: `raised` counts how often another window had got in front. Never throws;
+// Windows only, `error` says so elsewhere.
+export async function keepOnTop(page) {
+  if (process.platform !== 'win32') return { error: 'only on Windows', raised: 0, stop: async () => {} };
+  const title = `web-stream test source ${randomUUID()}`;
+  await page.evaluate((s) => { document.title = s; }, title);
+  const child = spawn('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ON_TOP, 'utf16le').toString('base64')],
+    { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, env: { ...process.env, WS_ON_TOP: title } });
+  child.stdin.on('error', () => {}); // it may be gone when stop() closes this
+  const watched = watchChild(child);
+  const exited = new Promise((r) => { child.once('exit', r); child.once('error', r); });
+  let raised = 0;
+  const up = new Promise((r) => child.stdout.on('data', (d) => {
+    raised += String(d).split('again').length - 1;
+    if (String(d).includes('up')) r(true);
+  }));
+  const ok = await Promise.race([up, exited.then(() => false), sleep(20000).then(() => false)]);
+  return {
+    error: ok ? null : watched.error ?? 'it took over 20 s',
+    get raised() { return raised; },
+    async stop() {
+      child.stdin.end();
+      await Promise.race([exited, sleep(3000)]);
+      await watched.stop();
+    },
+  };
 }
 
 // Every child watchChild started that has not exited yet. On Windows a child outlives its parent,

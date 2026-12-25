@@ -332,14 +332,137 @@ export function cursorLatency(host, browser, from, to) {
   return { n: matched.length, unmatched, totalMs: ms('total'), hostMs: ms('host'), networkMs: ms('network'), drawMs: ms('draw') };
 }
 
+// The encoder's target below this, kb/s, is a spell of a stream that is hardly one (G-D37).
+export const LOW_KBPS = 1000;
+// A fall is over when the target is back at this share of what it was, which is its highest in this long, ms,
+// before the fall: long, because a target that is still low from the fall before is soon back at that.
+const BACK_SHARE = 0.8;
+const BEFORE_MS = 60000;
+
+// What the main stream's encoder was asked for over the window [from, to), from the encoder_bitrate lines,
+// which every host has. The host leaves out changes too small to matter. Null without any figure.
+//   meanKbps, minKbps: the mean over time, and the lowest
+//   lowSeconds, lowSpells, longestLowSeconds: below LOW_KBPS; a spell that began before the window or goes
+//     on after it counts with its part inside
+//   restarts: the bwe_restart lines, one for each restart of the bandwidth estimator; 0 with a host that has none
+//   falls: every fall below LOW_KBPS in the window: when (Unix ms), the target before (`fromKbps`), and
+//     how long until it was back at BACK_SHARE of that (`backSeconds`, null if it was not in the window; a second
+//     dip before that is the same fall). With them the transport's own figures from the once-a-second reports
+//     in that time: the lowest estimate, and the longest round trip and highest loss, which say whether
+//     the link was at fault.
+//   starved: only with `wanted`, see starvedTarget
+export function encoderTarget(entries, from, to, wanted = null) {
+  const changes = entries.filter((e) => e.kind === 'encoder_bitrate' && num(e.f.kbps) != null && e.wall < to);
+  const inside = changes.filter((e) => e.wall >= from);
+  // What held when the window began. A host that never changed it says so in its frames only.
+  const first = num(changes.findLast((e) => e.wall < from)?.f.kbps ?? inside[0]?.f.from
+    ?? cutWindow(entries, from, to).find((e) => e.kind === 'frame' && num(e.f.kbps) != null)?.f.kbps);
+  if (first == null) return null;
+  const steps = [{ t: from, kbps: first }, ...inside.map((e) => ({ t: e.wall, kbps: num(e.f.kbps) }))];
+  const end = (i) => steps[i + 1]?.t ?? to;
+  const low = (i) => steps[i]?.kbps < LOW_KBPS;
+
+  const spells = [];
+  steps.forEach((s, i) => {
+    if (low(i) && low(i - 1)) spells[spells.length - 1] += end(i) - s.t;
+    else if (low(i)) spells.push(end(i) - s.t);
+  });
+
+  const reports = cutWindow(entries, from, to).filter((e) => e.kind === 'transport_stats');
+  // The highest target held in the BEFORE_MS before `t`, the ones from before the window included.
+  const held = [...changes.filter((e) => e.wall < from).map((e) => ({ t: e.wall, kbps: num(e.f.kbps) })), ...steps];
+  const best = (t) => held.reduce((max, s, i) => (s.t < t && (held[i + 1]?.t ?? to) > t - BEFORE_MS ? Math.max(max, s.kbps) : max), 0);
+  const falls = [];
+  for (let i = 1; i < steps.length; i++) {
+    if (!low(i) || low(i - 1)) continue;
+    const { t } = steps[i];
+    const before = best(t);
+    let back = i + 1;
+    while (back < steps.length && steps[back].kbps < BACK_SHARE * before) back++;
+    const until = steps[back]?.t ?? to;
+    const during = (key) => reports.filter((e) => e.wall >= t && e.wall < until).map((e) => num(e.f[key])).filter((v) => v != null);
+    const worst = (key, pick) => { const xs = during(key); return xs.length ? pick(...xs) : null; };
+    const bwe = worst('bwe', Math.min);
+    falls.push({
+      t, fromKbps: before, backSeconds: back < steps.length ? round((until - t) / 1000) : null,
+      bweKbps: bwe == null ? null : round(bwe / 1000, 0), rttMs: worst('rtt_ms', Math.max), loss: worst('loss', Math.max),
+    });
+    i = back - 1;
+  }
+
+  return {
+    meanKbps: round(steps.reduce((sum, s, i) => sum + s.kbps * (end(i) - s.t), 0) / (to - from), 0),
+    minKbps: Math.min(...steps.map((s) => s.kbps)),
+    lowSeconds: round(spells.reduce((a, b) => a + b, 0) / 1000),
+    lowSpells: spells.length,
+    longestLowSeconds: round(Math.max(0, ...spells) / 1000),
+    restarts: cutWindow(entries, from, to).filter((e) => e.kind === 'bwe_restart').length,
+    falls,
+    ...(wanted ? { starved: starvedTarget(steps, wanted, cutWindow(entries, from, to).filter((e) => e.kind === 'frame'), to) } : {}),
+  };
+}
+
+// How long a target was low while more was wanted and the link had it. A low target does no harm while the
+// picture stands still, and is right on a link that carries no more, so neither may count as a collapse.
+// `steps` is the target over time ({ t, kbps }); `wanted` says from when on which target counts as low
+// ({ t, lowKbps, quarterKbps }, 0 for none does; soak.mjs wantedTargets makes it); `frames` are the host's frame lines.
+//   wantedSeconds: how long more than 0 was wanted
+//   seconds, spells, longestSeconds: below lowKbps in that time. A spell goes on through a pause in which
+//     nothing is wanted, unless the target was up again in it, but the pause does not count
+//   quarterSeconds: under quarterKbps in that time, a quarter of what there was: a collapse that stops short
+//     of lowKbps
+//   usedShare: what the encoder made in those seconds, as a share of what it was allowed. Near 1 it did
+//     want more; far below it something else kept the picture small, and the seconds mean nothing
+export function starvedTarget(steps, wanted, frames, to) {
+  const at = (list, t) => list.findLast((s) => s.t <= t);
+  const start = steps[0].t;
+  const times = [...new Set([start, ...steps.map((s) => s.t), ...wanted.map((w) => w.t)])].filter((t) => t >= start && t < to).sort((a, b) => a - b);
+  const spells = [];
+  const starved = [];
+  let open = false;
+  let wantedMs = 0;
+  let quarterMs = 0;
+  let allowed = 0;
+  times.forEach((t, i) => {
+    const ms = (times[i + 1] ?? to) - t;
+    const { kbps } = at(steps, t);
+    const { lowKbps = 0, quarterKbps = 0 } = at(wanted, t) ?? {};
+    if (!(lowKbps > 0)) {
+      if (kbps >= LOW_KBPS) open = false;
+      return;
+    }
+    wantedMs += ms;
+    if (kbps < quarterKbps) quarterMs += ms;
+    if (kbps >= lowKbps) {
+      open = false;
+      return;
+    }
+    if (!open) spells.push(0);
+    open = true;
+    spells[spells.length - 1] += ms;
+    starved.push([t, t + ms]);
+    allowed += kbps * ms; // bits
+  });
+  const made = frames.filter((e) => starved.some(([a, b]) => e.wall >= a && e.wall < b)).reduce((sum, e) => sum + 8 * (num(e.f.bytes) ?? 0), 0);
+  return {
+    wantedSeconds: round(wantedMs / 1000),
+    seconds: round(spells.reduce((a, b) => a + b, 0) / 1000),
+    spells: spells.length,
+    longestSeconds: round(Math.max(0, ...spells) / 1000),
+    quarterSeconds: round(quarterMs / 1000),
+    usedShare: allowed ? round(made / allowed) : null,
+  };
+}
+
 // The host-side figures for the window [from, to): what the encoder made, what the transport dropped
 // or held back, what the browser asked for, and what the bandwidth estimate did. Kinds and fields:
 // crates/capture/src/session.rs (frame), win/pipeline.rs (hold, dxgi, dxgi_lost, capture_resize,
 // capture_error, capture_recovered, cap_cmd), win/gputime.rs (gpu_time), crates/host/src/cursor.rs (cursor_send), crates/transport/src/session.rs (late_drop, broken_drop, bwe,
 // video_egress, browser_keyframe_request), crates/transport/src/lib.rs (send, transport_stats,
 // keyframe_needed, frames_lost, video_queue_drop, send_drop, loop_timer_late), crates/host/src/
-// media.rs (media_event, autoscale, bottleneck, encoder_bitrate, media_slow_event).
-export function hostCounters(entries, from, to) {
+// media.rs (media_event, autoscale, bottleneck, encoder_bitrate, media_slow_event). bwe_restart is the
+// transport's too, and only in hosts that restart the estimator. `wanted`: see starvedTarget.
+export function hostCounters(entries, from, to, wanted = null) {
   const w = cutWindow(entries, from, to);
   const of = (kind) => w.filter((e) => e.kind === kind);
 
@@ -431,6 +554,7 @@ export function hostCounters(entries, from, to) {
     autoscale: of('autoscale').map((e) => `${e.f.step}:${e.f.size}`),
     bottlenecks: tally(of('bottleneck').map((e) => e.f.limiter ?? '?')),
     encoderBitrateChanges: of('encoder_bitrate').length,
+    target: encoderTarget(entries, from, to, wanted),
     // How long each new desktop image was up before capture had it (A7); -1 is one without a time.
     presentToAcquireMs: spread(of('dxgi').map((e) => num(e.f.present_ms)).filter((v) => v != null && v >= 0)),
     // The host's part of the cursor latency (A11); cursorLatency has the rest.

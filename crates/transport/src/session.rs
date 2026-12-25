@@ -1,5 +1,8 @@
 //! One WebRTC peer connection to the browser, wrapping a str0m `Rtc`.
 
+#[cfg(test)]
+mod sim;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -12,10 +15,12 @@ use str0m::format::Codec;
 use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive, TcpType};
 use str0m::rtp::Extension;
+use str0m::stats::PeerStats;
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 use ws_proto::{AudioPacket, EncodedFrame, SILENT_OPUS, SILENT_OPUS_MICROS, VideoCodec, channels};
 
 use crate::probe::{DesiredBitrate, Resends};
+use crate::recover::{Judged, Recover, Report, Restart};
 use crate::redundancy::Redundancy;
 use crate::{Error, TransportConfig, TransportEvent, TransportStats};
 
@@ -84,6 +89,8 @@ pub struct Session {
     dtx_run: DtxRun,
     /// RTP packets of all streams, resends and probes included, sent since the last stats report.
     rtp_sent: u64,
+    /// RTCP came from the browser since the last stats report.
+    rtcp_received: bool,
     /// Kept only while diagnostics are on.
     resends: Resends,
     channels: HashMap<ChannelId, &'static str>,
@@ -95,6 +102,9 @@ pub struct Session {
     max_resend_age: Duration,
     max_send_delay: Duration,
     desired: DesiredBitrate,
+    recover: Recover,
+    /// The raw estimate of the stats report just taken, if the host gets that now.
+    raw_target: Option<u64>,
 }
 
 /// One thing str0m produced, handed to the sink given to [`Session::poll`] as it is produced.
@@ -171,6 +181,7 @@ impl Session {
             force_redundancy: None,
             dtx_run: DtxRun::default(),
             rtp_sent: 0,
+            rtcp_received: false,
             resends: Resends::default(),
             channels: chans,
             connected: false,
@@ -179,6 +190,8 @@ impl Session {
             max_resend_age: config.max_resend_age,
             max_send_delay: config.max_send_delay,
             desired: DesiredBitrate::new(config.max_bitrate_bps),
+            recover: Recover::new(config.initial_bitrate_bps),
+            raw_target: None,
             lanes: Default::default(),
         };
         Ok((session, offer.to_sdp_string()))
@@ -226,6 +239,11 @@ impl Session {
         }
     }
 
+    /// See [`Recover::unconfirmed_best`].
+    pub fn unconfirmed_best(&self) -> Option<(u64, Instant)> {
+        self.recover.unconfirmed_best()
+    }
+
     /// The local ICE ufrag.
     pub fn local_ufrag(&mut self) -> String {
         self.rtc.direct_api().local_ice_credentials().ufrag
@@ -234,6 +252,9 @@ impl Session {
     /// Mark the session down; true if that is news.
     pub fn mark_down(&mut self) -> bool {
         self.connected = false;
+        if let Some(restart) = self.recover.disconnected() {
+            log_restart(&restart, None, "ended");
+        }
         !std::mem::replace(&mut self.down, true)
     }
 
@@ -282,6 +303,7 @@ impl Session {
         destination: SocketAddr,
         data: &[u8],
     ) {
+        self.rtcp_received |= is_rtcp(data);
         let Ok(contents) = data.try_into() else {
             return;
         };
@@ -492,13 +514,22 @@ impl Session {
     }
 
     /// Drain everything str0m has to say until it only has a timeout left.
-    pub fn poll(&mut self, mut out: impl FnMut(Step<'_>)) -> Instant {
+    pub fn poll(&mut self, out: impl FnMut(Step<'_>)) -> Instant {
+        self.poll_by(Instant::now, out)
+    }
+
+    /// [`Session::poll`] by another clock, for tests.
+    pub(crate) fn poll_by(
+        &mut self,
+        clock: impl Fn() -> Instant,
+        mut out: impl FnMut(Step<'_>),
+    ) -> Instant {
         let mut early = 0;
         let mut fed: Option<Instant> = None;
         loop {
             match self.rtc.poll_output() {
                 Ok(Output::Timeout(t)) => {
-                    let now = Instant::now();
+                    let now = clock();
                     if t > now + TIMER_SLACK
                         || early == MAX_EARLY_TIMEOUTS
                         || fed.is_some_and(|f| t <= f)
@@ -517,7 +548,7 @@ impl Session {
                     let rtp = is_rtp(&t.contents);
                     self.rtp_sent += u64::from(rtp);
                     if rtp && ws_diag::enabled() {
-                        self.resends.sent(&t.contents, Instant::now());
+                        self.resends.sent(&t.contents, clock());
                     }
                     out(Step::Transmit {
                         proto: t.proto,
@@ -527,7 +558,12 @@ impl Session {
                     });
                 }
                 Ok(Output::Event(e)) => {
-                    if let Some(ev) = self.translate(e) {
+                    let ev = self.translate(e);
+                    // Before the stats it came with, as the events of str0m's own are.
+                    if let Some(bps) = self.raw_target.take() {
+                        out(Step::Event(TransportEvent::TargetBitrate(bps)));
+                    }
+                    if let Some(ev) = ev {
                         out(Step::Event(ev));
                     }
                 }
@@ -537,7 +573,7 @@ impl Session {
                     if self.mark_down() {
                         out(Step::Event(TransportEvent::Disconnected));
                     }
-                    return Instant::now() + Duration::from_secs(1);
+                    return clock() + Duration::from_secs(1);
                 }
             }
         }
@@ -549,6 +585,7 @@ impl Session {
                 self.dtls_up = true;
                 self.connected = true;
                 self.down = false;
+                self.recover.connected();
                 TransportEvent::Connected
             }
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
@@ -562,6 +599,7 @@ impl Session {
             ) if self.dtls_up && !self.connected => {
                 self.connected = true;
                 self.down = false;
+                self.recover.connected();
                 TransportEvent::Connected
             }
             Event::Closed => {
@@ -583,6 +621,10 @@ impl Session {
             Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. })
             | Event::EgressBitrateEstimate(BweKind::Remb { estimate, .. }) => {
                 ws_diag::diag!("bwe", "bps={}", estimate.as_u64());
+                // An average that a collapse still weighs on; see [`crate::recover`].
+                if !self.recover.takes_average(estimate.as_u64()) {
+                    return None;
+                }
                 TransportEvent::TargetBitrate(estimate.as_u64())
             }
             Event::MediaEgressStats(s) if self.video.contains(&s.mid) => {
@@ -651,7 +693,13 @@ impl Session {
                 // The start-up probes wait for the keys, so reports before that do not count.
                 if self.dtls_up {
                     self.desired.report(bwe, s.bytes_tx, s.timestamp);
+                    let start = self.check_estimate(&s);
+                    // Before the reset, not after: this also sets str0m's pacing from its estimate,
+                    // and the new estimator starts at half of it.
                     self.apply_desired_bitrate();
+                    if let Some(start) = start {
+                        self.rtc.bwe().reset(Bitrate::bps(start));
+                    }
                 }
                 let was = self.redundant_audio();
                 // Counted here rather than taken from str0m's per-stream totals: those arrive after
@@ -666,10 +714,73 @@ impl Session {
                     bytes_tx: s.bytes_tx,
                     trouble: Default::default(),
                     redundant_audio: on,
+                    over_tcp: s
+                        .selected_candidate_pair
+                        .as_ref()
+                        .map(|p| p.protocol != Protocol::Udp),
                 })
             }
             _ => return None,
         })
+    }
+
+    /// Hands the raw estimate over if it is time for it. Returns where str0m's estimator is to start
+    /// over from, in bits per second, if the report calls for that, with the desired bitrate ready for
+    /// it; see [`crate::recover`].
+    fn check_estimate(&mut self, s: &PeerStats) -> Option<u64> {
+        let estimate = s.bwe_tx?.as_u64();
+        // Without a connection nothing is sent, and the link's figures are old.
+        if !self.connected {
+            return None;
+        }
+        let verdict = self.recover.report(&Report {
+            estimate,
+            rtt: s.rtt,
+            loss: s.egress_loss_fraction,
+            packets: self.rtp_sent,
+            heard: std::mem::take(&mut self.rtcp_received),
+            ceiling: self.desired.ceiling(),
+            path: s
+                .selected_candidate_pair
+                .as_ref()
+                .map(|p| (p.protocol, p.remote.addr)),
+            now: s.timestamp,
+        });
+        self.raw_target = verdict.target;
+        if let Some(Judged {
+            restart,
+            estimate,
+            doubled,
+        }) = verdict.judged
+        {
+            let result = if doubled { "recovered" } else { "still_low" };
+            log_restart(&restart, Some(estimate), result);
+        }
+        if let Some(bps) = verdict.slow_down {
+            ws_diag::diag!("bwe_blind", "bps={estimate} start_bps={bps}");
+            tracing::info!(
+                estimate_kbps = estimate / 1000,
+                now_kbps = bps / 1000,
+                "feedback too late for the bandwidth estimator; sending less"
+            );
+            self.desired.restart(estimate);
+            return Some(bps);
+        }
+        let restart = verdict.restart?;
+        self.desired.restart(restart.best);
+        ws_diag::diag!(
+            "bwe_restart",
+            "bps={} best_bps={} start_bps={} limit_bps={} rtt_ms={} rtt_min_ms={} loss={:.4} wait_s={}",
+            restart.estimate,
+            restart.best,
+            restart.start_bps(),
+            self.desired.bps(),
+            restart.rtt.as_millis(),
+            restart.rtt_min.as_millis(),
+            restart.loss,
+            restart.wait.as_secs()
+        );
+        Some(restart.start_bps())
     }
 
     /// Logs a change in whether game audio goes out twice, after `cause` updated [`Redundancy`] with
@@ -716,11 +827,37 @@ impl Session {
     }
 }
 
+/// The one line in the ordinary log for a restart of str0m's estimator, once its `result` is known;
+/// `after` is the estimate then, in bits per second.
+fn log_restart(restart: &Restart, after: Option<u64>, result: &str) {
+    ws_diag::diag!(
+        "bwe_restart_result",
+        "result={result} bps={after:?} was_bps={} ms={}",
+        restart.estimate,
+        restart.at.elapsed().as_millis()
+    );
+    tracing::info!(
+        estimate_kbps = restart.estimate / 1000,
+        best_kbps = restart.best / 1000,
+        rtt_ms = restart.rtt.as_millis() as u64,
+        rtt_min_ms = restart.rtt_min.as_millis() as u64,
+        loss = restart.loss,
+        now_kbps = after.map(|bps| bps / 1000),
+        result,
+        "bandwidth estimate collapsed on a healthy link; estimator restarted"
+    );
+}
+
 /// Whether a datagram str0m hands over to send is RTP, rather than RTCP, DTLS or STUN on the same
 /// port. RFC 7983 tells RTP and RTCP from the rest by the first byte, RFC 5761 the two apart by the
 /// second; neither is encrypted.
 fn is_rtp(datagram: &[u8]) -> bool {
     matches!(datagram, [first, second, ..] if first >> 6 == 2 && !(192..=223).contains(second))
+}
+
+/// Whether a datagram from the browser is RTCP; see [`is_rtp`].
+fn is_rtcp(datagram: &[u8]) -> bool {
+    matches!(datagram, [first, second, ..] if first >> 6 == 2 && (192..=223).contains(second))
 }
 
 /// The Opus DTX packets handed over in a row, which decides whether the next one may go out under
@@ -1017,6 +1154,64 @@ mod tests {
         assert_eq!(session.desired.bps(), 2_000_000);
     }
 
+    /// A stats report of a healthy link, `second`s after `start`.
+    fn healthy_report(start: Instant, second: u64, estimate: u64) -> Event {
+        Event::PeerStats(PeerStats {
+            peer_bytes_rx: 0,
+            peer_bytes_tx: 0,
+            bytes_rx: 0,
+            bytes_tx: 0,
+            timestamp: start + Duration::from_secs(second),
+            bwe_tx: Some(Bitrate::bps(estimate)),
+            egress_loss_fraction: Some(0.0),
+            ingress_loss_fraction: None,
+            rtt: Some(Duration::from_millis(50)),
+            selected_candidate_pair: None,
+        })
+    }
+
+    #[test]
+    fn a_collapsed_estimate_restarts_the_probes_and_goes_to_the_host_raw() {
+        let mut session = session_with_red();
+        let ceiling = TransportConfig::default().max_bitrate_bps;
+        session.desired = DesiredBitrate::with_follow(ceiling, true);
+        session.recover = Recover::with_enabled(10_000_000, true);
+        let start = Instant::now();
+        let average = |bps| {
+            Event::EgressBitrateEstimate(BweKind::Twcc {
+                estimate: Bitrate::bps(bps),
+                can_probe: true,
+            })
+        };
+        let mut second = 0;
+        let mut report = |session: &mut Session, estimate| {
+            second += 1;
+            session.translate(healthy_report(start, second, estimate));
+            (session.raw_target.take(), session.desired.bps())
+        };
+        for _ in 0..10 {
+            report(&mut session, 1_000_000);
+        }
+        session.translate(Event::Connected);
+        for _ in 0..6 {
+            assert_eq!(report(&mut session, 20_000_000).0, None);
+        }
+        assert_eq!(session.desired.bps(), 19_000_000);
+        assert!(session.translate(average(20_000_000)).is_some());
+
+        assert_eq!(report(&mut session, 500_000), (Some(500_000), 20_000_000));
+        assert!(session.translate(average(3_000_000)).is_none());
+        assert_eq!(
+            report(&mut session, 18_000_000),
+            (Some(18_000_000), 20_000_000)
+        );
+
+        // While the connection is down, nothing is restarted or handed over.
+        session.mark_down();
+        assert_eq!(report(&mut session, 500_000).0, None);
+        assert_eq!(session.desired.bps(), 20_000_000);
+    }
+
     #[test]
     fn only_rtp_counts_as_a_packet_sent() {
         // Video, Opus, and RED with the marker bit.
@@ -1029,6 +1224,15 @@ mod tests {
         }
         assert!(!is_rtp(&[]));
         assert!(!is_rtp(&[0x80]));
+        for (datagram, rtcp) in [
+            (&[0x81, 201][..], true),
+            (&[0x8f, 205], true),
+            (&[0x90, 111], false),
+            (&[0, 1], false),
+            (&[0x80], false),
+        ] {
+            assert_eq!(is_rtcp(datagram), rtcp, "{datagram:?}");
+        }
     }
 
     #[test]

@@ -38,7 +38,7 @@ const ui = {
   pairCode: $('pair-code'), pairConfirm: $('pair-confirm'), pairMsg: $('pair-msg'),
   resolution: $('resolution'), codec: $('codec'), bitrate: $('bitrate'), fps: $('fps'),
   keyframeScale: $('keyframe-scale'), recoverDrops: $('recover-drops'), minScale: $('min-scale'),
-  matchHost: $('match-host'), autoconnect: $('autoconnect'), autotune: $('autotune'), mic: $('mic'),
+  matchHost: $('match-host'), autoconnect: $('autoconnect'), autotune: $('autotune'), autotuneNote: $('autotune-note'), mic: $('mic'),
   audioKbps: $('audio-kbps'), audioFrame: $('audio-frame'),
   moreToggle: $('more-toggle'), more: $('more'), kbdToggle: $('kbd-toggle'), keysToggle: $('keys-toggle'), keys: $('keys'),
   kbdInput: $('kbd-input'), touchFullscreen: $('touch-fullscreen'), view: $('view'), zoomReset: $('zoom-reset'), zoomPan: $('zoom-pan'),
@@ -553,8 +553,10 @@ function sendDecoders() {
   session.sendControl(msg);
 }
 
+const AUTOTUNE_NOTE = ui.autotuneNote.textContent;
 function clearTuned() {
   tuned = null;
+  ui.autotuneNote.textContent = AUTOTUNE_NOTE;
   ui.autotuneKeep.hidden = true;
 }
 
@@ -666,9 +668,13 @@ showSettings();
 
 for (const [el, key] of [[ui.resolution, 'resolution'], [ui.codec, 'codec'], [ui.bitrate, 'bitrate'], [ui.fps, 'fps'], [ui.priority, 'priority'], [ui.keyframeScale, 'keyframeScale'], [ui.minScale, 'minScale']]) {
   el.addEventListener('change', () => {
-    settings[key] = ['fps', 'keyframeScale', 'minScale'].includes(key) ? Number(el.value) : el.value;
+    if (key === 'priority') {
+      settingsStore.choosePriority(settings, el.value);
+    } else {
+      settings[key] = ['fps', 'keyframeScale', 'minScale'].includes(key) ? Number(el.value) : el.value;
+      settingsStore.chosenByHand(settings, key);
+    }
     if (key === 'codec' && el.value === 'auto') settings.codec = null;
-    if (key === 'priority' && settings.priority === 'source') Object.assign(settings, settingsStore.SOURCE_PRESET);
     clearTuned();
     settingsStore.save(settings);
     showSettings();
@@ -767,11 +773,18 @@ async function measureWindow(ms) {
   const hostLoss = got.map((h) => h.loss).filter((l) => l != null);
   const encode = got.map((h) => h.encodeMs).filter((e) => e > 0);
   const last = got.at(-1);
+  const mean = (key) => {
+    const known = got.map((h) => h[key]).filter((v) => v != null);
+    return known.length ? known.reduce((x, y) => x + y, 0) / known.length : null;
+  };
   return {
     freezes: s.freezesDelta,
     keyframeRequests: got.reduce((n, h) => n + (h.keyframeRequests ?? 0), 0),
+    droppedFrames: got.reduce((n, h) => n + (h.lateFrames ?? 0) + (h.lostFrames ?? 0), 0),
     loss: Math.max(clientLoss ?? 0, ...hostLoss),
     bweKbps: last?.bweKbps ?? null,
+    encoderKbps: mean('encoderKbps'),
+    sentKbps: mean('sentKbps'),
     hostFps: got.length ? got.reduce((x, h) => x + (h.fps ?? 0), 0) / got.length : null,
     encodeMs: encode.length ? encode.reduce((x, y) => x + y, 0) / encode.length : null,
     decodeMs: s.decodeMs,
@@ -788,25 +801,36 @@ async function autoTune() {
     return;
   }
   const base = currentConfig();
+  const display = displayById(host.active);
+  const s = session;
   tuning = new AutoTune({
     base,
+    // A display sends no more frames than it shows, whatever Max FPS says.
+    hz: display?.refreshMhz ? display.refreshMhz / 1000 : null,
     apply: (config) => {
+      // A run that outlives its connection leaves the next one alone.
+      if (session !== s) return;
       lastSent = config;
-      session?.sendControl({ type: 'setVideoConfig', config });
+      s.sendControl({ type: 'setVideoConfig', config });
     },
     measure: measureWindow,
+    stats: () => host?.stats ?? null,
     onProgress: (text) => setStatus(text, 'connecting'),
   });
   ui.autotune.textContent = 'Stop auto-tune';
   for (const el of [ui.resolution, ui.codec, ui.bitrate, ui.fps, ui.priority, ui.keyframeScale, ui.minScale, ui.recoverDrops, ui.display, ui.displayQuick, ui.matchHost]) el.disabled = true;
   try {
-    const { config, summary } = await tuning.run();
-    tuned = { bitrateKbps: config.bitrateKbps, quality: config.quality };
-    ui.autotuneKeep.hidden = false;
-    setStatus(`${summary} (this connection only; Settings > Video > Keep these)`, 'connected');
+    const { config, changed, summary } = await tuning.run();
+    if (changed) {
+      tuned = { bitrateKbps: config.bitrateKbps, quality: config.quality };
+      ui.autotuneKeep.hidden = false;
+    }
+    // The toolbar cuts long text off; under the button there is room for all of it.
+    ui.autotuneNote.textContent = summary;
+    setStatus(changed ? `${summary} (this connection only; Settings > Video > Keep these)` : summary, 'connected');
   } catch (err) {
-    if (err instanceof Cancelled) setStatus('Auto-tune stopped', session ? 'connected' : 'idle');
-    else setStatus(`Auto-tune failed: ${err.message}`, session ? 'connected' : 'idle');
+    if (err instanceof Cancelled) setStatus('Auto-tune stopped, nothing kept', session ? 'connected' : 'idle');
+    else setStatus(`Auto-tune failed, nothing kept: ${err.message}`, session ? 'connected' : 'idle');
   } finally {
     tuning = null;
     tuneWindow = null;
@@ -822,8 +846,9 @@ async function autoTune() {
 ui.autotune.addEventListener('click', autoTune);
 ui.autotuneKeep.addEventListener('click', () => {
   if (!tuned) return;
+  settingsStore.choosePriority(settings, settingsStore.QUALITY_PRIORITY[tuned.quality] ?? settings.priority);
   settings.bitrate = String(tuned.bitrateKbps);
-  settings.priority = settingsStore.QUALITY_PRIORITY[tuned.quality] ?? settings.priority;
+  settingsStore.chosenByHand(settings, 'bitrate');
   settingsStore.save(settings);
   clearTuned();
   showSettings();

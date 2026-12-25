@@ -276,7 +276,8 @@ pub enum UpdateState {
 pub struct VideoStats {
     /// Bitrate the encoder is set to now.
     pub encoder_kbps: u32,
-    /// The browser's bitrate setting: the most the encoder may use.
+    /// The browser's bitrate setting, or the codec's limit if that is lower: the most the encoder
+    /// may use.
     pub max_kbps: u32,
     /// What the network is estimated to carry, if known yet.
     pub bwe_kbps: Option<u32>,

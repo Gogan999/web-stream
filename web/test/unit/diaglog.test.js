@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { captureBreaks, counterDelta, cursorLatency, cutWindow, gpuTimes, hostCounters, num, parseFields, openingOf, parseLine, parseLog, parseStruct, restartIdrs, sizeSteps } from '../hardware/diaglog.mjs';
+import { captureBreaks, counterDelta, cursorLatency, cutWindow, encoderTarget, gpuTimes, hostCounters, num, parseFields, openingOf, parseLine, parseLog, parseStruct, restartIdrs, sizeSteps } from '../hardware/diaglog.mjs';
 
 // A few seconds of a host's WS_DIAG log, in the formats crates/ writes. The window under test is
 // [2000, 4000): the lines at 1000 and 4000 are outside it.
@@ -304,4 +304,60 @@ test('cursor latency: a drawn position against the last send of it', () => {
   assert.deepEqual([c.n, c.unmatched], [2, 2]);
   assert.deepEqual([c.totalMs.p50, c.totalMs.max], [9.2, 12.5]);
   assert.deepEqual([c.hostMs.p50, c.networkMs.p50, c.drawMs.p50], [0.2, 3, 4]);
+});
+
+const target = (t, from, kbps) => `${t} 1.0 encoder_bitrate kbps=${kbps} from=${from} bwe=Some(1)`;
+
+test('the encoder\'s target: its mean, its lows, and how each fall ended', () => {
+  const log = parseLog([
+    target(1000, 20000, 10000), // held when the window begins
+    target(4000, 10000, 2000),
+    '4500 1.0 transport_stats rtt_ms=Some(60) loss=Some(0.0) bwe=Some(1066452)',
+    target(5000, 2000, 800),
+    '5500 1.0 transport_stats rtt_ms=Some(98) loss=Some(0.01) bwe=Some(700000)',
+    target(6000, 800, 600),
+    target(7000, 600, 1200),
+    target(8000, 1200, 900), // the same fall: it was never back
+    '8100 1.0 bwe_restart est=900000',
+    '8200 1.0 bwe_restart_result ok=true',
+    target(8500, 900, 9000),
+    target(11000, 9000, 700),
+    target(12000, 700, 20000), // outside
+  ].join('\n'));
+  const r = encoderTarget(log, 2000, 12000);
+  assert.equal(r.meanKbps, Math.round((10000 * 2 + 2000 + 800 + 600 + 1200 + 900 * 0.5 + 9000 * 2.5 + 700) / 10));
+  assert.equal(r.minKbps, 600);
+  assert.deepEqual([r.lowSeconds, r.lowSpells, r.longestLowSeconds, r.restarts], [3.5, 3, 2, 1]);
+  assert.equal(r.starved, undefined);
+  assert.deepEqual(r.falls, [
+    { t: 5000, fromKbps: 10000, backSeconds: 3.5, bweKbps: 700, rttMs: 98, loss: 0.01 },
+    { t: 11000, fromKbps: 10000, backSeconds: null, bweKbps: null, rttMs: null, loss: null },
+  ]);
+  assert.equal(encoderTarget(parseLog(''), 0, 1000), null);
+});
+
+test('a low target counts only while more is wanted, and a spell goes on through a pause', () => {
+  const frame = (t, bytes) => `${t} 1.0 frame idx=1 bytes=${bytes} kbps=500 out=sent`;
+  const log = parseLog([
+    target(1000, 20000, 500),
+    frame(3500, 50000), frame(5500, 99999), frame(6500, 75000),
+    target(8000, 500, 5000),
+    target(9000, 5000, 700),
+  ].join('\n'));
+  // Moving until 4000, still until 6000, moving again, and from 9500 on a link that carries no more.
+  const wanted = [[2000, 1000], [4000, 0], [6000, 1000], [9500, 600]].map(([t, lowKbps]) => ({ t, lowKbps, quarterKbps: lowKbps && 5000 }));
+  const { lowSeconds, longestLowSeconds, starved } = encoderTarget(log, 2000, 12000, wanted);
+  assert.deepEqual([lowSeconds, longestLowSeconds], [9, 6]);
+  assert.deepEqual(starved, {
+    wantedSeconds: 8, seconds: 4.5, spells: 2, longestSeconds: 4, quarterSeconds: 7,
+    // 1 Mb of the 2.35 it was allowed; what it made in the pause does not count.
+    usedShare: 0.43,
+  });
+
+  // Up again in the pause: the spell is over, whatever follows.
+  const dip = parseLog([target(1000, 20000, 500), target(4500, 500, 3000), target(5000, 3000, 500)].join('\n'));
+  assert.deepEqual([encoderTarget(dip, 2000, 12000, wanted).starved.spells, encoderTarget(dip, 2000, 12000, wanted).starved.longestSeconds], [2, 6]);
+  // No picture that moves: nothing counts, and there is no share.
+  const still = encoderTarget(log, 2000, 12000, [{ t: 2000, lowKbps: 0 }]).starved;
+  assert.deepEqual([still.wantedSeconds, still.seconds, still.longestSeconds, still.usedShare], [0, 0, 0, null]);
 });

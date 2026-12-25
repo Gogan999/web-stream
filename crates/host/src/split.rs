@@ -166,6 +166,9 @@ enum Report {
         /// Absent from an older service, which never sends audio twice.
         #[serde(default)]
         redundant_audio: bool,
+        /// Absent from an older service.
+        #[serde(default)]
+        over_tcp: Option<bool>,
     },
 }
 
@@ -731,6 +734,7 @@ fn report(ev: TransportEvent) -> (Report, Vec<u8>) {
                 s.trouble.recovered,
             ],
             redundant_audio: s.redundant_audio,
+            over_tcp: s.over_tcp,
         },
     };
     (report, Vec::new())
@@ -777,6 +781,7 @@ fn event(report: Report, payload: Vec<u8>) -> Option<TransportEvent> {
             bytes_tx,
             trouble,
             redundant_audio,
+            over_tcp,
         } => TransportEvent::Stats(TransportStats {
             rtt: rtt_us.map(Duration::from_micros),
             egress_loss,
@@ -790,6 +795,7 @@ fn event(report: Report, payload: Vec<u8>) -> Option<TransportEvent> {
                 recovered: trouble[4],
             },
             redundant_audio,
+            over_tcp,
         }),
     })
 }
@@ -1373,6 +1379,7 @@ mod tests {
                 recovered: 5,
             },
             redundant_audio: true,
+            over_tcp: Some(true),
         };
         let events = [
             TransportEvent::Connected,

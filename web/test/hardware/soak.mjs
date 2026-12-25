@@ -25,6 +25,19 @@
 // step up came. A drop to a size and a return after the link recovered are both right, so one
 // reversal per recovery is not a fault; a flap is.
 //
+// With --swell the link's delay rises and falls again and again, as a mobile link's does, without any
+// loss of rate. str0m can take that for congestion and cut its estimate to a fraction; host.target
+// (diaglog.mjs encoderTarget) says how long the encoder was then asked for next to nothing, and how
+// long it took to come back. --motion and --sound noise make the stream what it is for someone who
+// shakes a window in a game: a picture that moves and stops, beside sound at its full rate. The motion
+// and the swells both start with the window, so the arms of a repetition meet the same ones.
+// host.target.starved counts only the time in which the picture moved and the link carried more than the
+// target (wantedTargets below): a low target is no fault while nothing happens or on a link that is that slow.
+//
+// With --drift the link's rate wanders, as a phone's does while it moves. With a deep queue (the profile's
+// fourth figure, e.g. 2000 ms) nothing is lost then and a rate too high shows as delay, which is how a base
+// station mostly treats a phone. run.json has the rates (linkRates).
+//
 // Order: for each repetition, for each profile, every arm in turn (A B A B ...), so slow drift of
 // the machine (clocks, temperature, background work) spreads over the arms instead of landing on
 // one. The proxy's random generator is seeded seedBase + rep * 100 + profileIndex: the same for
@@ -58,7 +71,9 @@
 // decoded are enough: such a run is valid, without stamp figures, and has a warning.
 //
 // It steals the displays for the whole soak (every run opens full-screen windows) and keeps them
-// from blanking (common.mjs keepDisplaysAwake), so leave the machine alone. Windows Firewall may
+// from blanking (common.mjs keepDisplaysAwake), so leave the machine alone. The page on the captured
+// display stays in front of every other window while a run goes on (keepOnTop): a terminal over it would hide
+// the stamps. run.json says how often one had got in front (sourceRaised). Windows Firewall may
 // ask about test-host.exe the first time: Cancel is fine, everything runs on this machine.
 //
 // Options:
@@ -75,6 +90,21 @@
 //                       and the last rate high enough: 1080p60 needs an estimate of about 10 Mb/s. e.g.
 //                       --profiles 20000:0:20 --capacity 2000@20,20000@50 --seconds 140
 //                       --settings '{"minScale":0}'
+//   --swell H/R/I       in the window, make the delay to the browser swell again and again: by about H ms,
+//                       rising in about R ms and falling as fast, one about every I s (impair.js createSwell:
+//                       the seed varies all three). Nothing is lost by it. e.g. 50/400/12
+//   --drift L/H/E       in the window, a rate that wanders between L and H kb/s, on to another about every
+//                       E s (impair.js createDrift, seeded), in place of the profile's; not with --capacity.
+//                       e.g. --profiles 0:0:60:2000 --drift 2000/24000/4
+//   --calm-lead         the lead has the link's round trip, rate and queue already, but no loss, swells or
+//                       drift yet. Without it the round trip jumps from nothing to the profile's as the
+//                       window starts: the estimate is cut for that, and a host that compares the round trip
+//                       with its smallest of the last minutes finds it too long for the whole window
+//   --exact-link        send each packet of the link on within a fraction of a ms of when it is due, as
+//                       --swell and --drift do by themselves, in place of timers that are up to 16 ms late.
+//                       It keeps a core busy. So that links with and without a swell can be compared
+//   --link-name NAME    what the folders and the summary call the link, in place of the name made of its
+//                       figures, which a long --capacity makes too long for a path. One profile only
 //   --arms LIST         "name=<host args>[|ENV=V ...[|<query>]];name2=..." host args separated by
 //                       spaces, then optional environment for that host after a |, then what to add
 //                       to the client page's address after another. Default one arm, "base=".
@@ -93,6 +123,13 @@
 //   --seed-base N       first proxy seed (default 0); see Order
 //   --beep-every N      seconds between the source's 100 ms beeps (default 1). Opus DTX starts 2.2 s
 //                       into digital silence, so 1 never reaches it and 6 does
+//   --motion ON/OFF     the picture moves for ON seconds and holds still for OFF, over and over, starting
+//                       with the window (default on: it always moves; off: it never does)
+//   --sound noise       quiet noise under the beeps, without a pause: Opus then sends near its set bitrate,
+//                       which --settings '{"audioKbps":"510","audioFrame":"20"}' sets (default beeps)
+//   --sound-device NAME play the source's sound on this output device (its whole name) and capture it there,
+//                       instead of the default one. With a virtual one nothing is heard, e.g. "Speakers
+//                       (Steam Streaming Speakers)"
 //   --display N         the host display captured, as the host numbers them, from 1 (default 2)
 //   --size WxH --fps N --kbps N   what the client asks for, and the host starts at (default 1920x1080 60 20000)
 //   --settings JSON     client settings merged over the defaults: {"codec":"h264","minScale":100}, plus
@@ -101,6 +138,8 @@
 //                       client-decode bottleneck would otherwise shrink the stream on a busy PC.
 //   --host-bin FILE     the host (default target/release/examples/test-host[.exe]). Every run also
 //                       gets --codec h264 --display N before the arm's own arguments.
+//   --web-root DIR      the web client that host serves (default this checkout's web/). A --host-bin of
+//                       another version needs the page it came with
 //   --chrome FILE       a Chrome to use instead of the installed Google Chrome
 //   --displays "x,y;..." top-left corner of each display to cover with a source page (default: every
 //                       display displays.ps1 lists)
@@ -112,9 +151,9 @@ import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { parseCapacity, playCapacity, startImpairment } from '../lib/impair.js';
+import { parseCapacity, parseDrift, parseSwell, playCapacity, startImpairment } from '../lib/impair.js';
 import { percentile, pictureSign, summarize } from '../lib/metrics.js';
-import { hostCounters, parseLog } from './diaglog.mjs';
+import { hostCounters, LOW_KBPS, parseLog } from './diaglog.mjs';
 
 const DEFAULT_PROFILES = '4000:3:20,2000:0:20,8000:0:20,4000:1:20,0:3:20';
 
@@ -136,7 +175,7 @@ function inSummary(r) {
 }
 
 export function parseArgs(argv) {
-  const o = { profiles: DEFAULT_PROFILES, arms: 'base=', runs: 1, seconds: 50, lead: 15, gap: 10, seedBase: 0, display: 2, beepEvery: 1,
+  const o = { profiles: DEFAULT_PROFILES, arms: 'base=', runs: 1, seconds: 50, lead: 15, gap: 10, seedBase: 0, display: 2, beepEvery: 1, motion: 'on', sound: 'beeps',
     size: '1920x1080', fps: 60, kbps: 20000, settings: {}, keepAwake: true };
   for (let i = 0; i < argv.length; i++) {
     const [flag, inline] = argv[i].split(/=(.*)/s);
@@ -154,6 +193,11 @@ export function parseArgs(argv) {
       case '--out': o.out = val(); break;
       case '--profiles': o.profiles = val(); break;
       case '--capacity': o.capacity = val(); break;
+      case '--swell': o.swell = val(); break;
+      case '--drift': o.drift = val(); break;
+      case '--calm-lead': o.calmLead = true; break;
+      case '--exact-link': o.exactLink = true; break;
+      case '--link-name': o.linkName = val(); break;
       case '--arms': o.arms = val(); break;
       case '--query': o.query = val(); break;
       case '--runs': o.runs = number(); break;
@@ -164,11 +208,15 @@ export function parseArgs(argv) {
       case '--seed-base': o.seedBase = number(); break;
       case '--display': o.display = number(); break;
       case '--beep-every': o.beepEvery = number(); break;
+      case '--motion': o.motion = val(); break;
+      case '--sound': o.sound = val(); break;
+      case '--sound-device': o.soundDevice = val(); break;
       case '--size': o.size = val(); break;
       case '--fps': o.fps = number(); break;
       case '--kbps': o.kbps = number(); break;
       case '--settings': o.settings = JSON.parse(val()); break;
       case '--host-bin': o.hostBin = val(); break;
+      case '--web-root': o.webRoot = val(); break;
       case '--chrome': o.chrome = val(); break;
       case '--displays': o.displays = val(); break;
       case '--no-keep-awake': o.keepAwake = false; break;
@@ -191,12 +239,61 @@ export function parseArgs(argv) {
     const label = capacity.map((s) => `${s.rateKbps}@${s.atS}`).join('-');
     o.profileList = o.profileList.map((p) => ({ ...p, label: `${p.label}-cap${label}`, capacity }));
   }
+  if (o.swell != null) {
+    const swell = parseSwell(o.swell);
+    o.profileList = o.profileList.map((p) => ({ ...p, label: `${p.label}-swell${o.swell.trim().replaceAll('/', 'x')}`, swell }));
+  }
+  if (o.drift != null) {
+    if (o.capacity != null) throw new Error('--drift and --capacity both set the rate: use one');
+    const drift = parseDrift(o.drift);
+    o.profileList = o.profileList.map((p) => ({ ...p, label: `${p.label}-drift${o.drift.trim().replaceAll('/', 'x')}`, drift }));
+  }
+  if (o.linkName != null) {
+    if (o.profileList.length > 1) throw new Error('--link-name is for a single profile');
+    if (!/^\w[\w.-]*$/.test(o.linkName)) throw new Error(`--link-name: "${o.linkName}" must be letters, digits, _, . or - (it names folders)`);
+    o.profileList[0].label = o.linkName;
+  }
+  o.sourceQuery = sourceQuery(o);
   o.armList = parseArms(o.arms);
   if (o.displays) {
     o.positions = o.displays.split(';').map((p) => p.split(',').map(Number));
     if (o.positions.some((p) => p.length !== 2 || p.some(Number.isNaN))) throw new Error('--displays is "x,y;x,y"');
   }
   return o;
+}
+
+// What the source page's address gets besides its display (source.html), by default only the beeps.
+export function sourceQuery({ beepEvery, motion, sound, soundDevice }) {
+  if (motion !== 'on' && motion !== 'off' && !/^[1-9]\d*\/[1-9]\d*$/.test(motion)) throw new Error(`--motion: "${motion}" is not on, off or ON/OFF in whole seconds`);
+  if (sound !== 'beeps' && sound !== 'noise') throw new Error(`--sound: "${sound}" is not beeps or noise`);
+  return `&beep=${beepEvery}${motion === 'on' ? '' : `&motion=${motion === 'off' ? '0/1' : motion}`}${sound === 'noise' ? '&sound=noise' : ''}`
+    + (soundDevice ? `&sink=${encodeURIComponent(soundDevice)}` : '');
+}
+
+// From when on which target of the encoder is too low, for diaglog.mjs starvedTarget: { t (Unix ms), lowKbps },
+// where 0 is when nothing more is wanted. That is while the source holds still (`motion` as given to --motion,
+// counted from `motionAt`). While it moves, the target is too low under LOW_KBPS, or, on a link that carries
+// little, under two thirds of what the sound leaves of it: at 1.5 Mb/s with 510 kb/s of sound a good host
+// is under 1 Mb/s all the time. quarterKbps is a quarter of what there is, by the link and the `kbps` set. `link` is its rate over time, { t, rateKbps }, 0 for unlimited.
+const FAIR_SHARE = 2 / 3;
+export function wantedTargets({ from, to, link, motion, motionAt, audioKbps = 0, kbps = Infinity }) {
+  const [on, off] = motion === 'on' ? [1, 0] : motion === 'off' ? [0, 1] : motion.split('/').map((s) => 1000 * s);
+  const moves = (t) => on && (!off || (((t - motionAt) % (on + off)) + on + off) % (on + off) < on);
+  const turns = [];
+  if (on && off) for (let t = motionAt; t < to; t += on + off) turns.push(t, t + on);
+  return [...new Set([from, ...link.map((l) => l.t), ...turns])].filter((t) => t >= from && t < to).sort((a, b) => a - b).map((t) => {
+    const rate = (link.findLast((l) => l.t <= t) ?? link[0])?.rateKbps || Infinity;
+    const left = moves(t) ? Math.max(0, rate - audioKbps) : 0;
+    return { t, lowKbps: Math.round(Math.min(LOW_KBPS, FAIR_SHARE * left)), quarterKbps: Math.round(Math.min(kbps, left) / 4) };
+  });
+}
+
+// What the link is during the lead: clean, or the profile's (--shaped-lead), or that at rest (--calm-lead).
+export function leadShape(shape, { shapedLead, calmLead }) {
+  if (shapedLead) return shape;
+  if (!calmLead) return {};
+  const { delayMs, rateKbps, queueMs, exact } = shape;
+  return { delayMs, rateKbps, queueMs, ...(exact ? { exact } : {}) };
 }
 
 // "4000:3:20[:300]" -> { label: '4000-3-20', rateKbps: 4000, lossPct: 3, rttMs: 20, queueMs: 300 }.
@@ -318,6 +415,19 @@ export function interFrame(v0, v1) {
     interFrameCount: count, interFrames: n,
     interFrameMeanMs: round(ratioMs(sum, n), 2), interFrameSdMs: variance == null ? null : round(Math.sqrt(variance) * 1000, 2),
   };
+}
+
+// The strip at the top that has the stamps, as the client shows it at this moment, to see why they can't be read:
+// mostly a window in front of the source page. Only the strip, since the rest may show what is nobody's business.
+async function saveStrip(page, file) {
+  const jpeg = await page.evaluate(() => {
+    const video = document.getElementById('video');
+    const c = document.createElement('canvas');
+    [c.width, c.height] = [video.videoWidth, Math.ceil(video.videoWidth / 16)]; // the two rows of 32 cells
+    c.getContext('2d').drawImage(video, 0, 0);
+    return c.toDataURL('image/jpeg', 0.8).split(',')[1];
+  });
+  await writeFile(file, Buffer.from(jpeg, 'base64'));
 }
 
 // The client figures over [s0, s1]: counter deltas and the means a jitter buffer reports.
@@ -448,9 +558,11 @@ export function judge(rec) {
   // The stamp blocks are only readable at full height: a stream the host has scaled down (the
   // default minScale lets it) measures everything else, so it stays valid, without stamp latency.
   const video = rec.client?.video;
-  if (!rec.stamps?.frames) {
+  const { frames = 0, unreadable = 0 } = rec.stamps ?? {};
+  // Where most can't be read, the few that can may be chance (the check is 8 bits).
+  if (frames <= unreadable) {
     const seen = scaledDown(rec) || pictureSign({ stamped: 0, decoded: video?.framesDecoded, codec: video?.codec });
-    (seen ? warnings : reasons).push('no stamped frames in the window');
+    (seen ? warnings : reasons).push(frames ? `only ${frames} of ${frames + unreadable} stamps readable in the window` : 'no stamped frames in the window');
   }
   if (rec.proxy && !rec.proxy.window.down.sent) reasons.push('no media went through the proxy in the window (the impairment did not apply)');
   // Capture broke in the window: the stalls it causes are not the link's (see the header).
@@ -470,26 +582,28 @@ const proxyDelta = (a, b) => Object.fromEntries(['down', 'up'].map((dir) => [dir
 
 // One run, start to finish. Never throws: a failure is recorded in the run and the soak goes on.
 async function oneRun(o, item, ctx) {
-  const { browsers, collect, connect, saveDiag, startConditions, startHost, wantsDiag } = harness;
+  const { browsers, collect, connect, keepOnTop, saveDiag, startConditions, startHost, wantsDiag } = harness;
   const dir = join(o.out, item.dir);
   await mkdir(dir, { recursive: true });
   const { profile, arm, rep, seed } = item;
   const settings = { resolution: String(o.height), fps: o.fps, bitrate: String(o.kbps), mouseMode: 'absolute', mic: false, codec: 'h264', minScale: 100, ...o.settings };
-  const hostArgs = ['--size', o.size, '--fps', String(o.fps), '--kbps', String(o.kbps), '--codec', 'h264', '--display', String(o.display), ...arm.args];
+  const hostArgs = ['--size', o.size, '--fps', String(o.fps), '--kbps', String(o.kbps), '--codec', 'h264', '--display', String(o.display),
+    ...(o.soundDevice ? ['--audio-device', o.soundDevice] : []), ...arm.args];
   const diagFile = join(dir, 'ws-diag.log');
   const env = { WS_DIAG: diagFile, ...arm.env };
   const query = queryFor(o.query, arm);
-  const shape = { delayMs: profile.rttMs / 2, loss: profile.lossPct / 100, rateKbps: profile.rateKbps, queueMs: profile.queueMs };
+  const shape = { delayMs: profile.rttMs / 2, loss: profile.lossPct / 100, rateKbps: profile.rateKbps, queueMs: profile.queueMs, ...(profile.swell ? { swell: profile.swell } : {}), ...(profile.drift ? { drift: profile.drift } : {}), ...(o.exactLink ? { exact: true } : {}) };
+  const source = { motion: o.motion, sound: o.sound, ...(o.soundDevice ? { device: o.soundDevice } : {}) };
   const rec = {
     rep, profile: profile.label, profileSpec: profile, arm: arm.name, seed, dir: item.dir, valid: false, reasons: [], warnings: [],
-    window: null, shape, hostArgs, env: arm.env, settings, ...(query ? { query } : {}),
+    window: null, shape, source, hostArgs, env: arm.env, settings, ...(o.webRoot ? { webRoot: o.webRoot } : {}), ...(query ? { query } : {}),
   };
   const chrome = browsers({ chrome: o.chrome, onProblem: (m) => rec.warnings.push(m) });
   const cleanups = [];
   const t = { after: (fn) => cleanups.push(fn) }; // the shape lib/host.js wants
   // Conditions first, so the GPU sampler covers the whole run, start-up included.
-  const cond = await startConditions(dir, { harness: 'soak', hostBin: o.hostBin, hostArgs, env: arm.env, diagFile, rep, arm: arm.name, profile, seed, shape,
-    settings, ...(query ? { query } : {}), quality: settings.priority ?? 'balanced (client default)', leadSeconds: o.lead, shapedLead: !!o.shapedLead, windowSeconds: o.seconds, keepAwake: ctx.awake?.active ?? false,
+  const cond = await startConditions(dir, { harness: 'soak', hostBin: o.hostBin, hostArgs, env: arm.env, diagFile, rep, arm: arm.name, profile, seed, shape, source,
+    settings, ...(o.webRoot ? { webRoot: o.webRoot } : {}), ...(query ? { query } : {}), quality: settings.priority ?? 'balanced (client default)', leadSeconds: o.lead, shapedLead: !!o.shapedLead, calmLead: !!o.calmLead, windowSeconds: o.seconds, keepAwake: ctx.awake?.active ?? false,
   }).catch((e) => {
     rec.warnings.push(`no conditions.json: ${e.message}`);
     return null;
@@ -498,10 +612,12 @@ async function oneRun(o, item, ctx) {
   // sampler (a windowless nvidia-smi, not on this console) would otherwise outlive the soak.
   ctx.cond = cond;
   let host = null;
+  let onTop = null;
   let done = false;
   const teardown = async () => {
     if (done) return;
     done = true;
+    await onTop?.stop();
     await chrome.closeAll();
     if (host && host.proc.exitCode == null) {
       const exited = new Promise((r) => host.proc.once('exit', r));
@@ -512,48 +628,71 @@ async function oneRun(o, item, ctx) {
   };
   ctx.teardown = teardown;
   let errors = [];
+  let wanted = null;
   try {
     // 1. Something to capture: the stamped source on every display, and its beep for game audio.
     const sources = [];
-    for (const [i, [x, y]] of ctx.positions.entries()) sources.push(await chrome.openOn(x, y, 'source.html', `?display=${i}&beep=${o.beepEvery}`));
+    for (const [i, [x, y]] of ctx.positions.entries()) sources.push(await chrome.openOn(x, y, 'source.html', `?display=${i}${o.sourceQuery}`));
+    // The host numbers its displays from 1, in the order of the positions.
+    const captured = Math.max(0, o.display - 1);
+    onTop = await keepOnTop(sources[captured] ?? sources[0]);
+    if (onTop.error) rec.warnings.push(`the source page is not kept in front of other windows: ${onTop.error}`);
+    // Only for the names of the output devices: nothing listens to a microphone.
+    if (o.soundDevice) await sources[0].context().grantPermissions(['microphone']);
     await sources[0].evaluate(() => window.__startAudio());
     await sleep(1000);
 
     // 2. The host on loopback without ICE-TCP, so the only way to it is the proxy's UDP port
     // (probe.js rewrites the host's UDP candidate to it): no path around the impairment.
-    host = await startHost(t, hostArgs, { bin: o.hostBin, env });
+    host = await startHost(t, hostArgs, { bin: o.hostBin, env, webRoot: o.webRoot });
     const net = await startImpairment({ port: host.port, seed });
     t.after(() => net.close());
     // The host listens on 127.0.0.1 only, so every packet goes through the proxy; Chrome gathers no
     // loopback candidates on a PC with a LAN unless told to, and then ICE never connects.
     const client = await chrome.launch(['--use-fake-device-for-media-stream', '--allow-loopback-in-peer-connection'], { headless: true });
     rec.chrome = client.version();
-    if (o.shapedLead) net.set(shape);
+    const lead = leadShape(shape, o);
+    net.set(lead);
     const session = await connect(client, host, { proxyPort: net.port, settings, query, ready: 'decoded' });
     errors = session.errors;
     rec.streamingConfig = (host.out.match(/streaming display=\d+ config=(.*)/) ?? [])[1] ?? null;
 
-    // 3. Clean link (unless --shaped-lead), then the profile from the first measured moment.
-    net.set(o.shapedLead ? shape : {});
+    // 3. Clean link (unless --shaped-lead or --calm-lead), then the profile from the first measured moment.
+    net.set(lead);
     await sleep(o.lead * 1000);
     const p0 = net.stats();
     const queued = net.recordQueue();
+    const motionAt = Math.max(...await Promise.all(sources.map((p) => p.evaluate(() => window.__startMotion()))));
     if (profile.capacity) {
       rec.capacity = [];
       t.after(playCapacity(net, shape, profile.capacity, (step) => rec.capacity.push(step)));
     } else {
       net.set(shape);
     }
+    if (profile.drift) {
+      rec.linkRates = [];
+      const note = () => rec.linkRates.push({ t: Date.now(), rateKbps: Math.round(net.linkKbps()) });
+      note();
+      const timer = setInterval(note, 200);
+      t.after(() => clearInterval(timer));
+    }
     const m = await measure(session.page, o.seconds);
     const p1 = net.stats();
     const queueMs = queueFigures(queued());
     rec.window = [Math.round(m.from), Math.round(m.to)];
+    wanted = wantedTargets({
+      from: rec.window[0], to: rec.window[1], motion: o.motion, motionAt, audioKbps: Number(settings.audioKbps) || 0, kbps: Number(settings.bitrate) || o.kbps,
+      link: rec.capacity ?? rec.linkRates ?? [{ t: rec.window[0], rateKbps: profile.rateKbps }],
+    });
     rec.client = clientDeltas(m.first, m.last);
     if (rec.client.audio) Object.assign(rec.client.audio, audioP95(m.perSecond));
     rec.perSecond = m.perSecond;
     rec.heights = [...new Set(m.perSecond.map((s) => s.h).filter((h) => h != null))];
     rec.resolutionSteps = m.perSecond.reduce((n, s, i) => n + (i > 0 && s.h != null && m.perSecond[i - 1].h != null && s.h !== m.perSecond[i - 1].h ? 1 : 0), 0);
     rec.stamps = summarize(await collect(session.page), m.from, m.to);
+    rec.sourceRaised = onTop.raised;
+    if (rec.stamps.frames > rec.stamps.unreadable && rec.stamps.displays.some((d) => d !== captured)) rec.warnings.push(`display ${rec.stamps.displays.join(', ')} was streamed, not ${captured}, the one kept in front`);
+    if (rec.stamps.frames < rec.stamps.unreadable) await saveStrip(session.page, join(dir, 'unreadable.jpg')).catch((e) => rec.warnings.push(`no picture: ${e.message}`));
     rec.proxy = { window: proxyDelta(p0, p1), total: p1, queueMs };
     if (wantsDiag(query)) await saveDiag(session.page, join(dir, 'client-diag.log')).catch((e) => rec.warnings.push(`no client diag log: ${e.message}`));
     // Still running here unless it died on its own (the teardown below is what stops it).
@@ -573,7 +712,7 @@ async function oneRun(o, item, ctx) {
   // The host's side of the same window, from its diag log (read once the host is gone).
   if (rec.window) {
     try {
-      rec.host = hostCounters(parseLog(await readFile(diagFile, 'utf8')), rec.window[0], rec.window[1]);
+      rec.host = hostCounters(parseLog(await readFile(diagFile, 'utf8')), rec.window[0], rec.window[1], wanted);
       if (rec.host.diagDropped) rec.warnings.push(`the diag log dropped ${rec.host.diagDropped} lines in the window: host counts may be short`);
       if (!rec.host.lines) rec.warnings.push('no diag lines in the window');
       if (rec.capacity) rec.upStepDelays = upStepDelays(rec.capacity, rec.host.sizeSteps.steps, rec.window[1]);
@@ -590,8 +729,8 @@ async function oneRun(o, item, ctx) {
   rec.valid = rec.reasons.length === 0;
 
   await writeFile(join(dir, 'run.json'), JSON.stringify(rec, null, 2));
-  // The jsonl line leaves out the per-second samples (run.json has them) to stay one short line.
-  appendFileSync(join(o.out, 'soak.jsonl'), JSON.stringify({ ...rec, perSecond: undefined }) + '\n');
+  // The jsonl line leaves out what has an entry a second or more (run.json has it) to stay one short line.
+  appendFileSync(join(o.out, 'soak.jsonl'), JSON.stringify({ ...rec, perSecond: undefined, linkRates: undefined }) + '\n');
   return rec;
 }
 
@@ -606,6 +745,8 @@ function runLine(r, k, n) {
   return `${head} | ${v.fps} fps ${r.client.videoKbps} kb/s h ${r.heights?.join('/') || '?'} | vjb ${v.vjbMs} ajb ${a?.ajbMs ?? '?'} (p95 ${a?.ajbP95 ?? '?'}) concealed ${a?.concealedMs ?? '?'} ms`
     + ` | freezes ${v.freezeCount} pli+fir ${pliFir(r)} dropped ${v.framesDropped}`
     + (h ? ` | late ${h.lateDrops} idr ${h.frames.idrRecovery}+${h.frames.idrRestart} holds ${h.holds.starts} bwe p50 ${h.bweKbps.p50} relay queue p95 ${r.proxy?.queueMs?.p95 ?? '?'} size steps -${h.sizeSteps.down}+${h.sizeSteps.up} flaps ${h.sizeSteps.flaps} dxgi lost ${h.dxgiLost}` : ' | no host counts')
+    + (h?.target ? ` | target ${h.target.meanKbps} kb/s, under ${LOW_KBPS} for ${h.target.lowSeconds} s in ${h.target.lowSpells} (longest ${h.target.longestLowSeconds}), restarts ${h.target.restarts}` : '')
+    + (h?.target?.starved ? `, too low for ${h.target.starved.seconds} of ${h.target.starved.wantedSeconds} s that wanted more (longest ${h.target.starved.longestSeconds})` : '')
     + ` | stamp p50 ${r.stamps?.latencyMs?.p50 ?? '?'} ms${r.warnings.length ? ` | ${r.warnings.length} warning(s)` : ''}`;
 }
 
@@ -668,7 +809,17 @@ export function summaryLines(rows) {
       ['fps', col((r) => r.client?.video?.fps)],
       // Only where a run has them, so a soak from before they were kept prints as it did.
       ...[['picture gap mean ms', 'interFrameMeanMs'], ['picture gap sd ms', 'interFrameSdMs']]
-        .map(([name, k]) => [name, col((r) => r.client?.video?.[k])]).concat([['relay queue p95 ms', col((r) => r.proxy?.queueMs?.p95)]])
+        .map(([name, k]) => [name, col((r) => r.client?.video?.[k])]).concat([
+          ['relay queue p95 ms', col((r) => r.proxy?.queueMs?.p95)],
+          ['audioKbps', col((r) => (r.source?.sound === 'noise' ? r.client?.audioKbps : null))],
+          ['target mean kb/s', col((r) => r.host?.target?.meanKbps)],
+          [`target < ${LOW_KBPS} kb/s, s`, col((r) => r.host?.target?.lowSeconds)],
+          ['such spells/run', col((r) => r.host?.target?.lowSpells)],
+          ['longest such spell s', col((r) => r.host?.target?.longestLowSeconds)],
+          ['too low while wanted, s', col((r) => r.host?.target?.starved?.seconds)],
+          ['longest too low s', col((r) => r.host?.target?.starved?.longestSeconds)],
+          ['estimator restarts/run', col((r) => r.host?.target?.restarts)],
+        ])
         .filter(([, xs]) => xs.some((x) => x != null)),
       ['stamp latency p50 ms', col((r) => (scaledDown(r) ? null : r.stamps?.latencyMs?.p50))],
       ['holds/run', col((r) => r.host?.holds.starts)],
@@ -699,6 +850,9 @@ export function summaryLines(rows) {
     // Only the runs of a recovering link have rises; a rise without a step up counts in the total.
     const rises = rs.flatMap((r) => r.upStepDelays ?? []);
     if (rises.length) out.push(`  first size step up after a rise in capacity: ${fmt(rises.map((x) => x.seconds))} s, in ${rises.filter((x) => x.seconds != null).length} of ${rises.length} rises`);
+    // Falls as diaglog.mjs encoderTarget has them. Only those that came back have a time.
+    const falls = rs.flatMap((r) => r.host?.target?.falls ?? []);
+    if (falls.length) out.push(`  target back to 80% after a fall below ${LOW_KBPS} kb/s: ${fmt(falls.map((f) => f.backSeconds))} s, in ${falls.filter((f) => f.backSeconds != null).length} of ${falls.length} falls`);
     const stepped = sum(rs.map((r) => (r.host?.sizeSteps ? r.client?.seconds : 0)));
     counts.push(
       ['size reversals in 60 s', col((r) => r.host?.sizeSteps?.reversals), 'seconds', stepped],
@@ -729,6 +883,10 @@ async function main() {
   o.out = resolve(o.out);
   o.hostBin = resolve(o.hostBin ?? defaultHostBin());
   if (!existsSync(o.hostBin)) throw new Error(`host not found at ${o.hostBin}: build it (cargo build --release -p ws-host --example test-host) or pass --host-bin`);
+  if (o.webRoot) {
+    o.webRoot = resolve(o.webRoot);
+    if (!existsSync(join(o.webRoot, 'index.html'))) throw new Error(`--web-root: no web client in ${o.webRoot}`);
+  }
   if (existsSync(join(o.out, 'soak.jsonl'))) throw new Error(`${join(o.out, 'soak.jsonl')} exists: pick a new --out so runs from two soaks don't mix`);
   await mkdir(o.out, { recursive: true });
 

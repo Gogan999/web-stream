@@ -99,7 +99,9 @@ In Settings:
   frame rate, up to Max FPS, drops to stay within the bitrate, so a still
   screen stays sharp and fast motion drops frames instead of going soft.
   Choosing it also sets host-native resolution, 60 fps, *Shrink picture if
-  slow: Never* and Auto bitrate). Replaces the old *Quality*; a saved Speed,
+  slow: Never* and Auto bitrate. Choosing another priority later puts back
+  what these four were before, except any you changed in the meantime).
+  Replaces the old *Quality*; a saved Speed,
   Balanced or Clarity becomes Smooth, Balanced or Sharp, and a saved
   *Source* stays Source.
 - **Max resolution:** *Match this screen* (default) streams at this
@@ -145,13 +147,22 @@ Also in Settings:
   sound better at the same bitrate and arrive 10 ms later. Changes apply
   immediately.
 - **Stats level**, and the shortcut list.
-- **Auto-tune (test)** tries bitrates from 10 to 150 Mb/s, then Sharp and
-  Balanced, about 7 seconds each, and uses the best that streams without
-  freezes, drops, loss or slow encoding or decoding, minus 15% headroom.
-  The result lasts for this connection only; press **Keep these** to save it
-  as Max bitrate and Priority. Run it while something moves on screen. Click
-  again to stop. The stats overlay and auto-tune judge health by the same
-  limits (`web/js/health.js`).
+- **Auto-tune (test)** tries bitrates from 10 Mb/s up, the one set now among
+  them, to 150 Mb/s (40 Mb/s for H.265 and AV1, the most the host asks their
+  encoders for), then the Priority set now and slower ones, up to Sharp. A step
+  takes 7 to 24 seconds, as the host's bandwidth estimate needs time to
+  follow. Keep a large window moving the whole time: a step counts only while
+  the picture moves and fills the bitrate. If few frames come because the
+  network can't keep up, it says so. It uses the best that streams without
+  freezes, drops, loss or slow encoding or decoding, minus 15% headroom, but
+  never lowers a bitrate that passed. It takes a slower Priority than the one
+  set now only if that adds at most 3 ms to encoding a frame, and encoding
+  still takes no more than half a frame's time (8 ms at 60 fps). If nothing
+  passed or the result is unclear, it puts the old settings back and says why,
+  in full under the button. The result lasts for this connection only; press
+  **Keep these** to save it as Max bitrate and Priority. Click again to stop.
+  The stats overlay and auto-tune judge health by the same limits
+  (`web/js/health.js`).
 - **Update host** appears when the host allows updates from the browser. See
   [Building from source](../dev/building.md#updating-from-the-browser).
 - **Unpair this browser** and **Reset to defaults**.

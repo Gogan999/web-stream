@@ -22,7 +22,9 @@ pub mod serve;
 pub mod service;
 #[cfg(target_os = "linux")]
 mod session_helper;
+mod sound_share;
 pub mod split;
+mod stream_log;
 mod tunnel;
 pub mod update;
 mod uploads;

@@ -11,11 +11,22 @@
 // 100 ms 1 kHz beep. It also records the input the host injects (mouse, keys) in window.__events.
 // ?display=N is what the stamp says, so a client can tell which display it is showing. ?beep=N
 // beeps at every Nth Unix second instead, leaving digital silence long enough for Opus DTX.
-const display = Number(new URLSearchParams(location.search).get('display') || 0);
+// ?motion=ON/OFF moves the bars for ON seconds and holds them still for OFF, over and over, as someone
+// who shakes a window does; the stamp goes on, so every frame can still be read. __startMotion() begins
+// again with ON and says when, so a harness can line it up with its window. ?sound=noise plays quiet noise under the
+// beeps without a pause: Opus spends nearly the whole set bitrate on it, and far less on beeps alone.
+// ?sink=NAME plays the sound on that output device (its whole name) instead of the default one; the page
+// must be allowed the microphone, or the browser won't tell it the names.
+const params = new URLSearchParams(location.search);
+const display = Number(params.get('display') || 0);
+const [moveS, stillS] = (params.get('motion') ?? '1/0').split('/').map(Number);
+let movingFrom = Date.now();
+window.__startMotion = () => (movingFrom = Date.now());
 const c = document.getElementById('c');
 const g = c.getContext('2d', { alpha: false });
-const beepMs = 1000 * Math.max(1, Number(new URLSearchParams(location.search).get('beep')) || 1);
+const beepMs = 1000 * Math.max(1, Number(params.get('beep')) || 1);
 let frame = 0;
+let moved = 0; // the frames in which the bars moved
 window.__events = [];
 window.__frames = 0;
 const log = (e) => window.__events.push({ t: Date.now(), ...e });
@@ -31,8 +42,8 @@ function draw() {
   // Noise bars: many small moving rectangles.
   g.fillStyle = '#202830'; g.fillRect(0, 0, w, h);
   for (let i = 0; i < 400; i++) {
-    const x = (i * 97 + frame * (3 + (i % 7))) % w, y = ((i * 53) % (h - 2 * cell)) + 2 * cell;
-    g.fillStyle = `hsl(${(i * 37 + frame * 5) % 360} 70% ${30 + (i % 5) * 10}%)`;
+    const x = (i * 97 + moved * (3 + (i % 7))) % w, y = ((i * 53) % (h - 2 * cell)) + 2 * cell;
+    g.fillStyle = `hsl(${(i * 37 + moved * 5) % 360} 70% ${30 + (i % 5) * 10}%)`;
     g.fillRect(x, y, 40 + (i % 60), 12 + (i % 30));
   }
   // The stamp, one square cell per bit, over a black band.
@@ -45,6 +56,7 @@ function draw() {
     }
   });
   frame++; window.__frames = frame;
+  if ((now - movingFrom) % (1000 * (moveS + stillS)) < 1000 * moveS) moved++;
   requestAnimationFrame(draw);
 }
 requestAnimationFrame(draw);
@@ -54,7 +66,14 @@ requestAnimationFrame(draw);
 let ac;
 async function startAudio() {
   ac = new AudioContext();
+  const sink = params.get('sink');
+  if (sink) {
+    const device = (await navigator.mediaDevices.enumerateDevices()).find((d) => d.kind === 'audiooutput' && d.label === sink);
+    if (!device) throw new Error(`no output device named "${sink}"`);
+    await ac.setSinkId(device.deviceId);
+  }
   await ac.resume();
+  if (params.get('sound') === 'noise') playNoise();
   const schedule = () => {
     const ms = beepMs - (Date.now() % beepMs);
     // Aim for the moment the sound leaves the speaker, not the moment it enters the audio graph:
@@ -70,6 +89,20 @@ async function startAudio() {
     setTimeout(schedule, ms + 900);
   };
   schedule();
+}
+// White noise at about -55 dBFS, each side its own: below what probe.js takes for quiet, so the beeps
+// still stand out, and 10 s long, so that it doesn't repeat for the encoder.
+function playNoise() {
+  const noise = ac.createBuffer(2, 10 * ac.sampleRate, ac.sampleRate);
+  for (let side = 0; side < 2; side++) {
+    const samples = noise.getChannelData(side);
+    for (let i = 0; i < samples.length; i++) samples[i] = 0.006 * (Math.random() - 0.5);
+  }
+  const player = ac.createBufferSource();
+  player.buffer = noise;
+  player.loop = true;
+  player.connect(ac.destination);
+  player.start();
 }
 window.__startAudio = startAudio;
 addEventListener('click', () => ac || startAudio(), { once: true });

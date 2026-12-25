@@ -35,7 +35,7 @@ use ws_proto::{
 };
 
 use crate::pacing::{Backpressure, BitrateGate, EncodeJob, Scheduler};
-use crate::{CaptureError, ModeChange, Result};
+use crate::{CaptureError, ModeChange, Result, Tally};
 
 use stamp::Stamp;
 
@@ -175,6 +175,7 @@ impl PipelineHandle {
         config: VideoConfig,
         frames: mpsc::Sender<EncodedFrame>,
         backlog: SendBacklog,
+        tally: Tally,
     ) -> Result<Self> {
         if config.codec != VideoCodec::H264 {
             return Err(CaptureError::NoEncoder(format!(
@@ -189,7 +190,7 @@ impl PipelineHandle {
         let thread = std::thread::Builder::new()
             .name("ws-capture-synthetic".into())
             .spawn(move || {
-                let mut session = match Session::open(display, config, frames, backlog) {
+                let mut session = match Session::open(display, config, frames, backlog, tally) {
                     Ok(s) => {
                         let _ = ready_tx.send(Ok(()));
                         s
@@ -320,6 +321,7 @@ struct Session {
     sched: Scheduler,
     bitrate: BitrateGate,
     backlog: SendBacklog,
+    tally: Tally,
     backpressure: Backpressure,
     frame_index: u64,
     /// When the fake display next has a new image.
@@ -367,6 +369,7 @@ impl Session {
         config: VideoConfig,
         frames: mpsc::Sender<EncodedFrame>,
         backlog: SendBacklog,
+        tally: Tally,
     ) -> Result<Self> {
         let encoder = new_encoder(&config)?;
         let interval = Duration::from_secs(1000) / REFRESH_MHZ;
@@ -382,6 +385,7 @@ impl Session {
             encoder,
             frames,
             backlog,
+            tally,
             backpressure: Backpressure::default(),
             frame_index: 0,
             next_image: now,
@@ -406,12 +410,17 @@ impl Session {
             if now >= self.next_image {
                 // The fake display refreshed. The picture is drawn when it
                 // is encoded, stamped with this time.
+                self.tally.new_image();
                 self.sched.new_image(now);
                 self.next_image = next_refresh(self.next_image, now, self.interval);
             }
             let mut holding = false;
             if self.sched.due(now) {
+                let waited = self.backpressure.holding_since().is_some();
                 holding = self.backpressure.hold(now, self.backlog.get());
+                if waited && !holding {
+                    self.tally.frame_held();
+                }
                 if !holding && let Some(job) = self.sched.poll(now) {
                     if !self.encode(now, job)? {
                         return Ok(());
@@ -483,6 +492,7 @@ impl Session {
         if let Some(kbps) = kbps {
             self.apply_bitrate(kbps);
             self.bitrate.applied(now, kbps);
+            self.tally.set_encoder_kbps(self.config.bitrate_kbps);
         }
         let stamp = Stamp {
             unix_ms: self.clock.unix_ms(job.captured),
@@ -627,7 +637,14 @@ mod tests {
         fn new(queue: usize) -> Self {
             let (tx, frames) = mpsc::channel(queue);
             Self {
-                session: Session::open(DisplayId(1), config(), tx, SendBacklog::default()).unwrap(),
+                session: Session::open(
+                    DisplayId(1),
+                    config(),
+                    tx,
+                    SendBacklog::default(),
+                    Tally::default(),
+                )
+                .unwrap(),
                 frames,
                 now: Instant::now(),
             }
@@ -722,7 +739,13 @@ mod tests {
         for codec in [VideoCodec::H265, VideoCodec::Av1] {
             let config = VideoConfig { codec, ..config() };
             let (tx, _frames) = mpsc::channel(1);
-            let started = PipelineHandle::start(DisplayId(0), config, tx, SendBacklog::default());
+            let started = PipelineHandle::start(
+                DisplayId(0),
+                config,
+                tx,
+                SendBacklog::default(),
+                Tally::default(),
+            );
             assert!(matches!(started, Err(CaptureError::NoEncoder(_))));
         }
     }
@@ -806,5 +829,6 @@ mod tests {
         assert_eq!(d.session.config.bitrate_kbps, 2000);
         d.frame();
         assert_eq!(d.session.config.bitrate_kbps, 1000);
+        assert_eq!(d.session.tally.take().encoder_kbps, 1000);
     }
 }

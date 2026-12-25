@@ -9,6 +9,7 @@
 
 mod net;
 mod probe;
+mod recover;
 mod redundancy;
 mod remote;
 mod session;
@@ -162,6 +163,8 @@ pub struct TransportStats {
     pub trouble: Trouble,
     /// Game audio is going out twice: the loss calls for it and the receiver accepts RED.
     pub redundant_audio: bool,
+    /// The connection runs over ICE-TCP rather than UDP; `None` while no route is chosen.
+    pub over_tcp: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -591,6 +594,7 @@ impl Transport {
                         session: None,
                         shared: thread_shared,
                         last_estimate: None,
+                        unconfirmed_best: None,
                         first_send: FirstSend::default(),
                         force_redundancy: None,
                         audio_sent: (0, 0),
@@ -871,6 +875,9 @@ struct Driver {
     shared: Arc<Shared>,
     /// The last bandwidth estimate, and when.
     last_estimate: Option<(u64, Instant)>,
+    /// The best estimate of the connection before, and when, if its last one was a collapse the link
+    /// did not confirm (see [`recover`]).
+    unconfirmed_best: Option<(u64, Instant)>,
     first_send: FirstSend,
     /// [`Transport::force_audio_redundancy`], for this and later sessions.
     force_redundancy: Option<bool>,
@@ -1047,6 +1054,7 @@ impl Driver {
             Step::Event(ev) => match ev {
                 TransportEvent::Connected => {
                     self.first_send.connected(Instant::now());
+                    self.unconfirmed_best = None;
                     self.shared.connected.store(true, Ordering::Relaxed);
                     self.shared.emit(TransportEvent::Connected);
                     for lane in 0..LANES {
@@ -1125,17 +1133,25 @@ impl Driver {
 
     /// Where a new peer connection's bandwidth estimate starts.
     fn start_estimate(&self, now: Instant) -> u64 {
-        match self.last_estimate {
-            Some((bps, at)) if now.saturating_duration_since(at) < ESTIMATE_KEPT_FOR => {
+        let fresh = start_bps(self.config.initial_bitrate_bps);
+        let kept = |estimate: Option<(u64, Instant)>| {
+            let (bps, at) = estimate?;
+            (now.saturating_duration_since(at) < ESTIMATE_KEPT_FOR).then_some(bps)
+        };
+        match kept(self.last_estimate) {
+            Some(bps) => {
+                let bps = recover::start_estimate(bps, kept(self.unconfirmed_best), fresh);
                 ((bps as f64 * KEPT_ESTIMATE_SHARE) as u64).min(self.config.max_bitrate_bps)
             }
-            _ => start_bps(self.config.initial_bitrate_bps),
+            None => fresh,
         }
     }
 
     /// Drop the session, reporting Disconnected unless already reported.
     fn end_session(&mut self) {
         if let Some(mut s) = self.session.take() {
+            // One that never came up says nothing about the last that did.
+            self.unconfirmed_best = s.unconfirmed_best().or(self.unconfirmed_best);
             if s.mark_down() {
                 self.shared.emit(TransportEvent::Disconnected);
             }
@@ -1155,6 +1171,7 @@ impl Driver {
                 self.end_session();
                 if self.shared.forget_estimate.swap(false, Ordering::Relaxed) {
                     self.last_estimate = None;
+                    self.unconfirmed_best = None;
                 }
                 let candidates = self.candidates(&extra);
                 let now = Instant::now();

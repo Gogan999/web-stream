@@ -55,6 +55,22 @@ impl EncoderInfo {
 /// Codecs by bits needed for the same picture, fewest first.
 const EFFICIENCY: [VideoCodec; 3] = [VideoCodec::Av1, VideoCodec::H265, VideoCodec::H264];
 
+/// The highest bitrate to ask an encoder for in `codec`, in kb/s: the limit of the level and tier
+/// its streams are announced with ([`crate::sdp_fmtp`]), which a decoder may count on. An encoder
+/// refuses a rate over it, at opening as well as while it runs.
+///
+/// Measured on an RTX 3080 (`examples/bitrate-limits.rs`), NVENC takes a little more, up to
+/// 360 Mb/s for H.264 and 44 Mb/s for HEVC, and not one kb/s above; AV1 was not measured, as that
+/// card doesn't encode it.
+pub fn max_kbps(codec: VideoCodec) -> u32 {
+    match codec {
+        // Level 5.2, High profile.
+        VideoCodec::H264 => 300_000,
+        // Level 5.1, Main tier, for both.
+        VideoCodec::H265 | VideoCodec::Av1 => 40_000,
+    }
+}
+
 /// Whether any encoder produces `codec` at `width` x `height`.
 pub fn encodable(encoders: &[EncoderInfo], codec: VideoCodec, width: u32, height: u32) -> bool {
     encoders.iter().any(|e| e.encodes(codec, width, height))
@@ -164,6 +180,19 @@ mod tests {
     }
 
     use VideoCodec::*;
+
+    #[test]
+    fn the_bitrate_limits_are_those_of_the_announced_levels() {
+        // The level in each codec's `a=fmtp` line: a new one there needs a new limit here.
+        for (codec, level, kbps) in [
+            (H264, "profile-level-id=640c34", 300_000),
+            (H265, "tier-flag=0;level-id=153", 40_000),
+            (Av1, "level-idx=13;tier=0", 40_000),
+        ] {
+            assert!(crate::sdp_fmtp(codec).contains(level), "{codec:?}");
+            assert_eq!(max_kbps(codec), kbps, "{codec:?}");
+        }
+    }
 
     #[test]
     fn hardware_decode_beats_fewer_bits() {

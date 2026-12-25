@@ -70,7 +70,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::block_in_place;
 use ws_audio::{LoopbackConfig, MicConfig, MicReceiver};
-use ws_capture::VideoPipeline;
+use ws_capture::{PipelineStats, VideoPipeline, caps};
 use ws_input::DisplayRect;
 use ws_proto::lock::IgnorePoison;
 use ws_proto::{
@@ -91,6 +91,8 @@ use crate::options::MediaOptions;
 use crate::platform;
 use crate::scale::{self, AutoScale};
 use crate::serve::Event;
+use crate::sound_share::{self, SoundRate};
+use crate::stream_log::{self, StreamLog};
 use crate::update;
 use crate::uploads::{self, UploadMsg, UploadSession};
 use crate::wake::{self, Absent, Nudge, Report, Step, Wake};
@@ -102,13 +104,13 @@ const AUDIO_QUEUE: usize = 32;
 const CONTROL_QUEUE: usize = 64;
 /// A pipeline that stopped by itself is restarted after this pause.
 const VIDEO_RESTART_DELAY: Duration = Duration::from_secs(1);
-/// Encode this far below the bandwidth estimate.
-const BWE_HEADROOM: f64 = 0.75;
 /// Increases smaller than this fraction are not passed to the encoder.
 const BITRATE_STEP_UP: f64 = 0.1;
 /// Decreases follow sooner.
 const BITRATE_STEP_DOWN: f64 = 0.02;
 const MIN_KBPS: u32 = 500;
+/// The same while the video leaves room for game sound (see [`sound_share`]).
+const MIN_KBPS_WITH_SOUND: u32 = 300;
 /// How long the frames after a new connection's first picture wait at most: about what the old order
 /// took to open the capture, by when the start-up probes are over.
 const OPENING: Duration = Duration::from_millis(500);
@@ -227,6 +229,8 @@ pub async fn run(
         mic_enabled: false,
         audio: (opts.audio_kbps, opts.audio_frame_ms),
         audio_redundant: Arc::default(),
+        game_sound: opts.game_audio,
+        sound_rate: SoundRate::new(Instant::now()),
         opts,
         control_tx,
         clipboard,
@@ -457,6 +461,9 @@ struct Media {
     /// Set while the transport sends audio twice, so that every capture keeps frames small enough
     /// for two to fit a packet.
     audio_redundant: Arc<AtomicBool>,
+    /// Game sound goes to the browser, or will once it connects.
+    game_sound: bool,
+    sound_rate: SoundRate,
     control_tx: mpsc::Sender<HostControl>,
     /// The shared clipboard; `None` when it is off (`--no-clipboard`) or this session cannot open
     /// the Windows clipboard.
@@ -766,6 +773,7 @@ struct Live {
     /// Held only to keep game audio capture running.
     audio: Option<platform::Loopback>,
     audio_health: AudioHealth,
+    stream_log: StreamLog,
     mic: Option<(platform::Mic, MicReceiver)>,
     bitrate_kbps: u32,
 }
@@ -837,10 +845,19 @@ impl Media {
             TransportEvent::Stats(s) => {
                 tracing::debug!(?s, "transport stats");
                 let sent = std::mem::take(&mut *self.sent.lock().ignore_poison());
+                let pipeline = self
+                    .lane_video(0)
+                    .map(|v| v.pipeline.take_stats())
+                    .unwrap_or_default();
+                self.log_stream(&s, &sent, pipeline);
+                follow_redundancy(&self.audio_redundant, &s);
+                self.sound_rate.measure(Instant::now());
+                if self.counted_sound().is_some() {
+                    self.apply_bitrate(false);
+                }
                 self.check_scale(&s, &sent);
                 self.check_bottleneck(&s, &sent);
-                follow_redundancy(&self.audio_redundant, &s);
-                self.report_stats(&s, sent);
+                self.report_stats(&s, sent, pipeline);
             }
             TransportEvent::ChannelOpen(c) => {
                 tracing::debug!(channel = c, "channel open");
@@ -916,6 +933,8 @@ impl Media {
         tracing::info!("browser connected; starting media");
         self.live_device = Some(self.transfer_device.clone());
         self.start_opening();
+        // Capture kept from the last connection has gone on counting.
+        self.sound_rate.restart(started);
         let rumble = {
             let tx = self.control_tx.clone();
             move |msg| {
@@ -974,6 +993,7 @@ impl Media {
             second: None,
             audio,
             audio_health: AudioHealth::new(Instant::now()),
+            stream_log: StreamLog::new(Instant::now()),
             mic: None,
             bitrate_kbps: self.start_kbps(),
         });
@@ -999,6 +1019,7 @@ impl Media {
                 let live = self.live.as_mut().expect("just set");
                 live.bitrate_kbps = bitrate_kbps;
                 live.video = Some(video);
+                self.set_ceiling();
                 self.apply_bitrate(true);
                 // Last, so the keyframe asked for above is the one the pause ends with, at the
                 // bitrate just set. Without a pause (`WS_G50_PARK=old`) this does nothing. Another
@@ -1052,7 +1073,16 @@ impl Media {
 
     /// Game audio: `parked`'s capture set to the current bitrate and frame length, else a new one
     /// unless game audio is off.
-    fn start_audio(&self, parked: Option<platform::Loopback>) -> Option<platform::Loopback> {
+    fn start_audio(&mut self, parked: Option<platform::Loopback>) -> Option<platform::Loopback> {
+        let capture = self.open_audio(parked);
+        if capture.is_none() && std::mem::take(&mut self.game_sound) {
+            // The video, which is running already, need not leave it room.
+            self.apply_bitrate(false);
+        }
+        capture
+    }
+
+    fn open_audio(&self, parked: Option<platform::Loopback>) -> Option<platform::Loopback> {
         if let Some(capture) = parked {
             platform::set_audio(&capture, self.audio.0 * 1000, self.audio.1);
             Some(capture)
@@ -1066,7 +1096,8 @@ impl Media {
             };
             match block_in_place(|| platform::start_loopback(config, tx)) {
                 Ok(capture) => {
-                    tokio::spawn(forward_audio(rx, self.transport.clone()));
+                    let sent = self.sound_rate.counter();
+                    tokio::spawn(forward_audio(rx, self.transport.clone(), sent));
                     Some(capture)
                 }
                 Err(e) => {
@@ -1118,7 +1149,12 @@ impl Media {
         let bps = opening_estimate(self.estimate_bps(), self.opens_blind());
         let config = VideoConfig {
             codec: choice.codec,
-            bitrate_kbps: target_kbps(bps, self.config.bitrate_kbps),
+            bitrate_kbps: target_kbps(
+                bps,
+                1.0,
+                codec_kbps(self.config.bitrate_kbps, choice.codec),
+                self.counted_sound(),
+            ),
             width,
             height,
             ..self.config.clone()
@@ -1318,6 +1354,7 @@ impl Media {
             "display={} config={config:?} prewarmed=true",
             info.id.0
         );
+        self.set_ceiling();
         self.apply_bitrate(false);
         self.sync_second();
         true
@@ -1439,6 +1476,8 @@ impl Media {
     /// Keyframe requests and repairs go from the transport's run loop straight to `pipeline`'s
     /// capture thread, never waiting behind this loop.
     fn attach_video(&self, lane: u8, pipeline: &VideoPipeline) {
+        // What it did before is not this connection's.
+        let _ = pipeline.take_stats();
         let control = pipeline.control();
         let requests = self.keyframe_requests.clone();
         self.transport.set_video_sink(
@@ -1480,6 +1519,7 @@ impl Media {
         self.mic_enabled = false;
         self.audio = (self.opts.audio_kbps, self.opts.audio_frame_ms);
         self.audio_redundant.store(false, Ordering::Relaxed);
+        self.game_sound = self.opts.game_audio;
         *self.sent.lock().ignore_poison() = SentFrames::default();
         self.transport.clear_input_sink();
         if let Some(old) = self.parked.take() {
@@ -1487,6 +1527,9 @@ impl Media {
         }
         if let Some(mut live) = self.live.take() {
             live.audio_health.log_summary();
+            if let Some(total) = live.stream_log.total() {
+                tracing::info!("stream, whole connection: {total}");
+            }
             match (live.video.take(), self.display) {
                 (Some(video), Some(display)) => {
                     if pause_parked() {
@@ -1639,11 +1682,10 @@ impl Media {
             tracing::warn!("{msg}");
             self.error(msg);
         }
-        let start_kbps = self.start_kbps();
         let (width, height) = scale::size(self.config.width, self.config.height, self.scale_step());
         let mut config = VideoConfig {
             codec,
-            bitrate_kbps: start_kbps,
+            bitrate_kbps: self.start_kbps_in(codec),
             width,
             height,
             ..self.config.clone()
@@ -1662,6 +1704,8 @@ impl Media {
                 };
                 let msg = format!("this PC can't encode {refused:?} ({e}); streaming {fallback:?}");
                 config.codec = fallback;
+                // The other codec's encoder can take less.
+                config.bitrate_kbps = self.start_kbps_in(fallback);
                 let pipeline = block_in_place(|| {
                     VideoPipeline::start(info.id, config.clone(), max, tx, backlog)
                 })
@@ -1694,7 +1738,7 @@ impl Media {
             generation: self.generation,
             config: config.clone(),
         });
-        live.bitrate_kbps = start_kbps;
+        live.bitrate_kbps = config.bitrate_kbps;
         self.last_restart = Some(Instant::now());
         if let Some(input) = &live.input {
             input.set_display(0, rect(&info));
@@ -1703,6 +1747,7 @@ impl Media {
         self.set_display_origin(&info);
         tracing::info!(display = info.id.0, ?config, "streaming");
         ws_diag::diag!("streaming", "display={} config={config:?}", info.id.0);
+        self.set_ceiling();
         self.sync_second();
         Ok(())
     }
@@ -1756,6 +1801,30 @@ impl Media {
         self.split_kbps()[0]
     }
 
+    /// Where an encoder for `codec` starts as the only stream.
+    fn start_kbps_in(&self, codec: VideoCodec) -> u32 {
+        let cap = codec_kbps(self.config.bitrate_kbps, codec);
+        target_kbps(self.estimate_bps(), 1.0, cap, self.counted_sound())
+    }
+
+    /// The codec of the running video, or the one it will start in.
+    fn video_codec(&self) -> VideoCodec {
+        self.lane_video(0)
+            .map(|v| v.config.codec)
+            .or_else(|| self.streaming_codec())
+            .unwrap_or(self.config.codec)
+    }
+
+    /// What the video leaves of the estimate for game sound, in kb/s; `None` if it is not counted
+    /// (see [`sound_share`]).
+    fn counted_sound(&self) -> Option<u32> {
+        (self.game_sound && sound_share::leaves_room()).then(|| {
+            let (kbps, frame_ms) = self.audio;
+            let twice = self.audio_redundant.load(Ordering::Relaxed);
+            self.sound_rate.kbps(kbps, frame_ms, twice)
+        })
+    }
+
     /// The current bandwidth estimate, or what a new connection starts from.
     fn estimate_bps(&self) -> u64 {
         let bps = self
@@ -1803,29 +1872,32 @@ impl Media {
     /// The encoder target of each stream.
     fn split_kbps(&self) -> [u32; 2] {
         let bwe = self.estimate_bps();
-        let cap = self.config.bitrate_kbps;
+        let sound = self.counted_sound();
+        let codec = self.video_codec();
+        let cap = codec_kbps(self.config.bitrate_kbps, codec);
         let live = self.live.as_ref();
         let pixels = |v: &Video| f64::from(v.config.width) * f64::from(v.config.height);
         let (Some(main), Some(second)) = (
             live.and_then(|l| l.video.as_ref()),
             live.and_then(|l| l.second.as_ref()),
         ) else {
-            return [target_kbps(bwe, cap), 0];
+            return [target_kbps(bwe, 1.0, cap, sound), 0];
         };
         let (p0, p1) = (pixels(main).max(1.0), pixels(&second.video).max(1.0));
         let share = p0 / (p0 + p1);
-        let cap1 = (f64::from(cap) * (p1 / p0).powf(0.9)) as u32;
+        let cap1 = (f64::from(self.config.bitrate_kbps) * (p1 / p0).powf(0.9)) as u32;
         [
-            target_kbps((bwe as f64 * share) as u64, cap),
-            target_kbps((bwe as f64 * (1.0 - share)) as u64, cap1),
+            target_kbps(bwe, share, cap, sound),
+            target_kbps(bwe, 1.0 - share, codec_kbps(cap1, codec), sound),
         ]
     }
 
-    /// Lets the bandwidth estimate probe up to the browser's bitrate setting, and no further.
+    /// Lets the bandwidth estimate probe up to the browser's bitrate setting, or as far as the codec
+    /// goes, and no further.
     fn set_ceiling(&self) {
-        let streams = if self.second.is_some() { 2.0 } else { 1.0 };
-        let video = (f64::from(self.config.bitrate_kbps) * streams * 1000.0 / BWE_HEADROOM) as u64;
-        self.transport.set_max_bitrate(video + NON_VIDEO_BPS);
+        let cap = codec_kbps(self.config.bitrate_kbps, self.video_codec());
+        self.transport
+            .set_max_bitrate(ceiling_bps(cap, self.second.is_some()));
     }
 
     /// The scale step to encode at: the larger of the bitrate's and the bottleneck's, held to the
@@ -1910,16 +1982,60 @@ impl Media {
         }
     }
 
+    /// Adds the last second to the summary in the ordinary log.
+    fn log_stream(&mut self, s: &TransportStats, sent: &SentFrames, pipeline: PipelineStats) {
+        let limit_kbps = codec_kbps(self.config.bitrate_kbps, self.video_codec());
+        let Some(live) = &mut self.live else { return };
+        let Some(video) = &live.video else { return };
+        let decoded = self
+            .client_stats
+            .as_ref()
+            // A page in the background shows nothing, and says so.
+            .filter(|(c, at)| at.elapsed() < bottleneck::CLIENT_STATS_TTL && !c.hidden)
+            .map(|(c, _)| c.fps);
+        let second = stream_log::Second {
+            images: pipeline.images,
+            sent: sent.frames,
+            held: pipeline.held,
+            dropped: s.trouble.late_frames + s.trouble.lost_frames,
+            decoded,
+            target_kbps: live.bitrate_kbps,
+            limit_kbps,
+            estimate_kbps: s.bwe.map(|b| (b / 1000) as u32),
+            rtt: s.rtt,
+            loss: s.egress_loss,
+            size: stream_log::Size(video.config.width, video.config.height),
+            route: s.over_tcp.map(|tcp| {
+                if tcp {
+                    stream_log::Route::Tcp
+                } else {
+                    stream_log::Route::Udp
+                }
+            }),
+            sound: self.game_sound.then_some(stream_log::Sound {
+                set_kbps: self.audio.0,
+                sent_kbps: self.sound_rate.last(),
+                twice: s.redundant_audio,
+            }),
+        };
+        if let Some(minute) = live.stream_log.second(Instant::now(), &second) {
+            tracing::info!("stream, last minute: {minute}");
+        }
+    }
+
     /// Tells the browser how the host side of the stream is doing.
-    fn report_stats(&mut self, s: &TransportStats, sent: SentFrames) {
+    fn report_stats(&mut self, s: &TransportStats, sent: SentFrames, pipeline: PipelineStats) {
+        // What the encoder can use, or a setting above that would look like a slow link.
+        let max_kbps = codec_kbps(self.config.bitrate_kbps, self.video_codec());
         let Some(live) = &self.live else { return };
         if live.video.is_none() || !self.control_open {
             return;
         }
         let keyframe_requests = self.keyframe_requests.swap(0, Ordering::Relaxed);
         self.reply(HostControl::VideoStats(VideoStats {
-            encoder_kbps: live.bitrate_kbps,
-            max_kbps: self.config.bitrate_kbps,
+            // What it runs at, which is not what it was asked for if it refused that.
+            encoder_kbps: pipeline.encoder_kbps,
+            max_kbps,
             bwe_kbps: s.bwe.map(|b| (b / 1000) as u32),
             fps: sent.frames as f32,
             sent_kbps: (sent.bytes * 8 / 1000) as u32,
@@ -2001,6 +2117,10 @@ impl Media {
     /// Moves the encoder to the target for the latest estimate, unless the change is too small to
     /// matter.
     fn apply_bitrate(&mut self, force: bool) {
+        if self.lane_video(0).is_none() {
+            return;
+        }
+        let sound = self.counted_sound();
         let [kbps, kbps2] = self.split_kbps();
         let Some(live) = &mut self.live else { return };
         if let Some(second) = &mut live.second {
@@ -2013,7 +2133,7 @@ impl Media {
         if force || worth_changing(live.bitrate_kbps, kbps) {
             ws_diag::diag!(
                 "encoder_bitrate",
-                "kbps={kbps} from={} bwe={:?}",
+                "kbps={kbps} from={} bwe={:?} sound={sound:?}",
                 live.bitrate_kbps,
                 self.last_bwe
             );
@@ -2213,6 +2333,8 @@ impl Media {
         }
         let kbps = kbps.unwrap_or(self.opts.audio_kbps).clamp(32, 510);
         self.audio = (kbps, frame_ms);
+        self.sound_rate.restart(Instant::now());
+        self.apply_bitrate(false);
         if let Some(capture) = self.live.as_ref().and_then(|l| l.audio.as_ref()) {
             platform::set_audio(capture, kbps * 1000, frame_ms);
         }
@@ -2456,6 +2578,13 @@ impl Media {
             ..config.clone()
         } == self.config;
         let video_running = self.live.as_ref().is_some_and(|l| l.video.is_some());
+        if config.bitrate_kbps != self.config.bitrate_kbps {
+            tracing::info!(
+                from_kbps = self.config.bitrate_kbps,
+                to_kbps = config.bitrate_kbps,
+                "the browser changed the bitrate limit"
+            );
+        }
         if same_but_bitrate || !video_running {
             let bitrate_changed = config.bitrate_kbps != self.config.bitrate_kbps;
             self.config = config;
@@ -3038,8 +3167,14 @@ async fn forward_video(
     let _ = stopped.send(generation).await;
 }
 
-async fn forward_audio(mut packets: mpsc::Receiver<ws_proto::AudioPacket>, transport: Transport) {
+/// Takes game audio to the transport, counting its bytes in `sent`.
+async fn forward_audio(
+    mut packets: mpsc::Receiver<ws_proto::AudioPacket>,
+    transport: Transport,
+    sent: Arc<AtomicU64>,
+) {
     while let Some(packet) = packets.recv().await {
+        sent.fetch_add(packet.data.len() as u64, Ordering::Relaxed);
         transport.send_audio(packet);
     }
 }
@@ -3154,10 +3289,28 @@ fn opening_estimate(bps: u64, opening: bool) -> u64 {
     if opening { bps.min(OPENING_BPS) } else { bps }
 }
 
-/// Encoder bitrate for a bandwidth estimate, capped by the configured rate.
-fn target_kbps(bwe_bps: u64, max_kbps: u32) -> u32 {
-    let kbps = (bwe_bps as f64 * BWE_HEADROOM / 1000.0) as u64;
-    (kbps.min(u64::from(max_kbps)) as u32).max(MIN_KBPS)
+/// The configured rate `kbps`, or the most `codec`'s encoder takes if that is less: the one limit
+/// for the encoder's target and for how far the estimate probes.
+fn codec_kbps(kbps: u32, codec: VideoCodec) -> u32 {
+    kbps.min(caps::max_kbps(codec))
+}
+
+/// Encoder bitrate of a stream that gets `share` of the video's part of a bandwidth estimate, capped
+/// by `max_kbps`; `sound` is what game sound takes of the estimate, `None` if that isn't counted.
+fn target_kbps(bwe_bps: u64, share: f64, max_kbps: u32, sound: Option<u32>) -> u32 {
+    let kbps = (sound_share::video_bps(bwe_bps, sound) * share / 1000.0) as u64;
+    let least = if sound.is_some() {
+        MIN_KBPS_WITH_SOUND
+    } else {
+        MIN_KBPS
+    };
+    (kbps.min(u64::from(max_kbps)) as u32).max(least)
+}
+
+/// How far the bandwidth estimate may probe for a video bitrate of at most `cap_kbps`.
+fn ceiling_bps(cap_kbps: u32, two_streams: bool) -> u64 {
+    let streams = if two_streams { 2.0 } else { 1.0 };
+    sound_share::estimate_for(f64::from(cap_kbps) * streams) + NON_VIDEO_BPS
 }
 
 /// The PC's name for the page, `web-stream host` when the environment has none.
@@ -3638,16 +3791,58 @@ mod tests {
 
     #[test]
     fn bitrate_follows_estimate_under_cap() {
-        assert_eq!(target_kbps(10_000_000, 20_000), 7_500);
-        assert_eq!(target_kbps(100_000_000, 20_000), 20_000);
-        assert_eq!(target_kbps(100_000, 20_000), MIN_KBPS);
+        assert_eq!(target_kbps(10_000_000, 1.0, 20_000, None), 7_500);
+        assert_eq!(target_kbps(100_000_000, 1.0, 20_000, None), 20_000);
+        assert_eq!(target_kbps(100_000, 1.0, 20_000, None), MIN_KBPS);
+    }
+
+    #[test]
+    fn a_weak_link_carries_the_sound_and_the_video() {
+        let target = |bwe, sound| target_kbps(bwe, 1.0, 20_000, Some(sound));
+        assert_eq!(target(10_000_000, 510), 7_500);
+        assert_eq!(target(1_300_000, 510), 725);
+        // Silent sound takes nothing, and the floor is still the lower one.
+        assert_eq!(target(1_300_000, 0), 975);
+        assert_eq!(target(500_000, 0), 375);
+        assert_eq!(target(1_300_000, 1020), MIN_KBPS_WITH_SOUND);
+        assert_eq!(target(0, 510), MIN_KBPS_WITH_SOUND);
+        // Two streams make room for it once, between them.
+        let half = target_kbps(2_000_000, 0.5, 20_000, Some(510));
+        assert_eq!(half, 695);
+    }
+
+    #[test]
+    fn target_and_probes_stop_at_what_the_codec_takes() {
+        use VideoCodec::*;
+        for (codec, set, used) in [
+            (H265, 86_790, 40_000),
+            (Av1, 86_790, 40_000),
+            (H264, 86_790, 86_790),
+            (H265, 20_000, 20_000),
+        ] {
+            let cap = codec_kbps(set, codec);
+            assert_eq!(cap, used, "{codec:?}");
+            assert_eq!(target_kbps(1_000_000_000, 1.0, cap, Some(510)), used);
+            // The estimate can go as far as the target needs, and not much further.
+            let ceiling = ceiling_bps(cap, false);
+            let reach = target_kbps(ceiling, 1.0, u32::MAX, None);
+            assert!((used..used + 400).contains(&reach), "{codec:?}: {reach}");
+            assert_eq!(target_kbps(ceiling, 1.0, cap, Some(510)), used);
+        }
+        assert_eq!(ceiling_bps(30_000, true), 80_500_000);
     }
 
     #[test]
     fn an_opening_connection_is_encoded_for_a_slow_link() {
         let start = TransportConfig::default().initial_bitrate_bps;
-        assert_eq!(target_kbps(opening_estimate(start, true), 20_000), 1_500);
-        assert_eq!(target_kbps(opening_estimate(start, false), 20_000), 7_500);
+        assert_eq!(
+            target_kbps(opening_estimate(start, true), 1.0, 20_000, None),
+            1_500
+        );
+        assert_eq!(
+            target_kbps(opening_estimate(start, false), 1.0, 20_000, None),
+            7_500
+        );
         // Feedback that already says less is followed.
         assert_eq!(opening_estimate(1_000_000, true), 1_000_000);
     }

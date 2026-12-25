@@ -354,6 +354,15 @@ test('recovery from a hiccup on a still picture counts from when the video retur
   assert.equal(times(45).recoverS, 0, 'recovered before the video needed it');
 });
 
+test('a video that never came back took no less than one that came back late', () => {
+  // The signal of 60 s that is scored ends at 68 s and its tail at 73.
+  const rate = parseRate('20000/23:800/24.5:20000/38:800/39.5:20000/53:800/54.5:20000');
+  const times = (backAt) => linkTimes({ targets: [{ at: 53.5, bps: 1e6 }, { at: backAt, bps: 20e6 }], reported: [] }, rate, { videoAt: 0, videoKbps: 8000, endAt: 73 });
+  assert.deepEqual([times(71).recoverS, times(71).watchedS], [16.5, 18.5]);
+  assert.deepEqual([times(73).recoverS, times(73).watchedS], [18.5, 18.5]);
+  assert.deepEqual([times(73.5).recoverS, times(73.5).watchedS], [null, 18.5], 'after the end');
+});
+
 test('speeding up and slowing down add up, and are listed by when', () => {
   const s = statsDelta({}, { insertedSamplesForDeceleration: 300, removedSamplesForAcceleration: 200, jitterBufferEmittedCount: 1000, jitterBufferTargetDelay: 30 });
   assert.deepEqual([s.stretchedSamples, s.targetMs], [500, 30]);

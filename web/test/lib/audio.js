@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { RED_PT } from './crackle.js';
-import { createShaper, rateAt } from './impair.js';
+import { createShaper, rateAt, sendWhenDue } from './impair.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const RATE = 48000;
@@ -81,26 +81,6 @@ function afterLead(leadMs) {
   return (ts) => {
     first ??= ts;
     return ((ts - first) >>> 0) >= leadMs * 48 - 240;
-  };
-}
-
-// Sends each packet when it is due, in order. A timer is up to 16 ms late on Windows, as much as the
-// jitter it is to make, so while anything waits this spins between the relay's other events, and keeps
-// a core busy with it.
-function sendWhenDue() {
-  const waiting = [];
-  let closed = false;
-  const pump = () => {
-    if (closed) return;
-    while (waiting.length && waiting[0].at <= performance.now()) waiting.shift().send();
-    if (waiting.length) setImmediate(pump);
-  };
-  return {
-    push(at, send) {
-      waiting.push({ at, send });
-      if (waiting.length === 1) pump();
-    },
-    close() { closed = true; },
   };
 }
 

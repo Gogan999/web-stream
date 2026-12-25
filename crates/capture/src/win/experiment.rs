@@ -290,6 +290,17 @@ impl Session<'_> {
             .submit(&self.input, index, index == 0, false, None, ())
     }
 
+    /// Changes the bitrate as the pipeline does, with a frame (here a repeat of the last picture),
+    /// and returns the one the encoder runs at then. Waits for the frame.
+    pub fn change_bitrate(&mut self, kbps: u32, keyframe: bool) -> Result<u32> {
+        let index = self.frames;
+        self.frames += 1;
+        self.encoder
+            .submit(&self.input, index, keyframe, false, Some(kbps), ())?;
+        self.finish()?;
+        Ok(self.encoder.bitrate_kbps())
+    }
+
     /// Waits for every frame and returns them in order.
     pub fn finish(&mut self) -> Result<Vec<Packet>> {
         self.encoder.drain()?;

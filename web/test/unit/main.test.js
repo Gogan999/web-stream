@@ -68,6 +68,12 @@ test('a changed setting is sent and saved', async () => {
   assert.equal(size(), '2560x1440@60', 'Source brings its own size and rate');
   assert.equal(config().quality, 'source');
   assert.equal(config().minScalePercent, 100);
+  await page.choose('fps', '90');
+  await page.choose('priority', 'smooth');
+  assert.equal(size(), '1920x1080@90', 'what Source replaced is back, what was chosen since stays');
+  assert.equal(config().minScalePercent, 0);
+  assert.equal(page.$('min-scale').value, '0');
+  await page.choose('priority', 'source');
   await page.choose('audio-kbps', '128');
   await page.choose('audio-frame', '10');
   assert.deepEqual(page.last('setAudioConfig'), { type: 'setAudioConfig', bitrateKbps: 128, frameMs: 10 });
@@ -431,16 +437,54 @@ test('auto-tune keeps the best that streams cleanly, for good only when asked', 
     await page.host({ type: 'videoStats', fps: 60, encodeMs: 2, loss: config().bitrateKbps > 20000 ? 0.1 : 0 });
     await page.clock.advance(1000);
   }
-  assert.match(page.text('status'), /^Auto-tune: 17 Mb\/s, clarity \(30 Mb\/s failed: 10\.0% packet loss\)/);
-  assert.equal(config().bitrateKbps, 17000);
+  assert.match(page.text('status'), /^Auto-tune: now 20 Mb\/s, sharp, was 20 Mb\/s, balanced \(30 Mb\/s failed: 10\.0% packet loss\) \(this connection only/);
+  assert.equal(config().bitrateKbps, 20000);
   assert.equal(config().quality, 'clarity');
   assert.equal(page.$('fps').disabled, false);
   assert.equal(settings().bitrate, 'auto');
   await page.click('autotune-keep');
-  assert.equal(settings().bitrate, '17000');
+  assert.equal(settings().bitrate, '20000');
   assert.equal(settings().priority, 'sharp');
   assert.equal(page.$('autotune-keep').hidden, true);
+  assert.match(page.text('autotune-note'), /^Finds the best/);
   await page.click('reset-settings');
+});
+
+test('auto-tune changes nothing when the picture hardly moves, and says so', async () => {
+  await page.click('autotune');
+  for (let s = 0; s < 60 && page.text('autotune') === 'Stop auto-tune'; s++) {
+    await page.host({ type: 'videoStats', fps: 8, encodeMs: 2, loss: 0, encoderKbps: config().bitrateKbps, sentKbps: 200 });
+    await page.clock.advance(1000);
+  }
+  assert.equal(page.text('status'), 'Auto-tune: nothing kept, still 20 Mb/s, balanced. Not enough movement to test 10 Mb/s (only 8 of 60 frames a second came). Move a window around and try again.');
+  assert.equal(page.text('autotune-note'), page.text('status'), 'in full under the button');
+  assert.equal(config().bitrateKbps, 20000);
+  assert.equal(config().quality, 'balanced');
+  assert.equal(page.$('autotune-keep').hidden, true);
+});
+
+test('auto-tune reads the encoder and what it sent from the host', async () => {
+  await page.click('autotune');
+  // This link has room for 25 Mb/s of video.
+  for (let s = 0; s < 90 && page.text('autotune') === 'Stop auto-tune'; s++) {
+    const kbps = Math.min(config().bitrateKbps, 25000);
+    await page.host({ type: 'videoStats', fps: 60, encodeMs: 2, loss: 0, encoderKbps: kbps, sentKbps: kbps });
+    await page.clock.advance(1000);
+  }
+  assert.match(page.text('status'), /30 Mb\/s failed: the network had room for only 25 Mb\/s/);
+  await page.click('reset-settings');
+});
+
+test('auto-tune blames the network, not the picture, for frames the host held back or dropped', async () => {
+  for (const [more, why] of [[{ encoderKbps: 6000, sentKbps: 6000 }, '10 Mb/s failed: the network had room for only 6.0 Mb/s.'], [{ lateFrames: 1 }, '10 Mb/s failed: the host had to drop frames.']]) {
+    await page.click('autotune');
+    for (let s = 0; s < 60 && page.text('autotune') === 'Stop auto-tune'; s++) {
+      const kbps = config().bitrateKbps;
+      await page.host({ type: 'videoStats', fps: 40, encodeMs: 2, loss: 0, encoderKbps: kbps, sentKbps: kbps, ...more });
+      await page.clock.advance(1000);
+    }
+    assert.equal(page.text('status'), `Auto-tune: nothing kept, still 20 Mb/s, balanced. ${why}`);
+  }
 });
 
 test('auto-tune also fails a step on what the browser alone saw: a freeze, or lost packets', async () => {
@@ -460,7 +504,7 @@ test('auto-tune also fails a step on what the browser alone saw: a freeze, or lo
       await page.host({ type: 'videoStats', fps: 60, encodeMs: 2, loss: 0 });
       await page.clock.advance(1000);
     }
-    assert.match(page.text('status'), new RegExp(`^Auto-tune: 17 Mb/s, clarity \\(30 Mb/s failed: ${why}\\)`));
+    assert.match(page.text('status'), new RegExp(`^Auto-tune: now 20 Mb/s, sharp, was 20 Mb/s, balanced \\(30 Mb/s failed: ${why}\\)`));
     await page.click('reset-settings');
   }
   page.peer.stats = new Map();
@@ -470,7 +514,7 @@ test('auto-tune can be stopped', async () => {
   await page.click('autotune');
   await page.click('autotune');
   await page.clock.advance(3000);
-  assert.equal(page.text('status'), 'Auto-tune stopped');
+  assert.equal(page.text('status'), 'Auto-tune stopped, nothing kept');
   assert.equal(page.text('autotune'), 'Auto-tune (test)');
   assert.equal(config().bitrateKbps, 20000, 'back to the settings');
 });

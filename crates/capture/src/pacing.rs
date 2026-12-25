@@ -490,6 +490,12 @@ impl Backpressure {
 pub(crate) const BITRATE_MIN_GAP: Duration = Duration::from_millis(250);
 /// A cut at least this deep goes through at once.
 pub(crate) const BITRATE_URGENT_CUT: f64 = 0.85;
+/// How long until a bitrate change the encoder refused is tried again.
+const REFUSED_RETRY: Duration = Duration::from_secs(1);
+/// A refused change is worth trying again if it is at least this share of the asked rate.
+const REFUSED_FAR: f64 = 0.1;
+/// At most one line in the log about refused bitrates in this time.
+const REFUSED_WARN_GAP: Duration = Duration::from_secs(60);
 
 /// Coalesces bitrate changes.
 #[derive(Debug)]
@@ -497,6 +503,12 @@ pub(crate) struct BitrateGate {
     current: u32,
     pending: Option<u32>,
     last_change: Option<Instant>,
+    /// Set while the pending change is one the encoder refused: it is not tried again sooner.
+    retry_at: Option<Instant>,
+    /// The last rate the encoder took only part of the way to.
+    partly: Option<u32>,
+    /// When a refusal was last worth a line in the log.
+    warned: Option<Instant>,
 }
 
 impl BitrateGate {
@@ -505,11 +517,18 @@ impl BitrateGate {
             current: kbps,
             pending: None,
             last_change: None,
+            retry_at: None,
+            partly: None,
+            warned: None,
         }
     }
 
     pub(crate) fn request(&mut self, kbps: u32) {
-        self.pending = (kbps != self.current).then_some(kbps);
+        let pending = (kbps != self.current).then_some(kbps);
+        if pending != self.pending {
+            self.retry_at = None;
+        }
+        self.pending = pending;
     }
 
     /// Whether the waiting change is a cut deep enough to go through at once
@@ -522,6 +541,9 @@ impl BitrateGate {
     /// The bitrate to change to with the next frame, if one is due.
     pub(crate) fn take_due(&mut self, now: Instant) -> Option<u32> {
         self.pending?;
+        if self.retry_at.is_some_and(|t| now < t) {
+            return None;
+        }
         let urgent = self.urgent_cut_pending();
         let rested = self
             .last_change
@@ -538,6 +560,36 @@ impl BitrateGate {
     pub(crate) fn applied(&mut self, now: Instant, kbps: u32) {
         self.current = kbps;
         self.last_change = Some(now);
+        self.retry_at = None;
+    }
+
+    /// The encoder was asked for `asked` and runs at `actual` now. If that is well off the rate
+    /// asked for, the change is tried again [`REFUSED_RETRY`] later: the target may not move again
+    /// for a long time. A rate the encoder went part of the way to gets one more try, which is
+    /// enough if the refusal was a passing one, and asks no more of an encoder at its limit. Returns
+    /// whether to say in the log that the two differ, at most once per [`REFUSED_WARN_GAP`], as the
+    /// target can move several times a second.
+    pub(crate) fn settled(&mut self, now: Instant, asked: u32, actual: u32) -> bool {
+        let far = f64::from(asked.abs_diff(actual)) >= f64::from(asked) * REFUSED_FAR;
+        let again = far && self.partly != Some(asked);
+        if !far {
+            self.partly = None;
+        } else if actual != self.current {
+            self.partly = Some(asked);
+        }
+        self.applied(now, actual);
+        if again {
+            self.pending = Some(asked);
+            self.retry_at = Some(now + REFUSED_RETRY);
+        }
+        let warn = asked != actual
+            && self
+                .warned
+                .is_none_or(|t| now.saturating_duration_since(t) >= REFUSED_WARN_GAP);
+        if warn {
+            self.warned = Some(now);
+        }
+        warn
     }
 }
 
@@ -2153,6 +2205,70 @@ mod scheduler_tests {
         assert_eq!(g.take_due(t1 + Duration::from_secs(1)), None);
         g.request(9_500);
         assert_eq!(g.take_now(), Some(9_500));
+    }
+
+    #[test]
+    fn a_refused_bitrate_is_tried_again_and_logged_now_and_then() {
+        let t0 = Instant::now();
+        let mut g = BitrateGate::new(500);
+        g.request(20_000);
+        assert_eq!(g.take_due(t0), Some(20_000));
+        assert!(g.settled(t0, 20_000, 500));
+        // The same target again changes nothing; the retry comes by itself.
+        g.request(20_000);
+        assert_eq!(g.take_due(t0 + REFUSED_RETRY / 2), None);
+        let t1 = t0 + REFUSED_RETRY;
+        assert_eq!(g.take_due(t1), Some(20_000));
+        assert!(!g.settled(t1, 20_000, 500));
+        // Another target does not wait for it.
+        g.request(10_000);
+        let t2 = t1 + BITRATE_MIN_GAP;
+        assert_eq!(g.take_due(t2), Some(10_000));
+        assert!(!g.settled(t2, 10_000, 10_000));
+        assert_eq!(g.take_due(t2 + REFUSED_RETRY), None);
+    }
+
+    #[test]
+    fn a_bitrate_taken_in_part_is_tried_once_more() {
+        let t0 = Instant::now();
+        // Refused again, the encoder may get a little nearer or not move at all: it ends there.
+        for second in [43_645, 43_990] {
+            let mut g = BitrateGate::new(500);
+            g.request(86_790);
+            assert_eq!(g.take_due(t0), Some(86_790));
+            // As near as the encoder goes.
+            assert!(g.settled(t0, 86_790, 43_645));
+            assert_eq!(g.take_due(t0 + REFUSED_RETRY / 2), None);
+            let t1 = t0 + REFUSED_RETRY;
+            assert_eq!(g.take_due(t1), Some(86_790));
+            assert!(!g.settled(t1, 86_790, second));
+            assert_eq!(g.take_due(t1 + REFUSED_RETRY), None);
+            g.request(95_000);
+            let t2 = t0 + REFUSED_WARN_GAP;
+            assert_eq!(g.take_due(t2), Some(95_000));
+            assert!(g.settled(t2, 95_000, 44_000));
+        }
+    }
+
+    #[test]
+    fn a_cut_refused_once_still_arrives() {
+        let t0 = Instant::now();
+        let mut g = BitrateGate::new(20_000);
+        for t in [t0, t0 + REFUSED_WARN_GAP] {
+            g.request(1_000);
+            assert_eq!(g.take_due(t), Some(1_000));
+            // Refused, then taken at every try on the way there.
+            assert!(g.settled(t, 1_000, 1_593));
+            let t = t + REFUSED_RETRY;
+            assert_eq!(g.take_due(t), Some(1_000));
+            assert!(!g.settled(t, 1_000, 1_000));
+            assert_eq!(g.take_due(t + REFUSED_RETRY), None);
+            // The same rate has its second try again after another one.
+            g.request(20_000);
+            let t = t + REFUSED_RETRY;
+            assert_eq!(g.take_due(t), Some(20_000));
+            assert!(!g.settled(t, 20_000, 20_000));
+        }
     }
 
     #[test]

@@ -11,6 +11,9 @@ export const QUALITY_PRIORITY = Object.freeze({ speed: 'smooth', balanced: 'bala
 export const SOURCE_PRESET = Object.freeze({ resolution: 'native', fps: 60, minScale: 100, bitrate: 'auto' });
 // Video codecs the host encodes, as VideoConfig names them, with the browser's MIME type for each.
 export const CODECS = Object.freeze({ h264: 'video/H264', h265: 'video/H265', av1: 'video/AV1' });
+// The most the host asks of its encoder, where that is below BITRATES_KBPS: the limit of the level
+// HEVC and AV1 are sent at (`max_kbps` in crates/capture/src/caps.rs).
+export const CODEC_MAX_KBPS = Object.freeze({ h265: 40000, av1: 40000 });
 export const MOUSE_MODES = Object.freeze(['relative', 'absolute']);
 export const BITRATES_KBPS = Object.freeze([5000, 10000, 15000, 20000, 30000, 50000, 80000, 120000, 150000]);
 export const FRAME_RATES = Object.freeze([30, 60, 90, 120, 144]);
@@ -32,15 +35,38 @@ export const AUDIO_FRAMES = Object.freeze(['host', '10', '20']);
 export const STATS_LEVELS = Object.freeze(['essential', 'detailed', 'debug']);
 
 // codec null: Auto, the host picks from what this browser decodes (else streams its own codec).
+// beforeSource: what SOURCE_PRESET replaced, while the priority is Source.
 export const DEFAULTS = Object.freeze({
   codec: null, mouseMode: 'relative',
   bitrate: 'auto', resolution: 'screen', fps: 60, priority: 'balanced', keyframeScale: 2, recoverDrops: true, minScale: 0,
   matchHost: false, mic: false, autoconnect: true,
   audioKbps: 'host', audioFrame: 'host', statsLevel: 'essential',
+  beforeSource: null,
 });
 
 const STORAGE_KEY = 'ws-stream-settings';
 const even = (v) => Math.max(2, Math.floor(v / 2) * 2);
+
+// Changes the priority. Source brings its preset; leaving it puts back what the preset replaced, or
+// "Shrink picture if slow" would stay at Never without anyone having chosen that.
+export function choosePriority(settings, priority) {
+  if (priority === settings.priority) return;
+  if (priority === 'source') {
+    settings.beforeSource = Object.fromEntries(Object.keys(SOURCE_PRESET).map((k) => [k, settings[k]]));
+    Object.assign(settings, SOURCE_PRESET);
+  } else if (settings.priority === 'source') {
+    Object.assign(settings, settings.beforeSource);
+    settings.beforeSource = null;
+  }
+  settings.priority = priority;
+}
+
+// A setting changed by hand stays as it is when Source is left.
+export function chosenByHand(settings, key) {
+  if (!settings.beforeSource) return;
+  const { [key]: _, ...rest } = settings.beforeSource;
+  settings.beforeSource = rest;
+}
 
 // Bitrate for "Auto": 20 Mb/s at 1080p60, growing a little slower than the pixel rate.
 export function autoKbps(width, height, fps) {
@@ -118,6 +144,13 @@ export function screenPixels(win = globalThis) {
   return { width: Math.round(win.screen.width * dpr), height: Math.round(win.screen.height * dpr) };
 }
 
+// The settings Source replaced that are still to be put back, each checked as the setting itself is.
+function sanitizeBeforeSource(saved) {
+  if (!saved || typeof saved !== 'object') return null;
+  const checked = sanitize({ ...saved, priority: DEFAULTS.priority });
+  return Object.fromEntries(Object.keys(SOURCE_PRESET).filter((k) => Object.hasOwn(saved, k)).map((k) => [k, checked[k]]));
+}
+
 // Each stored field is checked and falls back to its default.
 export function sanitize(saved) {
   const v = saved && typeof saved === 'object' ? saved : {};
@@ -150,6 +183,7 @@ export function sanitize(saved) {
     audioKbps: AUDIO_KBPS.includes(v.audioKbps) ? v.audioKbps : DEFAULTS.audioKbps,
     audioFrame: AUDIO_FRAMES.includes(v.audioFrame) ? v.audioFrame : DEFAULTS.audioFrame,
     statsLevel: STATS_LEVELS.includes(v.statsLevel) ? v.statsLevel : DEFAULTS.statsLevel,
+    beforeSource: priority === 'source' ? sanitizeBeforeSource(v.beforeSource) : null,
   };
 }
 

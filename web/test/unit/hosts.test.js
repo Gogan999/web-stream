@@ -43,6 +43,46 @@ test('saved PCs round-trip, are replaced by origin, renamed and forgotten', () =
   assert.equal(hosts.removeHost(loaded, a.id).length, 1);
 });
 
+const ID = '0123456789abcdef0123456789abcdef';
+const OTHER_ID = 'f'.repeat(32);
+
+test('a saved PC keeps the id its host gave it', () => {
+  const store = memory();
+  // As saved by versions before host ids.
+  const old = { id: 'a1', origin: 'https://a:8443', token: 't1', name: 'A', added: 1 };
+  store.setItem('ws-hosts', JSON.stringify([old]));
+  const list = hosts.loadHosts(store);
+  assert.deepEqual(list, [old]);
+
+  const known = hosts.setHostId(list, 'a1', ID);
+  assert.deepEqual(known, [{ ...old, hostId: ID }]);
+  hosts.saveHosts(known, store);
+  assert.deepEqual(hosts.loadHosts(store), known);
+  assert.equal(hosts.setHostId(known, 'a1', ID), known, 'nothing to save');
+  assert.equal(hosts.setHostId(known, 'gone', ID), known);
+  assert.equal(hosts.setHostId(known, 'a1', OTHER_ID)[0].hostId, OTHER_ID);
+
+  const [again, entry] = hosts.upsertHost(hosts.forgetToken(known, 'a1'), { origin: old.origin, token: 't2' }, 5);
+  assert.deepEqual(entry, { ...old, token: 't2', hostId: ID });
+  assert.deepEqual(again, [entry]);
+  assert.equal('hostId' in hosts.upsertHost([], { origin: 'https://b:8443', token: 't' })[1], false);
+});
+
+test('only 32 lowercase hex digits are a host id', () => {
+  const store = memory();
+  const [list] = hosts.upsertHost([], { origin: 'https://a:8443', token: 't1' });
+  assert.equal(hosts.localHostId(store), null);
+  hosts.setLocalHostId(ID, store);
+  assert.equal(hosts.localHostId(store), ID);
+  for (const bad of [null, undefined, '', 1, [ID], ID.slice(1), `${ID}0`, `${ID}\n`, ID.toUpperCase(), 'g'.repeat(32)]) {
+    assert.equal(hosts.setHostId(list, list[0].id, bad), list);
+    hosts.setLocalHostId(bad, store);
+    assert.equal(hosts.localHostId(store), ID);
+  }
+  store.setItem('ws-host-local-id', '"nonsense"');
+  assert.equal(hosts.localHostId(store), null);
+});
+
 test('broken or missing storage reads as empty', () => {
   const store = memory();
   store.setItem('ws-hosts', '{not json');

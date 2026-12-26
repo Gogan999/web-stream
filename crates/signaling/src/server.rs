@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime};
 use axum::Router;
 use axum::extract::Request;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, RawQuery, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
@@ -86,6 +86,8 @@ pub struct SignalingSession {
     pub device_id: String,
     /// The host name or address the browser used to reach us.
     pub host: Option<String>,
+    /// The browser asked for a session without picture and sound (`/ws?media=none`).
+    pub no_media: bool,
     incoming: mpsc::Receiver<SessionEvent>,
     outgoing: mpsc::Sender<HostSignal>,
 }
@@ -140,6 +142,8 @@ struct Shared {
     notices: mpsc::UnboundedSender<Notice>,
     /// The host CA certificate (DER) offered at `/ca.crt`.
     ca_der: Option<Vec<u8>>,
+    /// Sent in `welcome`; none without a CA of the host's own.
+    host_id: Option<String>,
 }
 
 impl Shared {
@@ -297,6 +301,7 @@ impl SignalingServer {
             sessions: sessions_tx,
             notices: notices_tx,
             ca_der: tls.certs.ca_der().map(<[u8]>::to_vec),
+            host_id: tls.certs.ca_der().map(tls::host_id),
         });
         Ok((
             Self {
@@ -801,8 +806,19 @@ async fn unpair(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Respon
         .into_response()
 }
 
+/// In `welcome`'s features: this host knows [`no_media`]. An older one ignores the query and would
+/// start picture and sound, so the page has to know before it answers the offer.
+const NO_MEDIA: &str = "no-media";
+
+/// Whether the query of a `/ws` request asks for a session without picture and sound. Only exactly
+/// `media=none` does; anything else is an ordinary session.
+fn no_media(query: Option<&str>) -> bool {
+    query.is_some_and(|q| q.split('&').any(|p| p == "media=none"))
+}
+
 async fn ws_upgrade(
     State(shared): State<Arc<Shared>>,
+    RawQuery(query): RawQuery,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -840,7 +856,10 @@ async fn ws_upgrade(
     ws.protocols([WS_PROTOCOL])
         .max_message_size(MAX_WS_MESSAGE)
         .max_frame_size(MAX_WS_MESSAGE)
-        .on_upgrade(move |socket| run_socket(shared, socket, token, device.name, host))
+        .on_upgrade(move |socket| {
+            let no_media = no_media(query.as_deref());
+            run_socket(shared, socket, token, device.name, host, no_media)
+        })
 }
 
 /// The host part of a `Host` header: `example.com:8443` → `example.com`, `[::1]:8443` → `::1`.
@@ -859,6 +878,7 @@ async fn run_socket(
     token: String,
     device_name: String,
     host: Option<String>,
+    no_media: bool,
 ) {
     let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
     let device_id = crate::store::hash(&token);
@@ -895,6 +915,8 @@ async fn run_socket(
     let (out_tx, mut out_rx) = mpsc::channel(32);
     let welcome = HostSignal::Welcome {
         ice_servers: crate::turn::ice_servers(&shared.config.turn, SystemTime::now()),
+        host_id: shared.host_id.clone(),
+        features: vec![NO_MEDIA.into()],
     };
     if send_json(&mut socket, &welcome).await.is_err() {
         clear_current(&shared, id).await;
@@ -904,6 +926,7 @@ async fn run_socket(
         device_name: device_name.clone(),
         device_id,
         host,
+        no_media,
         incoming: in_rx,
         outgoing: out_tx,
     };
@@ -1063,6 +1086,33 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(header::HOST, HeaderValue::from_str(value).unwrap());
         request_host(&headers)
+    }
+
+    #[test]
+    fn only_media_none_asks_for_a_session_without_media() {
+        for q in [
+            "media=none",
+            "a=1&media=none",
+            "media=none&b",
+            "&media=none&",
+        ] {
+            assert!(no_media(Some(q)), "{q}");
+        }
+        for q in [
+            "",
+            "media",
+            "media=",
+            "media=None",
+            "media=none1",
+            "media=all",
+            "xmedia=none",
+            "a=media=none",
+            "media=%6eone",
+            "media=none;b=1",
+        ] {
+            assert!(!no_media(Some(q)), "{q}");
+        }
+        assert!(!no_media(None));
     }
 
     #[test]

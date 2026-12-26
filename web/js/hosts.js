@@ -1,10 +1,12 @@
-// Saved PCs: address, name and device token for each host this app can connect to.
+// Saved PCs: address, name and device token for each host this app can connect to, and once
+// connected the id the host gives itself (`hostId`), by which it is known at any address.
 import { pageStorage } from './settings.js';
 
 export const LOCAL = 'local';
 const KEY = 'ws-hosts';
 const LAST_KEY = 'ws-host-last';
 const LOCAL_NAME_KEY = 'ws-host-local-name';
+const LOCAL_ID_KEY = 'ws-host-local-id';
 export const DEFAULT_PORT = 8443;
 
 function read(storage, key, fallback) {
@@ -49,6 +51,19 @@ export function setLocalName(name, storage = pageStorage()) {
   write(storage, LOCAL_NAME_KEY, name);
 }
 
+// The host_id of a welcome (docs/dev/signaling.md).
+const isHostId = (v) => typeof v === 'string' && /^[0-9a-f]{32}$/.test(v);
+
+// The page's own PC's id.
+export function localHostId(storage = pageStorage()) {
+  const id = read(storage, LOCAL_ID_KEY, null);
+  return isHostId(id) ? id : null;
+}
+
+export function setLocalHostId(hostId, storage = pageStorage()) {
+  if (isHostId(hostId) && hostId !== localHostId(storage)) write(storage, LOCAL_ID_KEY, hostId);
+}
+
 // Address or pairing link -> { origin, link }; null when it is not one.
 export function parseTarget(text) {
   const raw = String(text ?? '').trim();
@@ -81,10 +96,11 @@ function newId() {
   return [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
 }
 
-// Adds or replaces the entry for `origin`; returns [list, entry].
+// Adds or replaces the entry for `origin`, keeping what else is known of it; returns [list, entry].
 export function upsertHost(list, { origin, token, name }, now = Date.now()) {
   const existing = list.find((h) => h.origin === origin);
   const entry = {
+    ...existing,
     id: existing?.id ?? newId(),
     origin,
     token: token ?? existing?.token ?? null,
@@ -101,6 +117,12 @@ export function removeHost(list, id) {
 export function renameHost(list, id, name) {
   if (!name) return list;
   return list.map((h) => (h.id === id ? { ...h, name } : h));
+}
+
+// The same list when there is nothing to change.
+export function setHostId(list, id, hostId) {
+  if (!isHostId(hostId) || !list.some((h) => h.id === id && h.hostId !== hostId)) return list;
+  return list.map((h) => (h.id === id ? { ...h, hostId } : h));
 }
 
 export function forgetToken(list, id) {

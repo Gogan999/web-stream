@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -495,9 +495,242 @@ pub fn lan_ips() -> Vec<IpAddr> {
     ips
 }
 
+/// Those of [`lan_ips`] on adapters with a default gateway: where other devices can be. It leaves
+/// out the host-only adapters of virtual machines, containers and most VPNs, whose addresses no
+/// phone can reach and which can change with every restart of the PC.
+pub fn routed_lan_ips() -> Vec<IpAddr> {
+    routed(lan_ips(), &adapters())
+}
+
+/// An adapter's IPv4 addresses and default gateways.
+#[derive(Debug, Default)]
+struct Adapter {
+    ips: Vec<Ipv4Addr>,
+    gateways: Vec<Ipv4Addr>,
+}
+
+/// The addresses in `ips` that an adapter with a gateway has. 0.0.0.0, which full-tunnel VPNs show
+/// as theirs, is none.
+fn routed(ips: Vec<IpAddr>, adapters: &[Adapter]) -> Vec<IpAddr> {
+    let routed: Vec<IpAddr> = adapters
+        .iter()
+        .filter(|a| a.gateways.iter().any(|g| !g.is_unspecified()))
+        .flat_map(|a| a.ips.iter().copied().map(IpAddr::V4))
+        .collect();
+    ips.into_iter().filter(|ip| routed.contains(ip)).collect()
+}
+
+#[cfg(windows)]
+fn adapters() -> Vec<Adapter> {
+    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, WIN32_ERROR};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN, SOCKET_ADDRESS};
+
+    /// # Safety
+    /// `addr` must be one Windows filled in, with what it points to still there.
+    unsafe fn ipv4(addr: &SOCKET_ADDRESS) -> Option<Ipv4Addr> {
+        if addr.lpSockaddr.is_null() || (addr.iSockaddrLength as usize) < size_of::<SOCKADDR_IN>() {
+            return None;
+        }
+        // SAFETY: not null and long enough, as just checked, and valid as the caller promises.
+        let addr = unsafe { addr.lpSockaddr.cast::<SOCKADDR_IN>().read_unaligned() };
+        // SAFETY: every bit pattern is a u32.
+        let ip = unsafe { addr.sin_addr.S_un.S_addr };
+        (addr.sin_family == AF_INET).then(|| Ipv4Addr::from(ip.to_ne_bytes()))
+    }
+
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS
+        | GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size = 16 * 1024;
+    // The size asked for can be too small again when an adapter appears between two calls.
+    for _ in 0..4 {
+        // Of u64 for the alignment of the structures in it.
+        let mut buffer = vec![0u64; (size as usize).div_ceil(size_of::<u64>())];
+        let first = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        // SAFETY: `first` points to at least `size` writable bytes, and `size` outlives the call.
+        let result =
+            unsafe { GetAdaptersAddresses(AF_INET.0.into(), flags, None, Some(first), &mut size) };
+        match WIN32_ERROR(result) {
+            WIN32_ERROR(0) => {}
+            ERROR_BUFFER_OVERFLOW => continue,
+            ERROR_NO_DATA => return Vec::new(),
+            e => {
+                tracing::warn!(error = e.0, "can't list the network adapters");
+                return Vec::new();
+            }
+        }
+        let mut adapters = Vec::new();
+        let mut next: *const IP_ADAPTER_ADDRESSES_LH = first;
+        // SAFETY: on success Windows left a list in `buffer`, which lives to the end of the loop,
+        // and each `Next` is null or the next entry.
+        while let Some(adapter) = unsafe { next.as_ref() } {
+            next = adapter.Next;
+            let mut found = Adapter::default();
+            let mut unicast = adapter.FirstUnicastAddress.cast_const();
+            // SAFETY: as for the adapters.
+            while let Some(entry) = unsafe { unicast.as_ref() } {
+                unicast = entry.Next;
+                // SAFETY: Windows filled it in, in `buffer`.
+                found.ips.extend(unsafe { ipv4(&entry.Address) });
+            }
+            let mut gateway = adapter.FirstGatewayAddress.cast_const();
+            // SAFETY: as for the adapters.
+            while let Some(entry) = unsafe { gateway.as_ref() } {
+                gateway = entry.Next;
+                // SAFETY: Windows filled it in, in `buffer`.
+                found.gateways.extend(unsafe { ipv4(&entry.Address) });
+            }
+            adapters.push(found);
+        }
+        return adapters;
+    }
+    tracing::warn!("can't list the network adapters: the list keeps growing");
+    Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+fn adapters() -> Vec<Adapter> {
+    let routes = std::fs::read_to_string("/proc/net/route")
+        .inspect_err(|e| tracing::warn!("can't read the routes: {e}"))
+        .unwrap_or_default();
+    let gateways = default_gateways(&routes);
+    local_ip_address::list_afinet_netifas()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(name, ip)| match ip {
+            IpAddr::V4(ip) => Some(Adapter {
+                ips: vec![ip],
+                gateways: gateways
+                    .iter()
+                    .filter(|(of, _)| *of == name)
+                    .map(|(_, gateway)| *gateway)
+                    .collect(),
+            }),
+            IpAddr::V6(_) => None,
+        })
+        .collect()
+}
+
+/// The interface and gateway of each default route in the text of `/proc/net/route`, which has
+/// addresses as the hex of a native-endian number.
+#[cfg(any(target_os = "linux", test))]
+fn default_gateways(routes: &str) -> Vec<(String, Ipv4Addr)> {
+    routes
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (name, to, gateway) = (fields.next()?, fields.next()?, fields.next()?);
+            let gateway = u32::from_str_radix(gateway, 16).ok()?;
+            (to == "00000000").then(|| (name.to_string(), Ipv4Addr::from(gateway.to_ne_bytes())))
+        })
+        .collect()
+}
+
+/// Which adapters have a gateway is not looked up here, so all count as having one.
+#[cfg(not(any(windows, target_os = "linux")))]
+fn adapters() -> Vec<Adapter> {
+    lan_ips()
+        .into_iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V4(ip) => Some(Adapter {
+                ips: vec![ip],
+                gateways: vec![Ipv4Addr::LOCALHOST],
+            }),
+            IpAddr::V6(_) => None,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_adapters_with_a_gateway_are_routed() {
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        let adapter = |ips: &[&str], gateways: &[&str]| Adapter {
+            ips: ips.iter().map(|s| ip(s)).collect(),
+            gateways: gateways.iter().map(|s| ip(s)).collect(),
+        };
+        let adapters = [
+            adapter(&["192.168.50.150", "192.168.50.151"], &["192.168.50.1"]),
+            // Hyper-V, WSL and the like: other devices can't reach them.
+            adapter(&["172.25.208.1"], &[]),
+            adapter(&["192.168.16.1"], &[]),
+            // A VPN that takes all traffic.
+            adapter(&["10.8.0.2"], &["0.0.0.0"]),
+            adapter(&["10.0.0.7"], &["0.0.0.0", "10.0.0.1"]),
+            adapter(&["169.254.83.107"], &["169.254.0.1"]),
+        ];
+        let ips = |list: &[&str]| -> Vec<IpAddr> { list.iter().map(|s| ip(s).into()).collect() };
+        let all = ips(&[
+            "10.0.0.7",
+            "10.8.0.2",
+            "172.25.208.1",
+            "192.168.16.1",
+            "192.168.50.150",
+            "192.168.50.151",
+        ]);
+        assert_eq!(
+            routed(all.clone(), &adapters),
+            ips(&["10.0.0.7", "192.168.50.150", "192.168.50.151"])
+        );
+        assert_eq!(routed(all, &[]), ips(&[]));
+    }
+
+    #[test]
+    fn this_machines_routed_addresses_are_among_its_addresses() {
+        let all = lan_ips();
+        let routed = routed_lan_ips();
+        println!("{routed:?} of {all:?}");
+        assert!(routed.iter().all(|ip| all.contains(ip)));
+
+        // A lookup that finds nothing would pass that. Another one finds the addresses, and on
+        // Windows the route table says whether there is a gateway; both find none without a network.
+        if cfg!(any(windows, target_os = "linux")) {
+            let adapters = adapters();
+            let known = |ip: &IpAddr| adapters.iter().any(|a| a.ips.iter().any(|v4| ip == v4));
+            assert!(all.iter().all(known), "{all:?} not all in {adapters:?}");
+            if cfg!(windows) && local_ip_address::local_ip().is_ok() {
+                let gateway = adapters.iter().any(|a| !a.gateways.is_empty());
+                assert!(gateway, "no gateway in {adapters:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn linux_default_routes_are_read_from_the_route_table() {
+        let hex = |s: &str| {
+            let n = u32::from_ne_bytes(s.parse::<Ipv4Addr>().unwrap().octets());
+            format!("{n:08X}")
+        };
+        let table = format!(
+            "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\n\
+             eth0\t00000000\t{}\t0003\t0\t0\t100\t00000000\n\
+             eth0\t{}\t00000000\t0001\t0\t0\t100\t{}\n\
+             docker0\t{}\t00000000\t0001\t0\t0\t0\t{}\n\
+             wg0\t00000000\t00000000\t0001\t0\t0\t50\t00000000\nshort\n",
+            hex("192.168.1.1"),
+            hex("192.168.1.0"),
+            hex("255.255.255.0"),
+            hex("172.17.0.0"),
+            hex("255.255.0.0"),
+        );
+        assert_eq!(
+            default_gateways(&table),
+            [
+                ("eth0".into(), Ipv4Addr::new(192, 168, 1, 1)),
+                ("wg0".into(), Ipv4Addr::UNSPECIFIED)
+            ]
+        );
+        assert_eq!(default_gateways(""), []);
+    }
 
     fn binding(username: &[u8]) -> Vec<u8> {
         let mut attrs = Vec::new();

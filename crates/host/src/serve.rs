@@ -193,6 +193,9 @@ impl Network {
             },
             None => TlsSource::SelfSigned {
                 hostnames: opts.hostnames.clone(),
+                // Only where a phone can be: virtual and VPN adapters can get another address at
+                // each boot, and every new one means a new certificate.
+                lan_ips: ws_transport::routed_lan_ips(),
             },
         };
         let (mut server, signaling_events) = SignalingServer::new(config)
@@ -359,6 +362,23 @@ const BYE_GRACE: Duration = Duration::from_millis(250);
 /// A handed-off session whose peer connection has been down this long is over.
 const HANDED_OFF_DOWN_LIMIT: Duration = Duration::from_secs(20);
 
+/// What media is told of a new signaling session, `last` being the one before.
+fn next_peer(last: &media::Peer, device: String, no_media: bool) -> media::Peer {
+    media::Peer {
+        count: last.count + 1,
+        device,
+        live: true,
+        no_media,
+    }
+}
+
+/// Whether the bandwidth estimate of `last`'s connection says something about `next`'s. Not for
+/// another device, nor after a change of [`media::Peer::no_media`]: without picture and sound the
+/// estimate is held down (`Media::set_ceiling`), whatever the link carries.
+fn same_link(last: &media::Peer, next: &media::Peer) -> bool {
+    last.device == next.device && last.no_media == next.no_media
+}
+
 /// Signaling for one browser at a time: offer on connect, apply the answer, pass candidates
 /// through, re-offer on restart.
 async fn run_signaling(
@@ -388,18 +408,14 @@ async fn run_signaling(
                 if current.is_some() && handed_off {
                     say_bye(&transport, ByeReason::Replaced).await;
                 }
-                let device = s.device_id.clone();
-                if peers.borrow().device != device {
+                let next = next_peer(&peers.borrow(), s.device_id.clone(), s.no_media);
+                if !same_link(&peers.borrow(), &next) {
                     transport.forget_estimate();
                 }
                 current = Some(s);
                 handed_off = false;
                 codecs.send_replace(None);
-                peers.send_modify(|p| {
-                    p.count += 1;
-                    p.device = device;
-                    p.live = true;
-                });
+                peers.send_replace(next);
                 let ip = *public_ip.borrow();
                 if !send_offer(&transport, current.as_ref(), ip).await {
                     current = None;
@@ -607,6 +623,28 @@ mod tests {
         assert!(format!("{e:#}").contains("as administrator once"));
         let other = ws_signaling::Error::Tls("bad".into());
         assert!(!format!("{:#}", data_dir_error(other, dir)).contains("administrator"));
+    }
+
+    #[test]
+    fn a_new_session_starts_from_the_last_estimate_only_on_the_same_device_in_the_same_mode() {
+        let screen = next_peer(&media::Peer::default(), "phone".into(), false);
+        let pad = next_peer(&screen, "phone".into(), true);
+        assert_eq!(
+            pad,
+            media::Peer {
+                count: 2,
+                device: "phone".into(),
+                live: true,
+                no_media: true
+            }
+        );
+        assert!(!same_link(&screen, &pad));
+        let again = next_peer(&pad, "phone".into(), true);
+        assert!(same_link(&pad, &again));
+        let back = next_peer(&again, "phone".into(), false);
+        assert!(!back.no_media && !same_link(&again, &back));
+        let other = next_peer(&back, "tablet".into(), false);
+        assert!(!same_link(&back, &other));
     }
 
     #[test]

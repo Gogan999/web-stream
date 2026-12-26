@@ -89,7 +89,7 @@ ws.onmessage = async (e) => {
       write({ ev: 'client-connected' });
       if (handedOff && window.__control?.readyState === 'open') window.__control.send(JSON.stringify({ type: 'bye', reason: 'replaced' }));
       handedOff = false;
-      send({ type: 'welcome', ice_servers: [] });
+      send({ type: 'welcome', ice_servers: [], host_id: msg.hostId });
       await offer();
       break;
     case 'restart':

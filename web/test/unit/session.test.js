@@ -126,6 +126,20 @@ test('answers the offer: ICE servers used, stereo asked for, video unbuffered, a
   assert.match(s.socket.sent[0].sdp, STEREO);
 });
 
+test('a welcome says who the host is and what it can do; one without that is as good', async (t) => {
+  const s = startSession(t);
+  const heard = [];
+  s.session.addEventListener('welcome', (e) => heard.push(e.detail));
+  s.socket.accept();
+  const hostId = '0123456789abcdef0123456789abcdef';
+  s.socket.receive({ type: 'welcome', ice_servers: [], host_id: hostId, features: ['some-feature'] });
+  s.socket.receive({ type: 'welcome', ice_servers: [], features: 'some-feature' });
+  assert.deepEqual(heard, [{ hostId, features: ['some-feature'] }, { hostId: null, features: [] }]);
+  await s.offer('video');
+  assert.deepEqual(heard.at(-1), { hostId: null, features: [] });
+  assert.equal(s.socket.sent.at(-1).type, 'answer');
+});
+
 test('ICE candidates are passed to the host, the end of them is not', async (t) => {
   const s = startSession(t);
   await s.offer('video');

@@ -10,6 +10,14 @@ pub enum HostSignal {
     /// usually empty.
     Welcome {
         ice_servers: Vec<IceServer>,
+        /// Which PC this is, whatever its address or name: 32 lowercase hex digits. Left out by a
+        /// host that has no CA of its own, and by versions before this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        /// What this host can do that a browser has to know before media starts, so it can tell an
+        /// older host in time. Empty is left out.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
     },
     /// Sent right after `welcome` and after every `restart`.
     Offer {
@@ -139,11 +147,21 @@ mod tests {
     fn host_signals_match_doc() {
         let welcome = HostSignal::Welcome {
             ice_servers: vec![],
+            host_id: None,
+            features: vec![],
         };
-        assert_eq!(
-            serde_json::to_string(&welcome).unwrap(),
-            r#"{"type":"welcome","ice_servers":[]}"#
-        );
+        // Also what hosts before `host_id` and `features` send.
+        let json = r#"{"type":"welcome","ice_servers":[]}"#;
+        assert_eq!(serde_json::to_string(&welcome).unwrap(), json);
+        assert_eq!(serde_json::from_str::<HostSignal>(json).unwrap(), welcome);
+        let welcome = HostSignal::Welcome {
+            ice_servers: vec![],
+            host_id: Some("0123456789abcdef0123456789abcdef".into()),
+            features: vec!["some-feature".into()],
+        };
+        let json = r#"{"type":"welcome","ice_servers":[],"host_id":"0123456789abcdef0123456789abcdef","features":["some-feature"]}"#;
+        assert_eq!(serde_json::to_string(&welcome).unwrap(), json);
+        assert_eq!(serde_json::from_str::<HostSignal>(json).unwrap(), welcome);
         let bye = HostSignal::Bye {
             reason: ByeReason::HostShutdown,
         };

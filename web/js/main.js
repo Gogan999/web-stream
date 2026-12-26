@@ -396,6 +396,7 @@ async function connect(next = target) {
     if (aloud) route = '';
     say(text, { aloud });
   });
+  session.addEventListener('welcome', (e) => rememberHostId(next.id, e.detail.hostId));
   session.addEventListener('muted', () => { soundBlocked = true; });
   session.addEventListener('control', (e) => onControl(e.detail));
   session.addEventListener('file-chunk', (e) => files.onChunk(e.detail));
@@ -2103,6 +2104,16 @@ function rememberName(t, name) {
   else storePcs(hosts.renameHost(savedPcs, t.id, name));
   t.name = name;
   renderPcs();
+}
+
+// By the PC's place in the list: it may have been forgotten or renamed since.
+function rememberHostId(id, hostId) {
+  if (id === hosts.LOCAL) {
+    hosts.setLocalHostId(hostId);
+    return;
+  }
+  const list = hosts.setHostId(savedPcs, id, hostId);
+  if (list !== savedPcs) storePcs(list);
 }
 
 function renderPcs() {

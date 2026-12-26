@@ -66,6 +66,9 @@ pub struct ServeOptions {
     /// More UDP media ports (`--extra-udp-port`).
     pub extra_udp_ports: Vec<u16>,
     pub ips: Vec<IpAddr>,
+    /// Where the web page and signaling listen: every address. Not an option of the command line,
+    /// as a host that other devices can't reach is of no use; only the test host changes it.
+    pub bind_ip: IpAddr,
     pub public_ips: Vec<IpAddr>,
     pub hostnames: Vec<String>,
     pub cert: Option<(PathBuf, PathBuf)>,
@@ -185,7 +188,7 @@ pub struct MediaOptions {
 
 impl ServeOptions {
     pub fn bind(&self) -> SocketAddr {
-        (IpAddr::from([0, 0, 0, 0]), self.port).into()
+        (self.bind_ip, self.port).into()
     }
 
     pub fn parse(args: &[String]) -> anyhow::Result<Self> {
@@ -371,6 +374,7 @@ impl ServeOptions {
             ice_tcp_port,
             extra_udp_ports,
             ips,
+            bind_ip: IpAddr::from([0, 0, 0, 0]),
             public_ips,
             hostnames,
             cert,
@@ -584,6 +588,19 @@ mod tests {
         assert_eq!(o.extra_udp_ports, vec![443, 3478]);
         assert!(parse(&["--extra-udp-port", "0"]).is_err());
         assert!(parse(&[]).unwrap().extra_udp_ports.is_empty());
+    }
+
+    #[test]
+    fn the_page_is_on_every_address_whatever_the_arguments() {
+        for args in [
+            &[][..],
+            &["--ip", "127.0.0.1"],
+            &["--ip", "192.168.1.20", "--port", "9000"],
+            &["--tunnel", "quick"],
+        ] {
+            let o = parse(args).unwrap();
+            assert_eq!(o.bind(), SocketAddr::from(([0, 0, 0, 0], o.port)));
+        }
     }
 
     #[test]

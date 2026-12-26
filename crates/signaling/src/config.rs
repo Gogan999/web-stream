@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -32,6 +32,7 @@ impl SignalingConfig {
             embedded_web: &[],
             tls: TlsSource::SelfSigned {
                 hostnames: Vec::new(),
+                lan_ips: Vec::new(),
             },
             turn: Vec::new(),
             device_idle_expiry: Duration::from_secs(30 * 24 * 3600),
@@ -43,7 +44,14 @@ impl SignalingConfig {
 #[derive(Debug, Clone)]
 pub enum TlsSource {
     /// Generate a certificate on first run and keep it in `data_dir`.
-    SelfSigned { hostnames: Vec<String> },
+    SelfSigned {
+        hostnames: Vec<String>,
+        /// This machine's addresses now, where other devices can reach it. The private IPv4 ones
+        /// go into the certificate, so a phone that trusts the host CA accepts
+        /// `https://<LAN address>`. One that is not listed yet means a new certificate, so leave
+        /// out those that come and go.
+        lan_ips: Vec<IpAddr>,
+    },
     /// PEM files.
     Files { cert: PathBuf, key: PathBuf },
 }

@@ -15,6 +15,8 @@ const types = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/ja
 
 const devices = new Map(); // cookie token -> device name
 const pairings = new Map();
+// Another PC on every start, as two dev servers stand in for two PCs. The mock host page says it.
+const hostId = crypto.randomBytes(16).toString('hex');
 let host = null;
 let lastCode = null;
 let client = null;
@@ -117,7 +119,7 @@ server.on('upgrade', (req, socket, head) => {
       client?.send(JSON.stringify({ type: 'bye', reason: 'replaced' }));
       client?.close();
       client = ws;
-      toHost({ type: 'dev-client-connected' });
+      toHost({ type: 'dev-client-connected', hostId });
     }
     ws.on('message', (data) => {
       (isHost ? client : host)?.send(data.toString());

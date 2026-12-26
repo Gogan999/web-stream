@@ -43,7 +43,9 @@ jobs:
         run: cargo clippy -p ws-capture -p ws-host --all-targets --features ws-capture/synthetic,ws-host/synthetic
       - name: test (synthetic source)
         if: matrix.os == 'ubuntu-24.04'
-        run: cargo test -p ws-capture --features synthetic
+        run: |
+          cargo test -p ws-capture --features synthetic
+          cargo test -p ws-host --features synthetic --lib
       - name: test
         run: cargo test --workspace
       - uses: actions/setup-node@v4

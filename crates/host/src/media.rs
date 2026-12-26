@@ -62,11 +62,23 @@
 //!
 //! **Measurement switch:** `WS_G50_PARK=old` (read once) keeps parked video encoding, as before.
 //! The capture's `encode_pause` diag lines show each pause and resume.
+//!
+//! # Sessions without picture and sound
+//!
+//! A phone used as a trackpad asks for neither ([`Peer::no_media`]), to save its data and the PC's
+//! work, and so that it also works on a PC that can't encode. The wish comes with signaling, as
+//! capture opens before the first `control` message could say so. Such a session opens no capture,
+//! encoder or game audio, nor waits for the encoder probe; the monitors are still woken, and input,
+//! cursor, clipboard and files work as always. Whatever starts picture or sound on a connection goes
+//! through [`Media::start_video`] and [`Media::start_audio`], which check it themselves; the second
+//! monitor needs a running picture. [`Media::prewarm`] opens its pipeline without them and has a
+//! check of its own ([`Media::why_no_prewarm`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::block_in_place;
 use ws_audio::{LoopbackConfig, MicConfig, MicReceiver};
@@ -119,6 +131,9 @@ const OPENING_BPS: u64 = 2_000_000;
 /// Room above the video ceiling the bandwidth estimate may probe for, for game audio and data
 /// channels.
 const NON_VIDEO_BPS: u64 = 500_000;
+/// How far the bandwidth estimate may probe in a session without picture and sound: input and
+/// control need next to nothing, and probing costs the phone's data.
+const NO_MEDIA_BPS: u64 = 100_000;
 /// Replies kept while the `control` channel is not open yet.
 const UNSENT_MAX: usize = 16;
 /// A `setVideoConfig` that needs a new pipeline waits until the last one is at least this old.
@@ -149,14 +164,21 @@ pub type AcceptedCodecs = watch::Receiver<Option<Vec<VideoCodec>>>;
 /// How many peer connections signaling has set up, and for which paired device.
 pub type PeerCount = watch::Receiver<Peer>;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Also what the network process tells the media process, which can be of another build while the host
+/// is updated (see `split.rs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Peer {
     pub count: u64,
     /// The paired device the current one is for.
     pub device: String,
     /// Whether its signaling session is still current. Once it ends, a pipeline opened ahead of
-    /// its connection is dropped (see the module docs).
+    /// its connection is dropped (see the module docs). Absent from a build that predates it.
+    #[serde(default)]
     pub live: bool,
+    /// The browser wants no picture and no sound (see the module docs). Absent from a build that
+    /// predates it, which only has ordinary sessions.
+    #[serde(default)]
+    pub no_media: bool,
 }
 
 /// What signaling tells media about the current peer connection.
@@ -214,67 +236,16 @@ pub async fn run(
     host_events: mpsc::UnboundedSender<Event>,
     mut shutdown: oneshot::Receiver<()>,
 ) {
-    let (control_tx, mut control_rx) = mpsc::channel(CONTROL_QUEUE);
-    let (stopped_tx, mut stopped_rx) = mpsc::channel(4);
-    let (later_tx, mut later_rx) = mpsc::channel(8);
-    let (cursor_target, _) = watch::channel(CursorTarget::default());
-    let Signaled { codecs, mut peers } = signaled;
-    let clipboard = open_clipboard(&opts, &control_tx);
+    let Signaled { codecs, peers } = signaled;
+    let mut peers_changed = peers.clone();
+    let (mut media, queues) = Media::new(transport, opts, codecs, peers, host_events);
+    let Queues {
+        control: mut control_rx,
+        stopped: mut stopped_rx,
+        later: mut later_rx,
+    } = queues;
+    media.clipboard = open_clipboard(&media.opts, &media.control_tx);
     platform::watch_display_state();
-    let mut media = Media {
-        transport,
-        config: opts.video.clone(),
-        display: opts.display,
-        second: None,
-        mic_enabled: false,
-        audio: (opts.audio_kbps, opts.audio_frame_ms),
-        audio_redundant: Arc::default(),
-        game_sound: opts.game_audio,
-        sound_rate: SoundRate::new(Instant::now()),
-        opts,
-        control_tx,
-        clipboard,
-        control_open: false,
-        unsent: Vec::new(),
-        stopped_tx,
-        later_tx,
-        cursor_target,
-        display_origin: (0, 0),
-        session: 0,
-        rebuild_pending: false,
-        generation: 0,
-        last_bwe: None,
-        opening: false,
-        keyframe_covered: false,
-        previous_bwe: None,
-        last_restart: None,
-        autoscale: AutoScale::default(),
-        bottleneck: Bottleneck::default(),
-        client_stats: None,
-        codecs,
-        refused_codecs: Vec::new(),
-        decoders: None,
-        live: None,
-        waking: None,
-        last_nudge: None,
-        absent: Absent::default(),
-        parked: None,
-        transfers: None,
-        peer: 0,
-        transfer_device: String::new(),
-        live_device: None,
-        peers: peers.clone(),
-        transitions: 0,
-        sent: Arc::default(),
-        keyframe_requests: Arc::default(),
-        stalls: Stalls::default(),
-        changed_modes: ChangedModes::default(),
-        mode_busy: false,
-        last_mode_change: None,
-        host_events,
-        prewarming: None,
-        prewarms: 0,
-    };
     // Off the runtime, so the first connection finds the probe done.
     ws_capture::warm_encoders();
     media.set_ceiling();
@@ -304,7 +275,7 @@ pub async fn run(
             Some(generation) = stopped_rx.recv() => media.video_stopped(generation),
             Some(later) = later_rx.recv() => media.later(later),
             Some(cmd) = file_commands.recv() => media.file_command(cmd),
-            Ok(()) = peers.changed() => media.sync_peer(),
+            Ok(()) = peers_changed.changed() => media.sync_peer(),
             _ = &mut shutdown => break,
         }
     }
@@ -539,6 +510,11 @@ struct Media {
     /// The device the running media was started for.
     live_device: Option<String>,
     peers: PeerCount,
+    /// [`Peer::no_media`] of the current peer connection.
+    no_media: bool,
+    /// The video of the connection still up was opened for the one about to replace it, before that
+    /// one's browser said which codecs it takes (see [`Media::switch_media`]).
+    opened_early: bool,
     /// Connected and Disconnected events handled, for [`Transport::set_input_sink`].
     transitions: u64,
     /// The pipeline being opened ahead of a connection, if any (see [`Later::Prewarmed`]).
@@ -792,7 +768,90 @@ struct Video {
     config: VideoConfig,
 }
 
+/// The receiving ends of what [`Media`] sends to its own loop ([`run`]).
+struct Queues {
+    control: mpsc::Receiver<HostControl>,
+    stopped: mpsc::Receiver<u64>,
+    later: mpsc::Receiver<Later>,
+}
+
 impl Media {
+    /// Nothing is opened or woken yet, so a test can have one too.
+    fn new(
+        transport: Transport,
+        opts: MediaOptions,
+        codecs: AcceptedCodecs,
+        peers: PeerCount,
+        host_events: mpsc::UnboundedSender<Event>,
+    ) -> (Self, Queues) {
+        let (control_tx, control) = mpsc::channel(CONTROL_QUEUE);
+        let (stopped_tx, stopped) = mpsc::channel(4);
+        let (later_tx, later) = mpsc::channel(8);
+        let (cursor_target, _) = watch::channel(CursorTarget::default());
+        let media = Self {
+            transport,
+            config: opts.video.clone(),
+            display: opts.display,
+            second: None,
+            mic_enabled: false,
+            audio: (opts.audio_kbps, opts.audio_frame_ms),
+            audio_redundant: Arc::default(),
+            game_sound: opts.game_audio,
+            sound_rate: SoundRate::new(Instant::now()),
+            opts,
+            control_tx,
+            clipboard: None,
+            control_open: false,
+            unsent: Vec::new(),
+            stopped_tx,
+            later_tx,
+            cursor_target,
+            display_origin: (0, 0),
+            session: 0,
+            rebuild_pending: false,
+            generation: 0,
+            last_bwe: None,
+            opening: false,
+            keyframe_covered: false,
+            previous_bwe: None,
+            last_restart: None,
+            autoscale: AutoScale::default(),
+            bottleneck: Bottleneck::default(),
+            client_stats: None,
+            codecs,
+            refused_codecs: Vec::new(),
+            decoders: None,
+            live: None,
+            waking: None,
+            last_nudge: None,
+            absent: Absent::default(),
+            parked: None,
+            transfers: None,
+            peer: 0,
+            transfer_device: String::new(),
+            live_device: None,
+            peers,
+            no_media: false,
+            opened_early: false,
+            transitions: 0,
+            sent: Arc::default(),
+            keyframe_requests: Arc::default(),
+            stalls: Stalls::default(),
+            changed_modes: ChangedModes::default(),
+            mode_busy: false,
+            last_mode_change: None,
+            host_events,
+            prewarming: None,
+            prewarms: 0,
+        };
+        let queues = Queues {
+            control,
+            stopped,
+            later,
+        };
+        (media, queues)
+    }
+
     fn event(&mut self, ev: TransportEvent) {
         match ev {
             TransportEvent::Connected => {
@@ -1000,6 +1059,7 @@ impl Media {
         if self.mic_enabled {
             self.start_mic();
         }
+        let early = std::mem::take(&mut self.opened_early);
         let how = if let Some((video, bitrate_kbps, prewarmed)) = parked_video {
             if let Some((gate, info)) = prewarmed {
                 if self.use_prewarmed(video, &info, &gate) {
@@ -1007,6 +1067,12 @@ impl Media {
                 } else {
                     "prewarm_outdated"
                 }
+            } else if early && !prewarm_fits(&video.config, self.wanted_video().as_ref()) {
+                // As for a prewarmed one (`Media::use_prewarmed`): at once, not after
+                // `MIN_RESTART_GAP`.
+                drop_blocking(video);
+                self.first_video();
+                "early_outdated"
             } else {
                 tracing::info!("picking up the running capture");
                 self.attach_video(0, &video.pipeline);
@@ -1055,7 +1121,7 @@ impl Media {
                 "waiting"
             } else {
                 self.first_video();
-                "opened"
+                if self.no_media { "none" } else { "opened" }
             }
         };
         if !old {
@@ -1072,9 +1138,19 @@ impl Media {
     }
 
     /// Game audio: `parked`'s capture set to the current bitrate and frame length, else a new one
-    /// unless game audio is off.
+    /// unless game audio is off. None in a session without sound.
     fn start_audio(&mut self, parked: Option<platform::Loopback>) -> Option<platform::Loopback> {
-        let capture = self.open_audio(parked);
+        let capture = match audio_start(self.no_media, parked.is_some(), self.opts.game_audio) {
+            AudioStart::NoMedia => {
+                drop_blocking(parked);
+                return None;
+            }
+            AudioStart::Reuse => parked.inspect(|capture| {
+                platform::set_audio(capture, self.audio.0 * 1000, self.audio.1);
+            }),
+            AudioStart::Open => self.open_audio(),
+            AudioStart::Off => None,
+        };
         if capture.is_none() && std::mem::take(&mut self.game_sound) {
             // The video, which is running already, need not leave it room.
             self.apply_bitrate(false);
@@ -1082,31 +1158,24 @@ impl Media {
         capture
     }
 
-    fn open_audio(&self, parked: Option<platform::Loopback>) -> Option<platform::Loopback> {
-        if let Some(capture) = parked {
-            platform::set_audio(&capture, self.audio.0 * 1000, self.audio.1);
-            Some(capture)
-        } else if self.opts.game_audio {
-            let (tx, rx) = mpsc::channel(AUDIO_QUEUE);
-            let config = LoopbackConfig {
-                device: self.opts.audio_device.clone(),
-                bitrate: self.audio.0 * 1000,
-                frame_ms: self.audio.1,
-                redundant: self.audio_redundant.clone(),
-            };
-            match block_in_place(|| platform::start_loopback(config, tx)) {
-                Ok(capture) => {
-                    let sent = self.sound_rate.counter();
-                    tokio::spawn(forward_audio(rx, self.transport.clone(), sent));
-                    Some(capture)
-                }
-                Err(e) => {
-                    tracing::warn!("game audio off: {e}");
-                    None
-                }
+    fn open_audio(&self) -> Option<platform::Loopback> {
+        let (tx, rx) = mpsc::channel(AUDIO_QUEUE);
+        let config = LoopbackConfig {
+            device: self.opts.audio_device.clone(),
+            bitrate: self.audio.0 * 1000,
+            frame_ms: self.audio.1,
+            redundant: self.audio_redundant.clone(),
+        };
+        match block_in_place(|| platform::start_loopback(config, tx)) {
+            Ok(capture) => {
+                let sent = self.sound_rate.counter();
+                tokio::spawn(forward_audio(rx, self.transport.clone(), sent));
+                Some(capture)
             }
-        } else {
-            None
+            Err(e) => {
+                tracing::warn!("game audio off: {e}");
+                None
+            }
         }
     }
 
@@ -1118,17 +1187,26 @@ impl Media {
         }
     }
 
+    /// Why [`Media::prewarm`] opens nothing now, if so.
+    fn why_no_prewarm(
+        &self,
+        session_live: bool,
+        displays: Option<wake::DisplayState>,
+    ) -> Option<PrewarmSkip> {
+        prewarm_skip(
+            ws_capture::ttff_old(),
+            self.live.is_some() || self.parked.is_some() || self.prewarming.is_some(),
+            session_live,
+            self.no_media,
+            displays,
+        )
+    }
+
     /// Starts opening the video pipeline for the connection a paired browser's new signaling
     /// session is setting up (see the module docs), unless video is already running or opening,
     /// or the session already ended (`session_live` false).
     fn prewarm(&mut self, session_live: bool) {
-        let skip = prewarm_skip(
-            ws_capture::ttff_old(),
-            self.live.is_some() || self.parked.is_some() || self.prewarming.is_some(),
-            session_live,
-            platform::display_state(),
-        );
-        match skip {
+        match self.why_no_prewarm(session_live, platform::display_state()) {
             None => {}
             // Both are what happens without the lever, so they are not logged.
             Some(PrewarmSkip::Old | PrewarmSkip::Running) => return,
@@ -1576,6 +1654,7 @@ impl Media {
             count,
             device,
             live,
+            no_media,
         } = self.peers.borrow().clone();
         if !live {
             // Nobody is coming for a pipeline opened ahead of this session's connection.
@@ -1598,8 +1677,58 @@ impl Media {
                 t.uploads = uploads;
             }
         }
+        if no_media != self.no_media {
+            self.switch_media(no_media);
+        }
         // A paired browser's signaling session is setting up a peer connection.
         self.prewarm(live);
+    }
+
+    /// The new peer connection has no picture and sound and the last one had, or the other way
+    /// round: brings whatever runs, opens or is parked in line with it.
+    fn switch_media(&mut self, no_media: bool) {
+        self.no_media = no_media;
+        self.set_ceiling();
+        // An estimate from under the other ceiling is not one to start from, neither the last
+        // connection's nor (`Media::stop`) that of the one still up.
+        self.previous_bwe = None;
+        self.last_bwe = None;
+        self.live_device = None;
+        let live = self.live.is_some();
+        if live && !no_media {
+            // First, as in `Media::start`.
+            self.wake_monitors();
+        }
+        let switch = media_switch(no_media, live, self.waking.is_some());
+        self.apply_switch(switch);
+    }
+
+    fn apply_switch(&mut self, switch: MediaSwitch) {
+        // The connection about to replace this one picks them up.
+        self.opened_early = matches!(switch, MediaSwitch::Open | MediaSwitch::OpenAudio);
+        match switch {
+            MediaSwitch::Drop => {
+                self.drop_prewarm("no_media");
+                if let Some(parked) = self.parked.take() {
+                    drop_blocking(parked);
+                }
+                self.stop_second();
+                if let Some(live) = &mut self.live {
+                    self.transport.clear_video_sink(0);
+                    drop_blocking((live.video.take(), live.audio.take()));
+                }
+            }
+            MediaSwitch::Open | MediaSwitch::OpenAudio => {
+                if switch == MediaSwitch::Open {
+                    self.first_video();
+                }
+                let audio = self.start_audio(None);
+                if let Some(live) = &mut self.live {
+                    live.audio = audio;
+                }
+            }
+            MediaSwitch::Nothing => {}
+        }
     }
 
     fn new_uploads(&self) -> UploadSession {
@@ -1652,8 +1781,17 @@ impl Media {
         pick_display(&displays, self.display).cloned()
     }
 
-    /// (Re)starts capture with the current config.
+    /// (Re)starts capture with the current config. In a session without picture it only points input
+    /// at the display that would be captured.
     fn start_video(&mut self) -> anyhow::Result<()> {
+        match video_start(self.no_media, self.live.is_some()) {
+            VideoStart::NoMedia => {
+                self.refresh_input_rect();
+                return Ok(());
+            }
+            VideoStart::NotLive => return Ok(()),
+            VideoStart::Open => {}
+        }
         let Some(live) = &mut self.live else {
             return Ok(());
         };
@@ -1893,11 +2031,11 @@ impl Media {
     }
 
     /// Lets the bandwidth estimate probe up to the browser's bitrate setting, or as far as the codec
-    /// goes, and no further.
+    /// goes, and no further. Without picture and sound there is nothing to probe for.
     fn set_ceiling(&self) {
         let cap = codec_kbps(self.config.bitrate_kbps, self.video_codec());
         self.transport
-            .set_max_bitrate(ceiling_bps(cap, self.second.is_some()));
+            .set_max_bitrate(ceiling_bps(self.no_media, cap, self.second.is_some()));
     }
 
     /// The scale step to encode at: the larger of the bitrate's and the bottleneck's, held to the
@@ -2906,7 +3044,7 @@ impl Media {
     ) -> Option<CodecChoice> {
         let accepted = self.codecs.borrow().clone();
         let browser = self.decoders.as_ref().filter(|b| b.auto);
-        let encoders = if browser.is_some() {
+        let encoders = if self.asks_encoders(browser.is_some()) {
             // Usually the cached result, but it probes (~170 ms: a D3D11 device and an encoder
             // session per GPU) after a failed open dropped that, or while the probe at host start
             // is still running, so it stays off the runtime's worker.
@@ -2934,6 +3072,12 @@ impl Media {
         fallback.filter(|&c| c != refused)
     }
 
+    /// Whether a codec choice, left to the host if `auto`, needs to know what this PC encodes, which
+    /// can mean waiting for the probe. Without a picture nothing is encoded.
+    fn asks_encoders(&self, auto: bool) -> bool {
+        auto && !self.no_media
+    }
+
     /// Takes the browser's decoders; restarts the video when the codec to stream changed. Turning
     /// `auto` off keeps the codec streaming now until the browser sets one.
     fn set_decoders(&mut self, decoders: Vec<DecoderSupport>, auto: bool) {
@@ -2943,7 +3087,7 @@ impl Media {
                 self.config.codec = codec;
             }
         }
-        if auto {
+        if self.asks_encoders(auto) {
             block_in_place(ws_capture::encoders);
         }
         self.decoders = Some(BrowserDecoders { decoders, auto });
@@ -3025,6 +3169,8 @@ enum PrewarmSkip {
     Running,
     /// The signaling session ended before this loop heard of it.
     Ended,
+    /// The browser wants no picture and no sound.
+    NoMedia,
     /// The monitors are off, dimmed or in an unknown state: they are woken on connect, and video
     /// waits for them then (see [`Media::prewarm`]).
     DisplaysOff,
@@ -3036,18 +3182,20 @@ impl PrewarmSkip {
             Self::Old => "old",
             Self::Running => "running",
             Self::Ended => "ended",
+            Self::NoMedia => "no_media",
             Self::DisplaysOff => "displays_off",
         }
     }
 }
 
 /// See [`PrewarmSkip`]; `None` to open video ahead of the connection. `running`: video is live,
-/// parked or opening; `session_live`: the signaling session is still current; `displays`: the
-/// console display state.
+/// parked or opening; `session_live`: the signaling session is still current; `no_media`: it is one
+/// without picture and sound; `displays`: the console display state.
 fn prewarm_skip(
     old: bool,
     running: bool,
     session_live: bool,
+    no_media: bool,
     displays: Option<wake::DisplayState>,
 ) -> Option<PrewarmSkip> {
     if old {
@@ -3056,10 +3204,85 @@ fn prewarm_skip(
         Some(PrewarmSkip::Running)
     } else if !session_live {
         Some(PrewarmSkip::Ended)
+    } else if no_media {
+        Some(PrewarmSkip::NoMedia)
     } else if wake::should_nudge(displays) {
         Some(PrewarmSkip::DisplaysOff)
     } else {
         None
+    }
+}
+
+/// What [`Media::start_video`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoStart {
+    /// The session is one without picture: nothing is captured.
+    NoMedia,
+    /// No connection is up.
+    NotLive,
+    Open,
+}
+
+fn video_start(no_media: bool, live: bool) -> VideoStart {
+    if no_media {
+        VideoStart::NoMedia
+    } else if live {
+        VideoStart::Open
+    } else {
+        VideoStart::NotLive
+    }
+}
+
+/// What [`Media::start_audio`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioStart {
+    /// The session is one without sound: a parked capture is closed too.
+    NoMedia,
+    /// The parked capture goes on.
+    Reuse,
+    Open,
+    /// Game audio is off on this host.
+    Off,
+}
+
+/// See [`AudioStart`]; `parked`: a capture kept from the last connection is there.
+fn audio_start(no_media: bool, parked: bool, game_audio: bool) -> AudioStart {
+    if no_media {
+        AudioStart::NoMedia
+    } else if parked {
+        AudioStart::Reuse
+    } else if game_audio {
+        AudioStart::Open
+    } else {
+        AudioStart::Off
+    }
+}
+
+/// What [`Media::switch_media`] does with the media there is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaSwitch {
+    /// Close it all: what runs, what opens and what is parked.
+    Drop,
+    /// Open picture and sound.
+    Open,
+    /// Only the sound: the monitors are being woken, and the picture starts once they are on
+    /// ([`Media::wake_tick`]).
+    OpenAudio,
+    /// Nobody is connected, so the next connection opens what it needs.
+    Nothing,
+}
+
+/// See [`MediaSwitch`]: `no_media` is what the session is switched to, `live` whether a connection
+/// is up, `waking` whether its monitors are being woken.
+fn media_switch(no_media: bool, live: bool, waking: bool) -> MediaSwitch {
+    if no_media {
+        MediaSwitch::Drop
+    } else if !live {
+        MediaSwitch::Nothing
+    } else if waking {
+        MediaSwitch::OpenAudio
+    } else {
+        MediaSwitch::Open
     }
 }
 
@@ -3307,8 +3530,12 @@ fn target_kbps(bwe_bps: u64, share: f64, max_kbps: u32, sound: Option<u32>) -> u
     (kbps.min(u64::from(max_kbps)) as u32).max(least)
 }
 
-/// How far the bandwidth estimate may probe for a video bitrate of at most `cap_kbps`.
-fn ceiling_bps(cap_kbps: u32, two_streams: bool) -> u64 {
+/// How far the bandwidth estimate may probe for a video bitrate of at most `cap_kbps`, or without
+/// picture and sound.
+fn ceiling_bps(no_media: bool, cap_kbps: u32, two_streams: bool) -> u64 {
+    if no_media {
+        return NO_MEDIA_BPS;
+    }
     let streams = if two_streams { 2.0 } else { 1.0 };
     sound_share::estimate_for(f64::from(cap_kbps) * streams) + NON_VIDEO_BPS
 }
@@ -3667,32 +3894,311 @@ mod tests {
     }
 
     #[test]
+    fn a_session_without_media_opens_none_whatever_else_holds() {
+        for a in [false, true] {
+            assert_eq!(video_start(true, a), VideoStart::NoMedia);
+            for b in [false, true] {
+                assert_eq!(audio_start(true, a, b), AudioStart::NoMedia);
+                assert_eq!(media_switch(true, a, b), MediaSwitch::Drop);
+            }
+            for cap in [0, 500, 30_000, 200_000] {
+                assert_eq!(ceiling_bps(true, cap, a), 100_000);
+            }
+        }
+    }
+
+    #[test]
+    fn an_ordinary_session_opens_picture_and_sound() {
+        assert_eq!(video_start(false, true), VideoStart::Open);
+        assert_eq!(video_start(false, false), VideoStart::NotLive);
+        // Sound kept from the last connection goes on, also when none would be opened now.
+        assert_eq!(audio_start(false, true, true), AudioStart::Reuse);
+        assert_eq!(audio_start(false, true, false), AudioStart::Reuse);
+        assert_eq!(audio_start(false, false, true), AudioStart::Open);
+        assert_eq!(audio_start(false, false, false), AudioStart::Off);
+        // Coming from a session without them, with its connection still up or not.
+        assert_eq!(media_switch(false, true, false), MediaSwitch::Open);
+        assert_eq!(media_switch(false, true, true), MediaSwitch::OpenAudio);
+        for waking in [false, true] {
+            assert_eq!(media_switch(false, false, waking), MediaSwitch::Nothing);
+        }
+    }
+
+    /// A [`Media`] on no network, whose sessions can't open anything on the machine the test runs on
+    /// even if they try: the browser took none of the codecs, and there is no such sound device.
+    /// Each try leaves a trace, an error for the browser or what [`Bench::sound_tried`] sees.
+    struct Bench {
+        media: Media,
+        queues: Queues,
+        peers: watch::Sender<Peer>,
+        remote: ws_transport::Remote,
+        _codecs: watch::Sender<Option<Vec<VideoCodec>>>,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            Self::with_codecs(Some(Vec::new()))
+        }
+
+        fn with_codecs(accepted: Option<Vec<VideoCodec>>) -> Self {
+            let (transport, _, remote) = Transport::remote();
+            let mut opts = crate::options::ServeOptions::parse(&["--no-clipboard".into()])
+                .unwrap()
+                .media;
+            opts.game_audio = true;
+            opts.audio_device = Some("no such device (web-stream test)".into());
+            let (codecs_tx, codecs) = watch::channel(accepted);
+            let (peers_tx, peers) = watch::channel(Peer::default());
+            let (events, _) = mpsc::unbounded_channel();
+            let (media, queues) = Media::new(transport, opts, codecs, peers, events);
+            Self {
+                media,
+                queues,
+                peers: peers_tx,
+                remote,
+                _codecs: codecs_tx,
+            }
+        }
+
+        /// A connection is up. Made here, as [`Media::start`] would wake the monitors.
+        fn connect(&mut self) {
+            let media = &mut self.media;
+            media.live = Some(Live {
+                input: None,
+                _cursor: CursorSession::start(
+                    media.transport.clone(),
+                    media.cursor_target.subscribe(),
+                ),
+                video: None,
+                second: None,
+                audio: None,
+                audio_health: AudioHealth::new(Instant::now()),
+                stream_log: StreamLog::new(Instant::now()),
+                mic: None,
+                bitrate_kbps: 1000,
+            });
+        }
+
+        /// Starts sound as a connection does.
+        fn start_sound(&mut self) {
+            let audio = self.media.start_audio(None);
+            self.media.live.as_mut().unwrap().audio = audio;
+        }
+
+        /// It failed, for want of the device; or it runs, where another test of this process has
+        /// turned the synthetic one on.
+        fn sound_tried(&self) -> bool {
+            let runs = self.media.live.as_ref().is_some_and(|l| l.audio.is_some());
+            runs || !self.media.game_sound
+        }
+
+        /// Signaling sets up a peer connection.
+        fn signal(&mut self, no_media: bool) {
+            self.peers.send_modify(|p| {
+                p.count += 1;
+                p.live = true;
+                p.no_media = no_media;
+            });
+            self.media.sync_peer();
+        }
+
+        /// What the transport was asked for since the last call.
+        async fn asked(&mut self) -> Vec<String> {
+            let mut asked = Vec::new();
+            while let Ok(Some(cmd)) =
+                tokio::time::timeout(Duration::from_millis(50), self.remote.next()).await
+            {
+                asked.push(format!("{cmd:?}"));
+            }
+            asked
+        }
+
+        /// Whether the browser was told of an error since the last call.
+        fn errors(&mut self) -> usize {
+            std::iter::from_fn(|| self.queues.control.try_recv().ok())
+                .filter(|m| matches!(m, HostControl::Error { .. }))
+                .count()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_without_media_tries_neither_picture_nor_sound() {
+        let mut b = Bench::new();
+        b.connect();
+        b.media.no_media = true;
+        assert!(b.media.start_video().is_ok());
+        b.start_sound();
+        assert!(!b.sound_tried());
+        // The third restarts video that stalls.
+        for _ in 0..3 {
+            b.media.control(br#"{"type":"requestKeyframe"}"#);
+        }
+        assert_eq!(b.errors(), 0);
+        assert_eq!(b.asked().await, [""; 0]);
+
+        // The same in an ordinary session is tried, or the above would say nothing.
+        b.media.no_media = false;
+        assert!(b.media.start_video().is_err());
+        b.start_sound();
+        assert!(b.sound_tried());
+        for _ in 0..3 {
+            b.media.control(br#"{"type":"requestKeyframe"}"#);
+        }
+        assert_eq!(b.errors(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_that_wants_no_media_ends_it_and_the_next_one_gets_it_back() {
+        let mut b = Bench::new();
+        b.connect();
+        b.media.previous_bwe = Some((9_000_000, Instant::now()));
+        b.media.last_bwe = Some(9_000_000);
+        b.media.live_device = Some(String::new());
+        b.media.prewarming = Some(1);
+        b.signal(true);
+        assert!(b.media.no_media);
+        assert_eq!(b.media.prewarming, None);
+        assert_eq!((b.media.previous_bwe, b.media.last_bwe), (None, None));
+        // Else an estimate that still comes on the old connection would be kept when it ends.
+        assert_eq!(b.media.live_device, None);
+        assert_eq!(
+            b.asked().await,
+            ["MaxBitrate(100000)", "VideoSink(0, false)"]
+        );
+        // A restart keeps the session as it is.
+        b.signal(true);
+        assert_eq!(b.asked().await, [""; 0]);
+
+        b.media.live = None;
+        b.media.last_bwe = Some(90_000);
+        b.signal(false);
+        assert!(!b.media.no_media);
+        assert_eq!(b.media.last_bwe, None);
+        let asked = b.asked().await;
+        let usual = ceiling_bps(
+            false,
+            codec_kbps(b.media.config.bitrate_kbps, b.media.video_codec()),
+            false,
+        );
+        assert_eq!(asked, [format!("MaxBitrate({usual})")]);
+        assert_eq!(b.errors(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_switch_back_to_media_opens_picture_and_sound_unless_the_monitors_wake() {
+        for (switch, video) in [(MediaSwitch::Open, 1), (MediaSwitch::OpenAudio, 0)] {
+            let mut b = Bench::new();
+            b.connect();
+            b.media.apply_switch(switch);
+            assert_eq!(b.errors(), video, "{switch:?}");
+            assert!(b.sound_tried(), "{switch:?}");
+            assert!(b.media.opened_early, "{switch:?}");
+            b.media.apply_switch(MediaSwitch::Drop);
+            assert!(!b.media.opened_early);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_without_media_opens_nothing_ahead_and_asks_no_encoder() {
+        let mut b = Bench::new();
+        let on = Some(wake::DisplayState::On);
+        assert_eq!(b.media.why_no_prewarm(true, on), None);
+        assert!(b.media.asks_encoders(true));
+        b.media.no_media = true;
+        assert_eq!(b.media.why_no_prewarm(true, on), Some(PrewarmSkip::NoMedia));
+        assert!(!b.media.asks_encoders(true));
+    }
+
+    /// Real pipelines, on fake displays. On Windows there is no fake sound device, so there this says
+    /// nothing about sound.
+    #[cfg(feature = "synthetic")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_without_media_closes_what_runs_and_what_is_parked() {
+        ws_capture::synthetic::enable(2);
+        #[cfg(not(windows))]
+        crate::use_synthetic_audio();
+        for parked in [false, true] {
+            let mut b = Bench::with_codecs(None);
+            b.media.config.codec = VideoCodec::H264;
+            b.media.second = Some(DisplayId(1));
+            b.connect();
+            b.media.start_video().unwrap();
+            b.start_sound();
+            let live = b.media.live.as_ref().unwrap();
+            assert!(live.video.is_some() && live.second.is_some());
+            assert_eq!(live.audio.is_some(), cfg!(not(windows)));
+            if parked {
+                b.media.stop();
+                assert!(b.media.parked.is_some());
+            }
+
+            b.signal(true);
+            assert!(b.media.parked.is_none());
+            assert_eq!(b.media.live.is_none(), parked);
+            if let Some(live) = &b.media.live {
+                assert!(live.video.is_none(), "video runs on");
+                assert!(live.second.is_none(), "the second monitor's video runs on");
+                assert!(live.audio.is_none(), "sound runs on");
+            }
+        }
+    }
+
+    /// Mouse positions are relative to the display the browser would see.
+    #[cfg(feature = "synthetic")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_without_media_still_points_input_at_the_chosen_display() {
+        ws_capture::synthetic::enable(2);
+        let second = ws_capture::list_displays().unwrap()[1].clone();
+        assert_ne!((second.x, second.y), (0, 0));
+        let mut b = Bench::new();
+        b.connect();
+        b.media.no_media = true;
+        b.media.display = Some(second.id);
+        b.media.start_video().unwrap();
+        assert_eq!(b.media.display_origin, (second.x, second.y));
+    }
+
+    #[test]
     fn video_opens_ahead_of_the_connection_only_in_the_new_arm() {
         use wake::DisplayState::{Dimmed, Off, On};
-        assert_eq!(prewarm_skip(false, false, true, Some(On)), None);
+        assert_eq!(prewarm_skip(false, false, true, false, Some(On)), None);
         // Already live, parked or opening.
         assert_eq!(
-            prewarm_skip(false, true, true, Some(On)),
+            prewarm_skip(false, true, true, false, Some(On)),
             Some(PrewarmSkip::Running)
         );
         // WS_G50_TTFF=old waits for the connection, as before.
         assert_eq!(
-            prewarm_skip(true, false, true, Some(On)),
+            prewarm_skip(true, false, true, false, Some(On)),
             Some(PrewarmSkip::Old)
         );
         assert_eq!(
-            prewarm_skip(true, true, false, None),
+            prewarm_skip(true, true, false, false, None),
             Some(PrewarmSkip::Old)
         );
         // The session ended before its connection came up.
         assert_eq!(
-            prewarm_skip(false, false, false, Some(On)),
+            prewarm_skip(false, false, false, false, Some(On)),
             Some(PrewarmSkip::Ended)
+        );
+        // No picture was asked for, whatever else holds.
+        for old in [false, true] {
+            for running in [false, true] {
+                for live in [false, true] {
+                    for state in [Some(On), Some(Off), None] {
+                        assert!(prewarm_skip(old, running, live, true, state).is_some());
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            prewarm_skip(false, false, true, true, Some(On)),
+            Some(PrewarmSkip::NoMedia)
         );
         // Monitors that may be asleep are woken on connect, and video waits for them then.
         for state in [Some(Off), Some(Dimmed), None] {
             assert_eq!(
-                prewarm_skip(false, false, true, state),
+                prewarm_skip(false, false, true, false, state),
                 Some(PrewarmSkip::DisplaysOff),
                 "{state:?}"
             );
@@ -3824,12 +4330,12 @@ mod tests {
             assert_eq!(cap, used, "{codec:?}");
             assert_eq!(target_kbps(1_000_000_000, 1.0, cap, Some(510)), used);
             // The estimate can go as far as the target needs, and not much further.
-            let ceiling = ceiling_bps(cap, false);
+            let ceiling = ceiling_bps(false, cap, false);
             let reach = target_kbps(ceiling, 1.0, u32::MAX, None);
             assert!((used..used + 400).contains(&reach), "{codec:?}: {reach}");
             assert_eq!(target_kbps(ceiling, 1.0, cap, Some(510)), used);
         }
-        assert_eq!(ceiling_bps(30_000, true), 80_500_000);
+        assert_eq!(ceiling_bps(false, 30_000, true), 80_500_000);
     }
 
     #[test]

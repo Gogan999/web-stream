@@ -45,12 +45,13 @@ export async function startHost(t, args = [], { bin: exe = bin, ip = '127.0.0.1'
 }
 
 // Google Chrome by default: Playwright's own Chromium has no H.264, which the synthetic source
-// sends. CHROME_PATH picks another binary.
+// sends. CHROME_PATH picks another binary. The test host listens on 127.0.0.1 only, which Windows,
+// unlike Linux, doesn't let Chrome's LAN addresses reach: hence the loopback switch.
 export async function launchBrowser(t) {
   const browser = await chromium.launch({
     ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
     args: ['--no-proxy-server', '--autoplay-policy=no-user-gesture-required', '--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream',
-      '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'],
+      '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', '--allow-loopback-in-peer-connection'],
   });
   t.after(() => browser.close());
   return browser;

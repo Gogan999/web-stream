@@ -42,6 +42,14 @@ is heard) and the A/V offset.
 cd web && WS_HOST_BIN=../target/debug/examples/test-host npm run test:media
 ```
 
+`web/test/media/nomedia.test.js` checks a session without picture and sound (`/ws?media=none`,
+[signaling.md](signaling.md)): the browser receives neither, whatever it asks for meanwhile, the
+host's diagnostic log shows no capture being opened, and an ordinary session before or after it has
+both. On Windows its sound is the PC's real one, captured and played nowhere.
+
+With `--ip 127.0.0.1`, as these tests start it, the test host listens on this PC alone, the web page
+included.
+
 Needs Google Chrome (Playwright's Chromium has no H.264); `CHROME_PATH` picks a binary.
 `MEDIA_REPORT=<file>` writes the figures as JSON. The limits in `web/test/media/*.test.js` are
 loose on purpose: CI encodes in software on 4 cores, so they catch a broken path, not a few

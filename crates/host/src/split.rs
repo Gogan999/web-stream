@@ -106,13 +106,7 @@ enum Down {
         result: Result<bool, SendError>,
     },
     Codecs(Option<Vec<VideoCodec>>),
-    Peer {
-        count: u64,
-        device: String,
-        /// See [`media::Peer::live`]; absent from a build that predates it.
-        #[serde(default)]
-        live: bool,
-    },
+    Peer(media::Peer),
     Started {
         port: u16,
         ips: Vec<IpAddr>,
@@ -656,7 +650,7 @@ pub async fn serve_network_with(
             }
             Ok(()) = peers.changed() => {
                 let peer = peers.borrow_and_update().clone();
-                send(&Down::Peer { count: peer.count, device: peer.device, live: peer.live });
+                send(&Down::Peer(peer));
             }
             Some(notice) = notices.recv() => send(&Down::Notice(notice)),
         }
@@ -912,8 +906,8 @@ where
                     Down::Codecs(accepted) => {
                         codecs_tx.send_replace(accepted);
                     }
-                    Down::Peer { count, device, live } => {
-                        peers_tx.send_replace(media::Peer { count, device, live });
+                    Down::Peer(peer) => {
+                        peers_tx.send_replace(peer);
                     }
                     Down::Started { port, ips, fingerprint, self_signed, web_root, data_dir } => {
                         let _ = events.send(Event::Started {
@@ -1065,6 +1059,50 @@ mod tests {
         };
         assert_eq!(link, "secret");
         assert_eq!(remaining_secs, None);
+    }
+
+    #[test]
+    fn a_session_from_an_older_service_has_picture_and_sound() {
+        let peer = |json: &str| match serde_json::from_str(json).unwrap() {
+            Down::Peer(peer) => peer,
+            _ => panic!("not Peer"),
+        };
+        let old = peer(r#"{"Peer":{"count":3,"device":"ab"}}"#);
+        assert!(!old.live && !old.no_media);
+        let old = peer(r#"{"Peer":{"count":3,"device":"ab","live":true}}"#);
+        assert!(old.live && !old.no_media);
+        assert_eq!(
+            serde_json::to_string(&Down::Peer(trackpad())).unwrap(),
+            r#"{"Peer":{"count":3,"device":"ab","live":true,"no_media":true}}"#
+        );
+    }
+
+    fn trackpad() -> media::Peer {
+        media::Peer {
+            count: 3,
+            device: "ab".into(),
+            live: true,
+            no_media: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn media_hears_of_a_session_without_picture_and_sound() {
+        let (mut network, link) = tokio::io::duplex(1 << 10);
+        let (_commands, commands_rx) = mpsc::channel(1);
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        let (heard_tx, heard) = oneshot::channel();
+        let bridge = tokio::spawn(bridge_media(link, commands_rx, events, |m| async move {
+            let mut peers = m.signaled.peers;
+            peers.changed().await.unwrap();
+            let _ = heard_tx.send(peers.borrow().clone());
+        }));
+        let f = frame(&Down::Peer(trackpad()), []);
+        network.write_all(&wire(&f)).await.unwrap();
+        assert_eq!(heard.await.unwrap(), trackpad());
+        drop(network);
+        // It ends as when the network process is gone.
+        assert!(bridge.await.unwrap().is_err());
     }
 
     #[test]

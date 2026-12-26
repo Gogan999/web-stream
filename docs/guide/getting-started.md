@@ -88,9 +88,10 @@ under the QR code, open **install this PC's certificate** on the phone:
 - **Android:** download it, then **Settings > Security > Encryption &
   credentials > Install a certificate > CA certificate**.
 
-This also ends the "connection isn't private" warning for that PC, and it
-keeps working when the PC's address changes. A PC reached through a
-[Cloudflare Tunnel](cloudflare-tunnel.md) needs no certificate.
+This also ends the "connection isn't private" warning for that PC. It works
+for the PC's addresses on your home network. When the PC gets a new address
+there, restart web-stream on it; the phone needs nothing new. A PC reached
+through a [Cloudflare Tunnel](cloudflare-tunnel.md) needs no certificate.
 
 **Using it away from home too?** If you were sent a Cloudflare Tunnel token,
 open the **Network** tab, set **Tunnel** to **Named (token)**, paste it in
@@ -123,7 +124,9 @@ described above (once), and ask whoever runs the PC to press **Pair a
 device** and show you the QR code or the 6-digit code. After that, open the
 same link or the home-screen icon any time. If the warning ever comes back
 for a browser that was already paired, don't click past it unless the host
-owner says the PC's certificate changed.
+owner says the PC's certificate changed. That happens once with the update
+that added the PC's network addresses to the certificate, and when
+web-stream starts with an address it did not have before.
 
 ## Next steps
 

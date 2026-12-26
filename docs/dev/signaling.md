@@ -77,9 +77,34 @@ token instead of the cookie:
 
 A self-signed host makes its own CA once (`tls-ca-cert.pem`, kept for ten
 years) and issues the server certificate from it (`tls-cert.pem`, with
-`serverAuth`, reissued when the host's addresses change). Installing the CA
-from `/ca.crt` on a phone ends the browser warning for good, including after
-an address change, and lets a page on one PC reach the others.
+`serverAuth`). Installing the CA from `/ca.crt` on a phone ends the browser
+warning for good, including after an address change, and lets a page on one
+PC reach the others.
+
+The server certificate is valid for `localhost`, `127.0.0.1`, every
+`--hostname`, and the PC's private IPv4 addresses (10/8, 172.16/12,
+192.168/16; at most 16) on network adapters with a default gateway. Others,
+such as those of Hyper-V, WSL, Docker and most VPNs, are left out: no phone
+can reach them, and they can get another address at any boot, which would
+mean another certificate. A LAN without a gateway needs `--hostname`. The
+certificate lives 821 days in total, because Apple devices refuse one that
+lives longer than 825, also from a CA the user installed.
+At start the host issues a new one, from the same CA, when
+
+- the PC has such an address, or a `--hostname`, that it doesn't list,
+- it has less than 30 days left, or it lives longer than 825 days (earlier
+  versions issued 826), or
+- the CA is new.
+
+An address the PC no longer has is no reason, and stays listed as long as
+there is room: a browser that accepted the certificate by hand warns again
+after every new one. The addresses are read once, at start; after the PC
+gets a new one, restart the host.
+
+Anyone who can open the HTTPS port can read these names, which includes the
+whole internet when the port is forwarded. So public addresses are left
+out, as is the computer name (`<computer name>.local`). For any other
+address, such as Tailscale's, use `--hostname`.
 
 Opening pairing also makes a pairing link: 32 random bytes the host UI
 shows as a QR code of `https://<host>:<port>/#pair=<link>`. The fragment
@@ -117,11 +142,38 @@ the source of truth if this page and the code ever disagree.
 Host to browser:
 
 ```jsonc
-{"type":"welcome","ice_servers":[]}          // RTCConfiguration.iceServers; usually empty
+{"type":"welcome","ice_servers":[],          // RTCConfiguration.iceServers; usually empty
+ "host_id":"<32 lowercase hex>",             // optional, as is "features"; see below
+ "features":["no-media"]}
 {"type":"offer","sdp":"v=0…"}                 // sent right after welcome, and after a restart
 {"type":"error","code":"bad_answer","message":"…"}
 {"type":"bye","reason":"replaced"}            // or "host_shutdown", "revoked"
 ```
+
+`welcome` says who the host is and what it can do before any media starts:
+
+- `host_id` names the PC, so the web client recognizes one it has saved even
+  when its address changes. It is the first 16 bytes of the SHA-256 of the
+  host's CA certificate (DER), and so stays the same across restarts and new
+  server certificates. A host started with `--cert` has no CA of its own and
+  leaves it out. It is a name, not a proof: anyone may know it.
+- `features` lists what a page must know before it answers the offer; an
+  empty list is left out. `no-media`: the host knows `/ws?media=none`, below.
+
+Hosts before these fields send neither, and older pages ignore them.
+
+`/ws?media=none` asks for a session without picture and sound, for a phone
+used as a trackpad. Only exactly that value does; without it, or with any
+other, the session is an ordinary one. The host then opens no capture, encoder
+or game audio for the whole session, also after a `restart` or a keyframe
+request, and works even where it finds no encoder. It still wakes the monitors
+and takes input, and cursor, clipboard and file transfer work as always. The
+offer is the same; its media sections stay silent. To get a picture, the
+browser closes its connection and then opens `/ws` again without the query.
+In that order: while the old connection is still up, the host sends the
+picture to it, on the phone's data, and has to open it before it knows which
+codecs the new one takes. An older host ignores the query and sends picture
+and sound, so a page checks for `no-media` before it answers.
 
 Browser to host:
 

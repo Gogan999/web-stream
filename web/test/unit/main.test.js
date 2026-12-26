@@ -4,13 +4,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { makeChunk } from '../../js/files.js';
 import { hidUsage } from '../../js/keymap.js';
-import { DISPLAYS, HOME, openPage } from '../lib/fake-page.js';
+import { DISPLAYS, HOME, HOST_CONFIG, openPage } from '../lib/fake-page.js';
+import { FakePeer } from '../lib/fake-rtc.js';
 
 const page = await openPage({ url: `${HOME}/?diag` });
 
 const config = () => page.last('setVideoConfig')?.config;
 const size = () => `${config().width}x${config().height}@${config().fps}`;
 const settings = () => page.saved('ws-stream-settings');
+// What a screen reader is told, once it is not emptied again.
+const said = [];
+const live = page.$('announce');
+Object.defineProperty(live, 'textContent', { get: () => live.childNodes.join(''), set: (text) => { said.push(text); live.replaceChildren(text); } });
+const heard = () => said.splice(0).filter(Boolean);
+// The message line over the picture; null while it is not there.
+const line = () => (page.$('message-line').hidden ? null : page.text('message-line'));
 const focusedSection = () => page.document.activeElement.dataset.jump;
 
 test('a paired page connects by itself and asks for the stream its settings describe', async () => {
@@ -177,6 +185,183 @@ test('fullscreen takes the settings along and shows their button near the top ed
   await page.click('fullscreen');
   assert.equal(page.text('fullscreen'), 'Fullscreen');
   assert.equal(page.$('bar').contains(page.$('more')), true);
+});
+
+test('the toolbar shows a message for 8 s, then the connection again', async () => {
+  heard();
+  await page.host({ type: 'error', message: 'one' });
+  assert.equal(page.text('status'), 'Host: one');
+  assert.equal(page.$('status').dataset.state, 'connected');
+  assert.equal(page.$('status').dataset.echo, undefined);
+  await page.clock.advance(7999);
+  assert.equal(page.text('status'), 'Host: one');
+  await page.clock.advance(1);
+  assert.equal(page.text('status'), 'Connected');
+  assert.equal(page.$('status').dataset.echo, '');
+
+  // A newer one takes over, with a time of its own.
+  await page.host({ type: 'error', message: 'two' });
+  await page.clock.advance(6000);
+  await page.host({ type: 'error', message: 'three' });
+  assert.equal(page.text('status'), 'Host: three');
+  await page.clock.advance(7999);
+  assert.equal(page.text('status'), 'Host: three');
+  await page.clock.advance(1);
+  assert.equal(page.text('status'), 'Connected');
+
+  // Trouble with the connection does not wait for a message, and "Connected" does.
+  await page.host({ type: 'error', message: 'four' });
+  page.peer.setState('disconnected');
+  assert.equal(page.text('status'), 'Connection interrupted…');
+  await page.host({ type: 'error', message: 'five' });
+  page.peer.setState('connected');
+  await page.settle();
+  assert.equal(page.text('status'), 'Host: five');
+  await page.clock.advance(8000);
+  assert.equal(page.text('status'), 'Connected');
+  await page.host({ type: 'clipboardSet', ok: false });
+  assert.equal(page.text('status'), 'The host could not set its clipboard');
+  assert.equal(page.$('message-line').hidden, true, 'the toolbar has them all');
+  assert.deepEqual(heard(), [], 'nothing on the toolbar is read out');
+});
+
+test('without a toolbar a message is on the line for 5 s, and read out once', async () => {
+  await page.click('fullscreen');
+  heard();
+  await page.host({ type: 'error', message: 'one' });
+  assert.equal(line(), 'Host: one');
+  await page.clock.advance(4999);
+  assert.equal(line(), 'Host: one');
+  await page.clock.advance(1);
+  assert.equal(line(), null);
+  assert.deepEqual(heard(), ['Host: one']);
+  // The same again is news again; twice at once is not.
+  await page.host({ type: 'error', message: 'one' });
+  await page.host({ type: 'error', message: 'one' });
+  assert.deepEqual(heard(), ['Host: one']);
+  await page.clock.advance(3000);
+  await page.host({ type: 'error', message: 'two' });
+  assert.equal(line(), 'Host: two');
+  await page.clock.advance(4999);
+  assert.equal(line(), 'Host: two');
+  await page.clock.advance(1);
+  assert.equal(line(), null);
+  assert.deepEqual(heard(), ['Host: two']);
+
+  // A long one has longer, also longer than the toolbar gives it.
+  const long = 'x'.repeat(300);
+  await page.host({ type: 'error', message: long });
+  await page.clock.advance(11_999);
+  assert.equal(line(), `Host: ${long}`);
+  assert.equal(page.text('status'), 'Connected');
+  await page.clock.advance(1);
+  assert.equal(line(), null);
+
+  // It goes over to the toolbar, and back, with the rest of its time.
+  await page.host({ type: 'error', message: 'three' });
+  await page.click('fullscreen');
+  assert.equal(line(), null);
+  assert.equal(page.text('status'), 'Host: three');
+  await page.click('fullscreen');
+  assert.equal(line(), 'Host: three');
+  await page.clock.advance(5000);
+  assert.equal(line(), null);
+  await page.click('fullscreen');
+  assert.equal(page.text('status'), 'Host: three');
+  await page.clock.advance(3000);
+  assert.equal(page.text('status'), 'Connected');
+});
+
+test('without a toolbar the stage says what is said while it is up, and the line the rest of its time', async () => {
+  await page.click('fullscreen');
+  page.peer.setState('disconnected');
+  await page.clock.advance(2000);
+  heard();
+  await page.host({ type: 'error', message: 'busy' });
+  assert.equal(page.$('stage-connect').hidden, false);
+  assert.equal(page.text('stage-raw'), 'Host: busy');
+  assert.equal(line(), null, 'not over the stage\'s own words');
+  assert.deepEqual(heard(), ['Host: busy']);
+  await page.clock.advance(1000);
+  page.peer.setState('connected');
+  await page.settle();
+  assert.equal(line(), 'Host: busy');
+  await page.clock.advance(4000);
+  assert.equal(line(), null);
+
+  // And from one state of the stage to the next.
+  const interrupt = async () => {
+    page.peer.setState('disconnected');
+    await page.clock.advance(2000);
+  };
+  await interrupt();
+  await page.host({ type: 'error', message: 'still' });
+  page.peer.setState('failed');
+  await page.settle();
+  assert.match(page.text('stage-title'), /^Connection lost/);
+  assert.equal(page.text('stage-raw'), 'Host: still');
+  await page.goLive();
+  assert.equal(line(), 'Host: still');
+  await page.clock.advance(5000);
+  await interrupt();
+  assert.equal(page.$('stage-raw').hidden, true, 'its time is over');
+  page.peer.setState('connected');
+  await page.settle();
+  await page.click('fullscreen');
+});
+
+test('without a toolbar the line says that the route is a poor one, once for each connection', async () => {
+  const stats = new Map([
+    ['p', { id: 'p', type: 'candidate-pair', nominated: true, state: 'succeeded', localCandidateId: 'l' }],
+    ['l', { id: 'l', type: 'local-candidate', candidateType: 'relay', relayProtocol: 'tcp', protocol: 'tcp' }],
+  ]);
+  const relayed = async () => {
+    page.peer.stats = stats;
+    page.peer.setState('disconnected');
+    page.peer.setState('connected');
+    await page.settle();
+  };
+  await relayed();
+  assert.equal(page.text('status'), 'Connected (TCP fallback, degraded)');
+  assert.equal(line(), null);
+  await page.click('fullscreen');
+  heard();
+  await relayed();
+  assert.equal(line(), 'Connected (TCP fallback, degraded)');
+  await page.clock.advance(5000);
+  assert.equal(line(), null);
+  await relayed();
+  assert.equal(line(), null, 'not after every short drop');
+  assert.deepEqual(heard(), ['Connected (TCP fallback, degraded)']);
+
+  // With a new connection it is read out in one with "Connected to", whichever comes first.
+  for (const pictureFirst of [false, true]) {
+    await page.click('connect');
+    page.$('video').videoWidth = 0;
+    page.$('video').fire('emptied');
+    await page.click('connect');
+    heard();
+    if (pictureFirst) await page.picture();
+    const { getStats } = FakePeer.prototype;
+    FakePeer.prototype.getStats = async () => stats;
+    await page.accept();
+    if (!pictureFirst) {
+      assert.deepEqual(heard(), [], 'not without the picture');
+      await page.picture();
+    }
+    FakePeer.prototype.getStats = getStats;
+    assert.equal(line(), 'Connected (TCP fallback, degraded)');
+    assert.deepEqual(heard(), ['Connected to pc.local:8443. Connected (TCP fallback, degraded)']);
+    await page.host({ type: 'displays', displays: DISPLAYS, active: 0, second: null });
+    await page.host({ type: 'displayChanged', id: 0, config: HOST_CONFIG, autoCodec: true });
+  }
+  page.peer.stats = new Map();
+  await page.click('fullscreen');
+  page.peer.setState('disconnected');
+  page.peer.setState('connected');
+  await page.settle();
+  await page.clock.advance(8000);
+  assert.equal(page.text('status'), 'Connected');
 });
 
 test('the browser taking the mouse back is explained once; the shortcut needs no words', async () => {
@@ -368,7 +553,9 @@ test('the host is updated only when it allows it and the user agrees', async () 
 });
 
 test('a file the host shares is saved from the Files panel', async () => {
+  heard();
   await page.host({ type: 'fileOffer', id: 5, name: 'notes.txt', size: 3 });
+  assert.deepEqual(heard(), [], 'the toolbar shows it');
   assert.match(page.text('status'), /^Host shared notes\.txt \(3 B\)/);
   await page.clock.advance(16);
   assert.equal(page.text('files-toggle'), 'Files (1)');
@@ -448,6 +635,73 @@ test('auto-tune keeps the best that streams cleanly, for good only when asked', 
   assert.equal(page.$('autotune-keep').hidden, true);
   assert.match(page.text('autotune-note'), /^Finds the best/);
   await page.click('reset-settings');
+});
+
+test('without a toolbar auto-tune shows on the line until it is done, and only its result is read out', async () => {
+  const second = async (loss = 0) => {
+    await page.host({ type: 'videoStats', fps: 60, encodeMs: 2, loss });
+    await page.clock.advance(1000);
+  };
+  await page.clock.advance(8000);
+  await page.click('fullscreen');
+  await page.host({ type: 'error', message: 'old' });
+  heard();
+  await page.click('autotune');
+  assert.match(line(), /^Auto-tune: trying .* Keep a window moving\.$/, 'its first step replaces a message');
+  assert.equal(page.$('message-line').classList.contains('progress'), true);
+  await second();
+  // A message has its time, whatever auto-tune gets to meanwhile; then its progress is back.
+  await page.host({ type: 'error', message: 'new' });
+  heard();
+  assert.equal(line(), 'Host: new');
+  assert.equal(page.$('message-line').classList.contains('progress'), false);
+  const steps = new Set();
+  for (let s = 0; s < 60 && page.text('autotune') === 'Stop auto-tune'; s++) {
+    await second(config().bitrateKbps > 20000 ? 0.1 : 0);
+    if (s < 4) assert.equal(line(), 'Host: new');
+    else steps.add(line());
+  }
+  assert.ok(steps.size > 2, [...steps].join());
+  assert.match(line(), /^Auto-tune: now 20 Mb\/s, sharp/);
+  assert.deepEqual(heard(), [line()], 'the result alone');
+  assert.ok([...steps].slice(0, -1).every((words) => /^Auto-tune: trying /.test(words)), [...steps].join());
+  await page.clock.advance(12_000);
+  assert.equal(line(), null);
+
+  // Neither its progress nor its end goes over to the next connection.
+  await page.click('autotune');
+  assert.match(line(), /^Auto-tune: trying /);
+  await page.click('connect');
+  await page.click('connect');
+  await page.goLive();
+  await page.host({ type: 'capabilities', clipboard: true, sas: true, hostName: 'DEN-PC', version: '1.2.3' });
+  assert.equal(line(), null);
+  await page.clock.advance(3000);
+  assert.equal(page.text('autotune'), 'Auto-tune (test)', 'it has ended');
+  assert.equal(line(), null);
+  assert.equal(page.text('status'), 'Connected');
+  await page.click('fullscreen');
+  await page.click('reset-settings');
+});
+
+test('in the toolbar auto-tune stays until it is done too', async () => {
+  await page.clock.advance(8000);
+  await page.click('autotune');
+  assert.match(page.text('status'), /^Auto-tune: trying /);
+  assert.equal(page.$('status').dataset.state, 'connecting');
+  await page.host({ type: 'error', message: 'x' });
+  for (let s = 0; s < 8; s++) {
+    assert.equal(page.text('status'), 'Host: x');
+    await page.host({ type: 'videoStats', fps: 60, encodeMs: 2, loss: 0 });
+    await page.clock.advance(1000);
+  }
+  assert.match(page.text('status'), /^Auto-tune: trying /);
+  await page.click('autotune');
+  await page.clock.advance(3000);
+  assert.equal(page.text('status'), 'Auto-tune stopped, nothing kept');
+  assert.equal(page.$('status').dataset.state, 'connected');
+  await page.clock.advance(8000);
+  assert.equal(page.text('status'), 'Connected');
 });
 
 test('auto-tune changes nothing when the picture hardly moves, and says so', async () => {
@@ -606,6 +860,21 @@ test('a session the host ended says why, and a page shown again connects again',
   await page.goLive();
   await page.clock.advance(3000);
   assert.equal(page.text('autotune'), 'Auto-tune (test)', 'a tuning run ends with its session');
+});
+
+test('without a toolbar the stage has both a failure\'s own words and what is said after it', async () => {
+  await page.click('fullscreen');
+  await page.host({ type: 'bye', reason: 'replaced' });
+  await page.click('reset-settings');
+  assert.equal(page.text('stage-raw'), 'Disconnected: another browser took over the session\nSettings reset to defaults');
+  await page.click('fullscreen');
+  assert.equal(page.text('stage-raw'), 'Disconnected: another browser took over the session');
+  await page.click('fullscreen');
+  await page.click('connect-big');
+  assert.equal(page.text('status'), 'Connecting to host…');
+  await page.goLive();
+  assert.equal(line(), null, 'the message was about the last connection');
+  await page.click('fullscreen');
 });
 
 test('leaving the page ends the session at once', async () => {

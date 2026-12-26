@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { BUTTON_PX, ENTRIES, LEAST_PX, buttonPlace, buttonRoom, dragPlace, entryLook, helpPlace, listPlace, listSize, placeAt } from '../../js/menu.js';
+import { BUTTON_PX, ENTRIES, LEAST_PX, buttonPlace, buttonRoom, dragPlace, entryLook, helpPlace, linePlace, lineTime, listPlace, listSize, placeAt } from '../../js/menu.js';
 
 const NONE = { top: 0, right: 0, bottom: 0, left: 0 };
 const NOTCH = { top: 0, right: 47, bottom: 21, left: 47 };
@@ -120,6 +120,57 @@ test('the first-time help is beside the button, inside the safe area', () => {
       assert.ok(box.top >= s.safe.top + 8 - 0.01 && box.bottom <= s.height - s.safe.bottom - 8 + 0.01, where);
     }
   }
+});
+
+// Words as long as auto-tune's, 7 px a letter and 19 px a row.
+const heightAt = (px) => 16 + 19 * Math.ceil(700 / Math.max(1, px - 26));
+const lineBox = ({ x, top, maxWidth }) => ({ left: x - maxWidth / 2, right: x + maxWidth / 2, top, bottom: top + heightAt(maxWidth) });
+
+test('the message line is at the top in the middle, inside the safe area', () => {
+  for (const s of SCREENS) {
+    const line = linePlace({ ...s, blocks: [], heightAt });
+    assert.deepEqual([line.x, line.top], [s.width / 2, s.safe.top + 8], s.name);
+    assert.equal(line.maxWidth, Math.min(420, s.width - 16 - 2 * s.safe.left), s.name);
+  }
+});
+
+test('the message line keeps clear of the button, its help, the gesture card and the keys', () => {
+  for (const s of SCREENS) {
+    const { width, height, safe, upright } = s;
+    for (const place of PLACES) {
+      const button = buttonPlace({ ...s, place });
+      const onLeft = button.x < width / 2;
+      const { left, top } = helpPlace({ button, ...s, helpWidth: 184, helpHeight: 60 });
+      const help = { left, right: left + 184, top, bottom: top + 60 };
+      // As in style.css: low on an upright screen, or as high as it needs on the far side from the button.
+      const from = upright ? safe.left + 60 : onLeft ? width - safe.right - 278 : safe.left + 8;
+      const card = { left: from, right: from + 270, top: upright ? height * 2 / 3 : 16, bottom: height - safe.bottom - 8 };
+      const keys = { left: 6, right: width - 6, top: safe.top + 6, bottom: safe.top + 130 };
+      for (const [what, blocks] of Object.entries({ button: [], help: [help], card: [card], keys: [keys] })) {
+        const all = [...blocks, boxOf(button)];
+        const line = linePlace({ ...s, blocks: all, heightAt });
+        const box = lineBox(line);
+        const where = `${s.name}, ${JSON.stringify(place)}, ${what}: ${JSON.stringify([box, all])}`;
+        for (const b of all) assert.equal(overlap(box, b), 0, where);
+        assert.ok(line.maxWidth >= 200, where);
+        assert.ok(box.left >= safe.left && box.right <= width - safe.right, where);
+        assert.ok(box.top >= safe.top + 8 && box.bottom <= height - safe.bottom - 8, where);
+      }
+    }
+  }
+});
+
+test('a message shows 5 s, a longer one for longer, and none over 12 s', () => {
+  const time = (length) => lineTime('x'.repeat(length));
+  assert.deepEqual([0, 20, 80].map(time), [5000, 5000, 5000]);
+  assert.deepEqual([100, 150].map(time), [6000, 9000]);
+  assert.deepEqual([200, 2000].map(time), [12_000, 12_000]);
+});
+
+test('the message line stays on a stage with no room for it', () => {
+  const s = { width: 844, height: 99, safe: NOTCH };
+  const keys = { left: 6, right: 838, top: 6, bottom: 93 };
+  assert.deepEqual(linePlace({ ...s, blocks: [keys], heightAt }), { x: 422, top: 8, maxWidth: 420 });
 });
 
 test('the button covers nothing of a 16:9 picture on phones that leave room beside it', () => {

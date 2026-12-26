@@ -251,6 +251,11 @@ test('where fullscreen is refused the page fills the window itself, with Setting
   assert.equal(page.has('fake-fs'), true);
   assert.equal(page.has('immersive'), true);
   assert.equal(page.text('touch-fullscreen'), 'Exit fullscreen');
+  page.clipboard = null;
+  await pick('touch-paste');
+  assert.equal(page.$('message-line').hidden, false);
+  assert.equal(page.text('message-line'), 'Allow clipboard access to paste');
+  assert.equal(page.text('announce'), 'Allow clipboard access to paste');
   await pick('touch-settings');
   assert.equal(page.has('menu-open'), false);
   assert.equal(page.has('more-open'), true);

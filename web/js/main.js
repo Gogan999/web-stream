@@ -21,7 +21,7 @@ import { ClientReporter } from './telemetry.js';
 import { detectDecoders } from './decoders.js';
 import { stageView, phaseOf, UNSURE } from './connection.js';
 import { GESTURES, SLOP_PX } from './touch.js';
-import { BUTTON_PX, ENTRIES, LEAST_PX, buttonPlace, buttonRoom, dragPlace, entryLook, helpPlace, listPlace, listSize, placeAt } from './menu.js';
+import { BUTTON_PX, ENTRIES, LEAST_PX, buttonPlace, buttonRoom, dragPlace, entryLook, helpPlace, linePlace, lineTime, listPlace, listSize, placeAt } from './menu.js';
 import { loadUi, saveUi } from './uistate.js';
 
 const $ = (id) => document.getElementById(id);
@@ -52,7 +52,7 @@ const ui = {
   addCode: $('add-code'), addConfirm: $('add-confirm'), addCancel: $('add-cancel'), addMsg: $('add-msg'),
   gestureList: $('gesture-list'), gestureHead: $('gesture-head'), gestureCard: $('gesture-card'), gestureTitle: $('gesture-title'), gestureRows: $('gesture-rows'), gestureOk: $('gesture-ok'),
   scrim: $('scrim'), touchSettings: $('touch-settings'), fsSettings: $('fs-settings'), bar: $('bar'), touchEsc: $('touch-esc'),
-  menuButton: $('menu-button'), menuHelp: $('menu-help'), menuSide: $('menu-side'), menu: $('menu'), safeArea: $('safe-area'),
+  menuButton: $('menu-button'), menuHelp: $('menu-help'), menuSide: $('menu-side'), menu: $('menu'), safeArea: $('safe-area'), messageLine: $('message-line'),
   addTrust: $('add-trust'), addTrustHost: $('add-trust-host'), addTrustCa: $('add-trust-ca'), addTrustOpen: $('add-trust-open'),
 };
 
@@ -120,18 +120,84 @@ let tuneWindow = null;
 let micTrack = null;
 let remoteUpdate = false;
 
-// A message of the toolbar's own, which the stage repeats while it is up: a phone cuts it off there,
-// and fullscreen has no toolbar.
+// Whether the toolbar can be seen. Without it, messages show on a line over the picture.
+const toolbarShown = () => !document.body.classList.contains('immersive');
+
+// The connection's state: the toolbar's words when there is nothing newer to say. `echo`: the stage
+// says it too, so a narrow screen drops it from the toolbar (style.css).
+let status = { text: ui.status.textContent, state: ui.status.dataset.state, echo: true };
+// The last message: { text, state, line, bar }, the last two being whether its time on the line and
+// in the toolbar is still running. `state` colours it, null for the connection's own colour.
+let message = null;
+let lineTimer = 0;
+let barTimer = 0;
+const BAR_MS = 8000;
+// What auto-tune is doing, until it is done.
+let progress = '';
+// The last of these words, which the stage repeats while it is up: a phone cuts them off in the
+// toolbar, and the line would lie over the stage's own.
 let notice = '';
-// `echo`: the stage already says this, so a narrow screen drops it from the toolbar (style.css).
+
 // `aside`: not about the PC on the stage, so the stage leaves it out.
 function setStatus(text, state, echo = false, aside = false) {
-  ui.status.textContent = text;
-  ui.status.dataset.state = state;
-  ui.status.toggleAttribute('data-echo', echo);
+  status = { text, state, echo };
+  // "Connected" can wait until a message has been read; trouble can't.
+  if (message && state !== 'connected') message.bar = false;
+  showWords();
   if (echo || aside) return;
   notice = text;
   showStage();
+}
+
+// Tells the user something that is not the connection's state. `aloud`: also to a screen reader,
+// which hears what is on the line.
+function say(text, { state = null, aloud = !toolbarShown() } = {}) {
+  dropMessage();
+  message = { text, state, line: true, bar: true };
+  lineTimer = setTimeout(() => {
+    message.line = false;
+    // The same words said again later are news again.
+    if (!toolbarShown() && ui.announce.textContent === text) ui.announce.textContent = '';
+    showWords();
+  }, lineTime(text));
+  barTimer = setTimeout(() => {
+    message.bar = false;
+    showWords();
+  }, BAR_MS);
+  notice = text;
+  showWords();
+  showStage();
+  if (aloud && ui.announce.textContent !== text) ui.announce.textContent = text;
+}
+function dropMessage() {
+  clearTimeout(lineTimer);
+  clearTimeout(barTimer);
+  message = null;
+}
+
+// Not read out: it changes every few seconds. Only the first step takes the place of a message; the
+// others come by themselves and leave it its time.
+function showProgress(text) {
+  if (!progress) dropMessage();
+  progress = notice = text;
+  showWords();
+  showStage();
+}
+
+// Puts the newest words in the toolbar, and those that are not the connection's state on the line.
+function showWords() {
+  let words = status;
+  if (message?.bar) words = { text: message.text, state: message.state ?? status.state };
+  else if (progress && status.state === 'connected') words = { text: progress, state: 'connecting' };
+  ui.status.textContent = words.text;
+  ui.status.dataset.state = words.state;
+  ui.status.toggleAttribute('data-echo', !!words.echo);
+  const staged = document.body.classList.contains('staged');
+  const line = toolbarShown() || staged ? '' : (message?.line ? message.text : progress);
+  ui.messageLine.textContent = line;
+  ui.messageLine.hidden = !line;
+  ui.messageLine.classList.toggle('progress', !message?.line);
+  placeLine();
 }
 
 // What the stage says (connection.js), by phase: idle, connecting, reconnecting, connected,
@@ -139,8 +205,12 @@ function setStatus(text, state, echo = false, aside = false) {
 let connection = { phase: 'idle' };
 let hasPicture = false;
 let announced = '';
+// A poor route, until it has been read out with the "Connected" it belongs to: right after it, or
+// right before, it would replace that or be replaced.
+let route = '';
 function setPhase(phase, code = null, raw = '') {
-  if (phase !== connection.phase || code !== connection.code) notice = '';
+  // What was said before is about the old state, but a message keeps its time.
+  if (phase !== connection.phase || code !== connection.code) notice = message?.line ? message.text : '';
   connection = { phase, code, raw };
   showStage();
 }
@@ -208,7 +278,8 @@ function showStage() {
     ui.stageTitle.textContent = view.title;
     ui.stageDetail.textContent = view.detail;
     ui.stageDetail.hidden = !view.detail;
-    const raw = view.raw || notice;
+    // Without a toolbar nothing else shows what was said after a failure.
+    const raw = toolbarShown() ? view.raw || notice : [view.raw, notice].filter(Boolean).join('\n');
     ui.stageRaw.textContent = raw;
     ui.stageRaw.hidden = !raw;
     ui.connectBig.textContent = view.action;
@@ -220,16 +291,20 @@ function showStage() {
   }
   // Narrow screens drop the toolbar's status while the stage says it, and the menu button is not
   // faint then (style.css).
-  if (document.body.classList.contains('staged') !== !!view) wakeMenuButton();
-  document.body.classList.toggle('staged', !!view);
+  if (document.body.classList.contains('staged') !== !!view) {
+    wakeMenuButton();
+    document.body.classList.toggle('staged', !!view);
+    showWords();
+  }
   // Once per change of state: a PC's name arriving later is not one.
   const key = view ? `${connection.phase}:${connection.code}:${target?.id}` : 'live';
   // Nothing to say as the page opens.
   const opening = !announced && connection.phase === 'idle';
-  const say = view ? view.announce : `Connected to ${pcName()}`;
-  if (!opening && key !== announced && say !== undefined) {
+  const words = view ? view.announce : [`Connected to ${pcName()}`, route].filter(Boolean).join('. ');
+  if (!opening && key !== announced && words !== undefined) {
     announced = key;
-    ui.announce.textContent = say;
+    ui.announce.textContent = words;
+    if (!view) route = '';
   }
   showTouchKeys();
   showGestureCard();
@@ -301,12 +376,23 @@ async function connect(next = target) {
     token: remote ? target.token : null,
     video: ui.video, video2: ui.video2,
   });
+  let routeSaid = false;
   current.addEventListener('status', (e) => {
     const { text, state } = e.detail;
     // The route check can answer after its session has ended.
     if (current !== session || (current.closed && state !== 'failed')) return;
     setStatus(text, state, true);
+    // Connected, but by a poor route: the stage goes with the picture, so only the toolbar says it.
+    // Once, as a line that comes back after every short drop would be in the way.
+    const poor = state === 'connected' && text !== 'Connected' && !routeSaid && !toolbarShown();
+    if (poor) route = text;
     onSessionStatus(current, e.detail);
+    if (!poor) return;
+    routeSaid = true;
+    // Still not read out over a live picture: it was connected before.
+    const aloud = !!route && announced === 'live';
+    if (aloud) route = '';
+    say(text, { aloud });
   });
   session.addEventListener('muted', () => { soundBlocked = true; });
   session.addEventListener('control', (e) => onControl(e.detail));
@@ -419,7 +505,8 @@ function disconnect() {
 function teardown() {
   userClosed = true;
   attempt++;
-  notice = '';
+  notice = progress = route = '';
+  dropMessage();
   gestureCardUp = false;
   clearTimeout(interruptionTimer);
   reporter.stop();
@@ -507,10 +594,10 @@ function onControl(msg) {
   } else if (msg.type === 'remoteUpdate') {
     setRemoteUpdate(msg.enabled === true);
   } else if (msg.type === 'updateStatus' && typeof msg.message === 'string') {
-    setStatus(`Host update: ${msg.message}`, ui.status.dataset.state);
+    say(`Host update: ${msg.message}`);
     setRemoteUpdate(true, msg.state === 'started');
   } else if (msg.type === 'micUnavailable') {
-    setStatus(`Host: ${msg.message}`, ui.status.dataset.state);
+    say(`Host: ${msg.message}`);
     settings.mic = false;
     showMic();
     settingsStore.save(settings);
@@ -519,9 +606,8 @@ function onControl(msg) {
     const text = `Host: ${msg.message}`;
     // The host's newest words replace a failure's.
     connection = { ...connection, raw: '' };
-    setStatus(text, ui.status.dataset.state);
     // With the stage up this says why there is no picture.
-    if (!ui.stageConnect.hidden && ui.announce.textContent !== text) ui.announce.textContent = text;
+    say(text, { aloud: !toolbarShown() || !ui.stageConnect.hidden });
     if (remoteUpdate) setRemoteUpdate(true);
     if (host) {
       // A refused second monitor gets an error and no secondDisplay reply.
@@ -764,7 +850,7 @@ async function setMic(on) {
       track = stream.getAudioTracks()[0];
     } catch (err) {
       if (gen !== micGen || s !== session) return;
-      setStatus(`Mic unavailable: ${err.message}`, ui.status.dataset.state);
+      say(`Mic unavailable: ${err.message}`);
       on = false;
       settings.mic = false;
       showMic();
@@ -838,7 +924,7 @@ async function autoTune() {
     return;
   }
   if (!session?.pc || !host?.config) {
-    setStatus('Connect first, then auto-tune', ui.status.dataset.state);
+    say('Connect first, then auto-tune');
     return;
   }
   const base = currentConfig();
@@ -856,22 +942,26 @@ async function autoTune() {
     },
     measure: measureWindow,
     stats: () => host?.stats ?? null,
-    onProgress: (text) => setStatus(text, 'connecting'),
+    onProgress: showProgress,
   });
   ui.autotune.textContent = 'Stop auto-tune';
   for (const el of [ui.resolution, ui.codec, ui.bitrate, ui.fps, ui.priority, ui.keyframeScale, ui.minScale, ui.recoverDrops, ui.display, ui.displayQuick, ui.matchHost]) el.disabled = true;
   try {
     const { config, changed, summary } = await tuning.run();
+    // Its connection is gone, and what came of it is nothing to the next one.
+    if (session !== s) return;
+    progress = '';
     if (changed) {
       tuned = { bitrateKbps: config.bitrateKbps, quality: config.quality };
       ui.autotuneKeep.hidden = false;
     }
     // The toolbar cuts long text off; under the button there is room for all of it.
     ui.autotuneNote.textContent = summary;
-    setStatus(changed ? `${summary} (this connection only; Settings > Video > Keep these)` : summary, 'connected');
+    say(changed ? `${summary} (this connection only; Settings > Video > Keep these)` : summary);
   } catch (err) {
-    if (err instanceof Cancelled) setStatus('Auto-tune stopped, nothing kept', session ? 'connected' : 'idle');
-    else setStatus(`Auto-tune failed, nothing kept: ${err.message}`, session ? 'connected' : 'idle');
+    if (session !== s) return;
+    progress = '';
+    say(err instanceof Cancelled ? 'Auto-tune stopped, nothing kept' : `Auto-tune failed, nothing kept: ${err.message}`);
   } finally {
     tuning = null;
     tuneWindow = null;
@@ -893,7 +983,7 @@ ui.autotuneKeep.addEventListener('click', () => {
   settingsStore.save(settings);
   clearTuned();
   showSettings();
-  setStatus('Saved auto-tune result as Max bitrate and Priority', ui.status.dataset.state);
+  say('Saved auto-tune result as Max bitrate and Priority');
 });
 
 ui.resetSettings.addEventListener('click', () => {
@@ -912,7 +1002,7 @@ ui.resetSettings.addEventListener('click', () => {
   placeMenu();
   session?.sendControl(settingsStore.audioConfig(settings));
   if (session) applySettings();
-  setStatus('Settings reset to defaults', ui.status.dataset.state);
+  say('Settings reset to defaults');
 });
 
 // The host pointer's view on the second monitor's video: in the page, or in its window.
@@ -959,7 +1049,7 @@ function popOut() {
   if (popout || !session || !input) return false;
   const p = openPopout({ input, onClose: () => { if (popout === p) popIn(); } });
   if (!p) {
-    setStatus('The browser blocked the pop-up window: allow pop-ups for this page', ui.status.dataset.state);
+    say('The browser blocked the pop-up window: allow pop-ups for this page');
     return false;
   }
   popout = p;
@@ -985,7 +1075,7 @@ function popOutSecond() {
   if (!other) return;
   // While reconnecting the request would be dropped, leaving a blank window.
   if (!session?.canSend(CHANNELS.CONTROL)) {
-    setStatus('Not connected yet: try Pop out again in a moment', ui.status.dataset.state);
+    say('Not connected yet: try Pop out again in a moment');
     return;
   }
   if (!popOut()) return;
@@ -1074,6 +1164,8 @@ function showFullscreenState() {
     (on ? ui.stage : ui.bar).append(ui.more);
     (on ? ui.stage : document.body).append(ui.announce);
     ui.fsSettings.hidden = true;
+    showStage();
+    showWords();
   }
   ui.fullscreen.textContent = on ? 'Exit fullscreen' : 'Fullscreen';
   ui.touchFullscreen.textContent = on ? 'Exit fullscreen' : 'Fullscreen';
@@ -1188,7 +1280,7 @@ document.addEventListener('pointerlockchange', () => {
   if (byUs || escHintShown || !input || ui.mouseMode.value !== 'relative' || fullscreenElement()) return;
   if (document.hidden || !document.hasFocus()) return;
   escHintShown = true;
-  setStatus('Esc frees the mouse in a window. Use Fullscreen to send Esc, or Ctrl+Alt+Shift+E', ui.status.dataset.state);
+  say('Esc frees the mouse in a window. Use Fullscreen to send Esc, or Ctrl+Alt+Shift+E');
 });
 
 // Opens or closes a panel from the keyboard, and says which.
@@ -1448,6 +1540,7 @@ function placeMenu(glide) {
     ui.menuHelp.style.left = `${help.left}px`;
     ui.menuHelp.style.top = `${help.top}px`;
   }
+  placeLine();
   if (openPanel() !== ui.menu) return;
   const { menu } = ui;
   const button = isTouch() && !ui.menuButton.hidden ? buttonAt : null;
@@ -1461,6 +1554,30 @@ function placeMenu(glide) {
   menu.style.top = `${list.top}px`;
   menu.style.maxHeight = `${list.maxHeight}px`;
 }
+// The message line, clear of what else is at the top of the stage.
+function placeLine() {
+  const line = ui.messageLine;
+  if (line.hidden || !onScreen) return;
+  // What is hidden has no size.
+  const blocks = [ui.gestureCard, ui.menuHelp, ui.keys].filter((el) => el.offsetWidth).map((el) => ({
+    left: el.offsetLeft, top: el.offsetTop, right: el.offsetLeft + el.offsetWidth, bottom: el.offsetTop + el.offsetHeight,
+  }));
+  if (isTouch() && !ui.menuButton.hidden) {
+    // Where it is going to: it may still be gliding there.
+    const { x, y } = buttonAt;
+    const r = BUTTON_PX / 2;
+    blocks.push({ left: x - r, top: y - r, right: x + r, bottom: y + r });
+  }
+  const at = linePlace({ ...onScreen, blocks, heightAt: (px) => {
+    line.style.maxWidth = `${px}px`;
+    return line.offsetHeight;
+  } });
+  line.style.maxWidth = `${at.maxWidth}px`;
+  line.style.left = `${at.x}px`;
+  line.style.top = `${at.top}px`;
+}
+// The others come and go with the button or its list, which are placed again then (placeMenu).
+new ResizeObserver(placeLine).observe(ui.gestureCard);
 const menuSizes = new ResizeObserver(placeMenu);
 for (const el of [ui.stage, ui.safeArea, ui.menu, ui.menuHelp]) menuSizes.observe(el);
 // The window's height, which counts too, can be known later than the stage's.
@@ -1598,7 +1715,7 @@ ui.menuSide.addEventListener('click', () => {
   uiState.button[held] = { ...placeAt({ ...screen, ...buttonPlace(screen) }), side };
   saveUi(uiState);
   placeMenu();
-  setStatus(`Menu button moved to the ${side}`, ui.status.dataset.state);
+  say(`Menu button moved to the ${side}`);
 });
 // A choice closes the list before the entry's own handler runs, still inside the tap: iOS opens the
 // keyboard and reads the clipboard only there.
@@ -1687,7 +1804,7 @@ document.addEventListener('keydown', (e) => {
 // happened.
 const files = new Files({ sendControl: (msg) => session?.sendControl(msg) });
 files.addEventListener('offer', (e) => {
-  setStatus(`Host shared ${e.detail.name} (${formatSize(e.detail.size)}): see Files`, ui.status.dataset.state);
+  say(`Host shared ${e.detail.name} (${formatSize(e.detail.size)}): see Files`);
 });
 // Files this browser sends to the host, when it takes them: Send files… or a drop on the page.
 const uploads = new Uploads({
@@ -1699,7 +1816,7 @@ const uploads = new Uploads({
 // Clipboard text, both ways (clipboard.js).
 const clip = new ClipboardSync({
   sendControl: (msg) => session?.sendControl(msg),
-  notify: (text) => setStatus(text, ui.status.dataset.state),
+  notify: (text) => say(text),
   onChange: () => {
     ui.clipboard.hidden = !clip.usable;
     showEntries();
@@ -1730,7 +1847,7 @@ async function touchPaste() {
   }
   const text = await clip.readLocal();
   if (text) typeText(text);
-  else setStatus('Allow clipboard access to paste', ui.status.dataset.state);
+  else say('Allow clipboard access to paste');
 }
 ui.touchPaste.addEventListener('click', touchPaste);
 
@@ -2059,8 +2176,9 @@ function sayStillTrusted(what, again) {
   const text = `${what}: it still trusts this browser. ${again}`
     + 'On that PC, "Forget paired browsers..." on the web-stream app\'s Home tab removes all paired browsers, not only this one.';
   // It can arrive once the user has connected again: that session's state is not a failure.
-  setStatus(text, sessionLive() ? ui.status.dataset.state : 'failed');
-  ui.announce.textContent = text;
+  // Read out also when the last try ended the same way.
+  ui.announce.textContent = '';
+  say(text, { state: sessionLive() ? null : 'failed', aloud: true });
 }
 
 // After a failed connection: tells an unreachable PC from one that no longer knows this device.

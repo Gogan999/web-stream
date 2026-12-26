@@ -6,7 +6,7 @@ import { mkdir } from 'node:fs/promises';
 import net from 'node:net';
 import { chromium } from 'playwright';
 import { spawnDevServer } from '../lib/dev-server.js';
-import { closeWithMenu, openMenu } from '../lib/menu.js';
+import { closeWithMenu, fromMenu, openMenu } from '../lib/menu.js';
 
 const ARGS = ['--autoplay-policy=no-user-gesture-required', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'];
 const PHONE = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true };
@@ -205,14 +205,16 @@ for (const { name, context, fake, fullscreen } of MODES) {
       assert.equal((await said(client)).length, 1, shot);
       assert.match(await client.textContent('#stage-raw'), /^Disconnected: /);
     }
-    // Informational messages on the toolbar are neither states nor announced.
+    // Informational messages are no states. Without a toolbar they are on a line of their own, which
+    // is read out; on the toolbar they are not announced.
     await press('#connect-big');
     await live(client);
     await host.waitForFunction(() => window.__control?.readyState === 'open');
     await forget(client);
     await host.evaluate(() => window.__control.send(JSON.stringify({ type: 'error', message: 'just so you know' })));
     await client.waitForFunction(() => /just so you know/.test(document.getElementById('status').textContent));
-    assert.deepEqual(await said(client), []);
+    assert.deepEqual(await said(client), fake || fullscreen ? ['Host: just so you know'] : []);
+    assert.equal(await client.isVisible('#message-line'), !!(fake || fullscreen));
     assert.equal(await client.isVisible('#stage-connect'), false);
 
     // Live, a press on the stream reaches the host as before.
@@ -656,5 +658,227 @@ test('a failure keeps its own detail when the toolbar says something later', { t
   await client.click('#reset-settings');
   await client.waitForFunction(() => document.getElementById('status').textContent === 'Settings reset to defaults');
   assert.match(await client.textContent('#stage-raw'), /^Disconnected: /);
+  assert.deepEqual(errors, []);
+});
+
+// The message line and what it must keep clear of, as they are drawn: null for what is not there.
+// `top`: nothing lies over the line, which itself lets every press through.
+const lineNow = (client) => client.evaluate(async () => {
+  await new Promise((r) => { requestAnimationFrame(() => requestAnimationFrame(r)); });
+  await Promise.all(document.getElementById('menu-button').getAnimations().map((a) => a.finished));
+  const box = (id) => {
+    const el = document.getElementById(id);
+    if (!el.checkVisibility()) return null;
+    const { left, top, right, bottom } = el.getBoundingClientRect();
+    return { left, top, right, bottom };
+  };
+  const line = box('message-line');
+  if (!line) return null;
+  const el = document.getElementById('message-line');
+  el.style.pointerEvents = 'auto';
+  const top = [0.02, 0.5, 0.98].every((x) => document.elementFromPoint(line.left + (line.right - line.left) * x, (line.top + line.bottom) / 2) === el);
+  el.style.pointerEvents = '';
+  return {
+    ...line, text: el.textContent, onTop: top, stage: box('stage'),
+    others: Object.fromEntries(['menu-button', 'menu-help', 'gesture-card', 'keys'].map((id) => [id, box(id)])),
+  };
+});
+// In the middle at the top of the stage unless something is in the way, inside `safe`, touching nothing.
+function checkLine(line, where, { safe = { top: 0, right: 0, bottom: 0, left: 0 }, middle = true } = {}) {
+  const what = `${where}: ${JSON.stringify(line)}`;
+  assert.ok(line?.onTop, what);
+  if (middle) {
+    assert.ok(Math.abs((line.left + line.right) / 2 - (line.stage.left + line.stage.right) / 2) < 0.6, what);
+    assert.ok(Math.abs(line.top - (line.stage.top + safe.top + 8)) < 0.6, what);
+  }
+  assert.ok(line.left >= safe.left + 7.9 && line.right <= line.stage.right - safe.right - 7.9 && line.bottom <= line.stage.bottom - safe.bottom - 7.9, what);
+  for (const [id, b] of Object.entries(line.others)) {
+    assert.ok(!b || line.right <= b.left || b.right <= line.left || line.bottom <= b.top || b.bottom <= line.top, `${id}, ${what}`);
+  }
+}
+const lineSays = (client, words) => client.waitForFunction((w) => {
+  const el = document.getElementById('message-line');
+  return el.checkVisibility() && new RegExp(w).test(el.textContent);
+}, words, { timeout: 5000 });
+const lineGone = (client) => client.waitForSelector('#message-line', { state: 'hidden', timeout: 10000 });
+let shared = 100;
+const share = (host, name) => host.evaluate(([id, name]) => window.mockShareFile(id, name, 'x'), [shared++, name]);
+const immersive = (client) => client.waitForFunction(() => document.body.classList.contains('immersive'));
+const LONG = 'a long name that needs more than one row on a phone held upright.txt';
+
+test('iPhone fill-window: the message line is clear of everything else at every size', { timeout: 90000 }, async (t) => {
+  const { host, ctx, client, errors } = await start(t, PHONE, true);
+  await pair(host, client);
+  await live(client);
+  await fromMenu(client, '#touch-fullscreen');
+  await immersive(client);
+  const cdp = await ctx.newCDPSession(client);
+  const everySize = async (where) => {
+    for (const [width, height, safe] of [
+      [320, 568], [390, 844, { top: 59, right: 0, bottom: 34, left: 0 }], [844, 390, { top: 0, right: 47, bottom: 21, left: 47 }], [667, 375],
+      // The strip a keyboard leaves sideways.
+      [844, 130],
+    ]) {
+      const insets = safe ?? { top: 0, right: 0, bottom: 0, left: 0 };
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets });
+      await client.setViewportSize({ width, height });
+      await share(host, LONG);
+      const line = await lineNow(client);
+      // Upright the card is low; sideways and in the strip it may take the middle of the top.
+      checkLine(line, `${where} ${width}x${height}`, { safe: insets, middle: where === 'button' && height !== 130 });
+      if (SHOTS) await client.screenshot({ path: `${SHOTS}/line-${where}-${width}x${height}.png` });
+    }
+    await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, right: 0, bottom: 0, left: 0 } });
+    await client.setViewportSize(PHONE.viewport);
+  };
+  assert.equal(await client.isVisible('#gesture-card'), true);
+  await everySize('card');
+  // It takes its full width as soon as the card is gone.
+  const wide = ({ left, right }) => right - left > 400;
+  await client.setViewportSize({ width: 844, height: 130 });
+  await share(host, LONG);
+  assert.equal(wide(await lineNow(client)), false, 'beside the card');
+  await client.tap('#gesture-ok');
+  const alone = await lineNow(client);
+  checkLine(alone, 'card closed');
+  assert.equal(wide(alone), true, 'the card is gone');
+  await client.setViewportSize(PHONE.viewport);
+  await everySize('button');
+  // The button and its first-time help at the very top, on either side.
+  for (const side of ['right', 'left']) {
+    await client.evaluate((side) => localStorage.setItem('ws-ui', JSON.stringify({ v: 1, button: { upright: { side, y: 0 }, sideways: { side, y: 0 } }, seen: { button: false } })), side);
+    await client.reload();
+    await live(client);
+    // Not from the list: the help goes with the button's first use.
+    await client.evaluate(() => document.getElementById('touch-fullscreen').click());
+    await immersive(client);
+    for (const [width, height] of [[320, 568], [390, 844], [844, 390], [667, 375]]) {
+      await client.setViewportSize({ width, height });
+      await share(host, LONG);
+      const line = await lineNow(client);
+      assert.ok(line.others['menu-help'], 'no help');
+      checkLine(line, `button at the top ${side}, ${width}x${height}`, { middle: false });
+      if (SHOTS) await client.screenshot({ path: `${SHOTS}/line-help-${side}-${width}x${height}.png` });
+    }
+    await client.setViewportSize(PHONE.viewport);
+  }
+  // The extra keys are at the top as well.
+  await openMenu(client);
+  await share(host, LONG);
+  const before = await lineNow(client);
+  await client.tap('#keys-toggle');
+  const line = await lineNow(client);
+  assert.ok(line.others.keys, 'no keys');
+  assert.ok(line.top > before.top, 'it moves below them as they come up');
+  checkLine(line, 'keys', { middle: false });
+  assert.deepEqual(errors, []);
+});
+
+test('iPhone fill-window: a message shows 5 s, is read once, and a tap on it reaches the PC as if it were not there', { timeout: 90000 }, async (t) => {
+  const { host, client, errors } = await start(t, { ...PHONE, viewport: { width: 844, height: 390 } }, true);
+  await client.addInitScript(() => {
+    localStorage.setItem('ws-gestures-seen', '1');
+    localStorage.setItem('ws-stream-settings', JSON.stringify({ mouseMode: 'absolute' }));
+  });
+  await client.reload();
+  await client.waitForSelector('#pair:not([hidden])');
+  await pair(host, client);
+  await live(client);
+  assert.equal(await client.isVisible('#message-line'), false);
+  await fromMenu(client, '#touch-fullscreen');
+  await immersive(client);
+  const tapAt = async (x, y) => {
+    await host.evaluate(() => { window.mockLog.length = 0; });
+    await client.touchscreen.tap(x, y);
+    await host.waitForFunction(() => window.mockLog.some((e) => e.type === 'mouse-button' && !e.down), null, { timeout: 5000 });
+    return (await host.evaluate(() => window.mockLog)).filter((e) => e.ev === 'input' && e.type !== 'release-all').map(({ type, x, y, button, down }) => ({ type, x, y, button, down }));
+  };
+  await forget(client);
+  const began = Date.now();
+  await share(host, 'notes.txt');
+  await lineSays(client, '^Host shared notes\\.txt');
+  const line = await lineNow(client);
+  checkLine(line, 'sideways');
+  const [x, y] = [Math.round((line.left + line.right) / 2) + 5, Math.round((line.top + line.bottom) / 2)];
+  const through = await tapAt(x, y);
+  assert.equal(await client.isVisible('#message-line'), true);
+  await lineGone(client);
+  assert.ok(Date.now() - began >= 4900, `gone after ${Date.now() - began} ms`);
+  assert.deepEqual(through, await tapAt(x, y));
+  assert.deepEqual(await said(client), ['Host shared notes.txt (1 B): see Files']);
+  assert.deepEqual(errors, []);
+});
+
+test('iPhone fill-window: a refused paste, a mic error and auto-tune show on the line; the stage has its own words', { timeout: 90000 }, async (t) => {
+  const { host, client, errors } = await start(t, PHONE, true);
+  await client.addInitScript(() => {
+    localStorage.setItem('ws-gestures-seen', '1');
+    navigator.clipboard.readText = () => Promise.reject(new Error('no'));
+    navigator.mediaDevices.getUserMedia = () => Promise.reject(new Error('Permission denied'));
+  });
+  await client.reload();
+  await client.waitForSelector('#pair:not([hidden])');
+  await pair(host, client);
+  await live(client);
+  await fromMenu(client, '#touch-fullscreen');
+  await immersive(client);
+  await fromMenu(client, '#touch-paste');
+  await lineSays(client, '^Allow clipboard access to paste$');
+  checkLine(await lineNow(client), 'paste');
+
+  // Also over Settings, where the mic was switched on.
+  await fromMenu(client, '#touch-settings');
+  await client.tap('label:has(> #mic)');
+  await lineSays(client, '^Mic unavailable: Permission denied$');
+  checkLine(await lineNow(client), 'over Settings');
+
+  await forget(client);
+  await client.tap('#autotune');
+  await closeWithMenu(client);
+  await lineSays(client, '^Auto-tune: trying ');
+  const progress = await lineNow(client);
+  checkLine(progress, 'progress');
+  await client.waitForTimeout(6000);
+  await lineSays(client, '^Auto-tune: trying ');
+  assert.deepEqual(await said(client), []);
+  await fromMenu(client, '#touch-settings');
+  assert.equal((await lineNow(client)).onTop, false, 'progress does not cover Settings');
+  await client.tap('#autotune');
+  await closeWithMenu(client);
+  await lineSays(client, '^Auto-tune stopped, nothing kept$');
+  assert.deepEqual(await said(client), ['Auto-tune stopped, nothing kept']);
+
+  // Over a dropped connection the stage says everything.
+  await connectionState(client, 'disconnected');
+  await titled(client, 'interrupted');
+  assert.equal(await client.isVisible('#message-line'), false);
+  await share(host, 'late.txt');
+  await client.waitForFunction(() => /^Host shared late\.txt/.test(document.getElementById('stage-raw').textContent));
+  assert.equal(await client.isVisible('#message-line'), false);
+  assert.deepEqual(errors, []);
+});
+
+test('desktop fullscreen: a message shows on the line, a click goes through it, and in a window the toolbar has it', { timeout: 90000 }, async (t) => {
+  const { host, client, errors } = await start(t, DESKTOP);
+  await client.addInitScript(() => localStorage.setItem('ws-stream-settings', JSON.stringify({ mouseMode: 'absolute' })));
+  await client.reload();
+  await client.waitForSelector('#pair:not([hidden])');
+  await pair(host, client);
+  await live(client);
+  await share(host, 'one.txt');
+  await client.waitForFunction(() => /^Host shared one\.txt/.test(document.getElementById('status').textContent));
+  assert.equal(await client.isVisible('#message-line'), false);
+  await client.waitForFunction(() => document.getElementById('status').textContent === 'Connected', null, { timeout: 10000 });
+  await client.click('#fullscreen');
+  await client.waitForFunction(() => document.fullscreenElement?.id === 'stage' && document.body.classList.contains('immersive'));
+  await share(host, 'two.txt');
+  await lineSays(client, '^Host shared two\\.txt');
+  const line = await lineNow(client);
+  checkLine(line, 'desktop');
+  await host.evaluate(() => { window.mockLog.length = 0; });
+  await client.mouse.move(300, 300);
+  await client.mouse.click((line.left + line.right) / 2, (line.top + line.bottom) / 2);
+  await host.waitForFunction(() => window.mockLog.some((e) => e.type === 'mouse-button' && !e.down), null, { timeout: 5000 });
+  assert.equal(await client.isVisible('#message-line'), true);
   assert.deepEqual(errors, []);
 });

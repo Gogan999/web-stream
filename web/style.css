@@ -75,7 +75,7 @@ body.connected #stage-host { display: none; }
 #stage-title, #stage-detail, #stage-raw { margin: 0; max-width: 420px; text-align: center; overflow-wrap: anywhere; }
 #stage-title { font-size: 18px; font-weight: 600; color: #eee; }
 #stage-detail { font-size: 15px; line-height: 1.4; color: #ccc; }
-#stage-raw { font-size: 12px; color: #999; }
+#stage-raw { font-size: 12px; color: #999; white-space: pre-line; }
 /* Read out by screen readers, not shown. */
 #announce { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 #connect-big { font: 600 20px system-ui, sans-serif; color: #fff; background: #3d4f6b; border: 1px solid #5d7399; border-radius: 8px; padding: 14px 40px; min-height: 52px; }
@@ -192,6 +192,12 @@ body.page-zoomed :is(#view, #video, #video2, #menu-button, #menu-help, #menu, #k
   #gesture-card { right: auto; width: 270px; max-height: calc(100% - 16px); margin: 0; }
   [data-button-side="left"] > #gesture-card { left: auto; right: max(8px, var(--sar)); }
 }
+
+/* What only the toolbar would say, while there is none. Placed by main.js; every touch and click goes
+   through it to the picture. Also over an open panel, where many messages come from, but progress
+   would cover that for minutes. */
+#message-line { position: absolute; z-index: 4; transform: translateX(-50%); width: max-content; padding: 7px 12px; font-size: 14px; line-height: 1.35; text-align: center; overflow-wrap: anywhere; color: #eee; background: rgba(27, 27, 27, .94); border: 1px solid #555; border-radius: 8px; pointer-events: none; }
+#message-line.progress { z-index: 2; }
 
 /* Over the stream and its keys while a panel is open: a tap or click there closes the panel and goes no further.
    In fullscreen the Files panel is not shown, so nothing to close. */

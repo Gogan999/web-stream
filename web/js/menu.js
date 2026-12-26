@@ -1,6 +1,7 @@
-// The menu button and its list: where they go, and which entries the list has. Kept apart from the
-// page so that every screen size and state is testable without a browser. Places are CSS px inside
-// the stage; `safe` is what the notch and the home indicator take from each of its sides.
+// The menu button, its list and the message line: where they go, and which entries the list has. Kept
+// apart from the page so that every screen size and state is testable without a browser. Places are
+// CSS px inside the stage; `safe` is what the notch and the home indicator take from each of its
+// sides.
 
 // The button is round and this wide; all of it takes a touch.
 export const BUTTON_PX = 44;
@@ -126,6 +127,47 @@ export function listPlace({ button, width, height, safe, upright, listWidth, lis
     top: above >= below ? button.y - RADIUS - GAP - Math.min(listHeight, maxHeight) : button.y + RADIUS + GAP,
     maxHeight,
   };
+}
+
+// How long the message line shows `text`: as long as it takes to read, within limits.
+export const lineTime = (text) => clamp(text.length * 60, 5000, 12_000);
+
+// The message line's widest, and the least it should have.
+const LINE_PX = 420;
+const LEAST_LINE_PX = 200;
+
+// Where the message line goes: at the top in the middle, clear of the `blocks` (the boxes of what
+// else is on the stage); beside one if that leaves room for words, or else below it. `heightAt` says
+// how high the line is at a width. `x` is its middle.
+export function linePlace({ width, height, safe, blocks, heightAt }) {
+  const highest = safe.top + GAP;
+  const middle = width / 2;
+  const lineAt = (top) => {
+    const near = [];
+    for (;;) {
+      let left = safe.left + GAP;
+      let right = width - safe.right - GAP;
+      for (const b of near) {
+        if (b.left + b.right < width) left = Math.max(left, b.right + GAP);
+        else right = Math.min(right, b.left - GAP);
+      }
+      const centred = 2 * Math.min(middle - left, right - middle);
+      const [x, room] = centred >= LEAST_LINE_PX ? [middle, centred] : [(left + right) / 2, Math.max(0, right - left)];
+      const maxWidth = Math.min(LINE_PX, room);
+      const bottom = top + heightAt(maxWidth);
+      // Narrower is higher, which can reach the next one.
+      const more = blocks.filter((b) => !near.includes(b) && b.top < bottom + GAP && b.bottom + GAP > top);
+      if (!more.length) return { x, top, maxWidth, fits: bottom <= height - safe.bottom - GAP };
+      near.push(...more);
+    }
+  };
+  const places = [highest, ...blocks.map((b) => b.bottom + GAP).filter((top) => top > highest).sort((a, b) => a - b)]
+    .map(lineAt).filter((p) => p.fits && p.maxWidth > 0);
+  const { x, top, maxWidth } = places.find((p) => p.maxWidth >= LEAST_LINE_PX)
+    ?? places.sort((a, b) => b.maxWidth - a.maxWidth)[0]
+    // No room anywhere, as over a keyboard.
+    ?? { x: middle, top: highest, maxWidth: Math.min(LINE_PX, width - safe.left - safe.right - 2 * GAP) };
+  return { x, top, maxWidth };
 }
 
 // The list's entries, by the id of their button in index.html and in its order. `live`: connected,

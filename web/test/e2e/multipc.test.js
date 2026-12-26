@@ -1,6 +1,7 @@
 // End-to-end: one page saves a second PC, connects to it, and swaps between PCs.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { chromium } from 'playwright';
 import { spawnDevServer, startDevServer } from '../lib/dev-server.js';
 
@@ -103,4 +104,19 @@ test('the app opens from cache when its own PC is off, and offers the saved PCs'
   await client.reload();
   await connected(client);
   assert.match(await client.textContent('#status'), /Connected/);
+
+  // The same PC behind a tunnel: the tunnel answers for it, with an error page for everything.
+  let refused = 0;
+  const tunnel = http.createServer((req, res) => {
+    if (!req.url.startsWith('/api/')) refused++;
+    res.writeHead(530, { 'content-type': 'text/html' }).end('<h1>Error 1033</h1>');
+  });
+  t.after(() => { tunnel.closeAllConnections(); tunnel.close(); });
+  await new Promise((resolve, reject) => {
+    tunnel.once('error', reject);
+    tunnel.listen(Number(new URL(baseA).port), '127.0.0.1', resolve);
+  });
+  await client.reload();
+  await connected(client);
+  assert.ok(refused > 0, 'the page was asked for through the tunnel');
 });

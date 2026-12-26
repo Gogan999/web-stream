@@ -28,19 +28,22 @@ function withTimeout(promise, ms) {
   });
 }
 
-// Network first; the cache when the host doesn't answer.
+// Network first; the cache when the host doesn't answer. Behind a tunnel or proxy a PC that is off
+// still gets an answer, the tunnel's own 5xx error page, so that counts as no answer too.
 async function shell(request) {
   const cache = await caches.open(CACHE);
+  const cached = async () => await cache.match(request, { ignoreSearch: true })
+    ?? (request.mode === 'navigate' ? await cache.match('index.html') : undefined);
+  let res;
   try {
-    const res = await withTimeout(fetch(request), NETWORK_TIMEOUT_MS);
+    res = await withTimeout(fetch(request), NETWORK_TIMEOUT_MS);
     if (res.ok) await cache.put(request, res.clone());
-    return res;
   } catch (err) {
-    const hit = await cache.match(request, { ignoreSearch: true })
-      ?? (request.mode === 'navigate' ? await cache.match('index.html') : undefined);
+    const hit = await cached();
     if (hit) return hit;
     throw err;
   }
+  return res.status >= 500 ? await cached() ?? res : res;
 }
 
 self.addEventListener('fetch', (e) => {

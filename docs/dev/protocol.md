@@ -17,7 +17,7 @@ Defined in [signaling.md](signaling.md), which is authoritative. The client impl
 | `control` | ordered, reliable, JSON text | `ClientControl` / `HostControl` |
 | `file` | ordered, reliable, binary | bytes of a shared file (see File transfer) |
 
-The client sets `jitterBufferTarget` to 0 on video receivers and to 25 on the audio one. Ahead of a session's first audio the host sends 10 ms of silence, so that the browser starts with a buffer. It always answers audio `sendrecv`; the mic comes and goes with `replaceTrack` on that transceiver (no track: nothing is sent), alongside `{"type":"setMicEnabled","enabled":true|false}` on `control`, which the host refuses with `{"type":"micUnavailable","message":"…"}` when it runs with `--no-mic` or can't open its mic device; the client then stops sending and unticks Mic. The host's mic is off at the start of every session until the client turns it on.
+The client sets `jitterBufferTarget` to 0 on video receivers and to 25 on the audio one. Ahead of a session's first audio the host sends 10 ms of silence, so that the browser starts with a buffer. It answers audio `sendrecv`, except in a session without media (`media=none`, where it answers `recvonly`); the mic comes and goes with `replaceTrack` on that transceiver (no track: nothing is sent), alongside `{"type":"setMicEnabled","enabled":true|false}` on `control`, which the host refuses with `{"type":"micUnavailable","message":"…"}` when it runs with `--no-mic` or can't open its mic device; the client then stops sending and unticks Mic. The host's mic is off at the start of every session until the client turns it on.
 
 ## Input messages (`input`, `input-motion`)
 

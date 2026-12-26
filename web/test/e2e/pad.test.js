@@ -198,6 +198,124 @@ test('a finger on Left and another on the pad drag on the PC; two on the pad scr
   assert.deepEqual(errors, []);
 });
 
+test('Left or Right held, the finger on the pad only moves, also after a rest or a tap', { timeout: 60000 }, async (t) => {
+  const { client, errors, touch, clear, sent } = await start(t);
+  const presses = async () => (await sent()).filter((e) => e.type === 'mouse-button').map((e) => [e.button, e.down]);
+  const at = (y) => ({ x: 200, y, id: 2 });
+  for (const [selector, button] of [['#pad-left', 0], ['#pad-right', 2]]) {
+    const hold = { ...middle(await box(client, selector)), id: 1 };
+    for (const before of ['rest', 'tap']) {
+      const where = `${selector}, ${before}`;
+      await client.waitForTimeout(600);
+      if (before === 'tap') await client.touchscreen.tap(200, 200);
+      await touch('touchStart', [hold]);
+      await touch('touchStart', [hold, at(200)]);
+      // Longer than a touch and hold.
+      if (before === 'rest') await client.waitForTimeout(600);
+      for (let i = 1; i <= 3; i++) await touch('touchMove', [hold, at(200 + i * 20)]);
+      const early = before === 'tap' ? [[0, true], [0, false]] : [];
+      assert.deepEqual(await presses(), [...early, [button, true]], where);
+      // The button's finger first: that ends the drag.
+      await touch('touchEnd', [hold]);
+      await touch('touchMove', [at(290)]);
+      assert.deepEqual(await presses(), [...early, [button, true], [button, false]], where);
+      assert.equal(await client.locator('#pad .down').count(), 0, where);
+      await touch('touchEnd', []);
+      assert.equal((await presses()).length, early.length + 2, where);
+      await clear();
+    }
+  }
+  assert.deepEqual(errors, []);
+});
+
+test('a finger still on a button after the link dropped and came back presses nothing as it lifts', { timeout: 120000 }, async (t) => {
+  const { host, client, errors, touch, clear, sent } = await start(t);
+  const took = async () => (await sent()).filter((e) => e.type !== 'release-all').map((e) => e.down);
+  for (const [selector, when, before] of [['#pad-left', 'before the drop', [true]], ['[data-media="MediaPlayPause"]', 'while it is grey', []]]) {
+    await client.waitForTimeout(600);
+    const finger = [middle(await box(client, selector))];
+    await clear();
+    if (when === 'before the drop') await touch('touchStart', finger);
+    await client.waitForTimeout(100);
+    await host.evaluate(() => window.__hostPc.close());
+    await client.waitForFunction(() => document.getElementById('pad-left').disabled, null, { timeout: 40000, polling: 20 });
+    if (when === 'while it is grey') await touch('touchStart', finger);
+    await client.waitForFunction(() => !document.getElementById('pad-left').disabled && !document.getElementById('pad').hidden, null, { timeout: 40000 });
+    await client.waitForTimeout(400);
+    await touch('touchEnd', []);
+    assert.deepEqual(await took(), before, `${selector}, ${when}`);
+    await client.waitForTimeout(600);
+    await clear();
+    await client.tap(selector);
+    assert.deepEqual(await took(), [true, false], selector);
+  }
+  assert.deepEqual(errors, []);
+});
+
+test('a drop with Extra keys on: its message and Disconnect are clear of the keys', { timeout: 90000 }, async (t) => {
+  const { host, client, errors, size } = await start(t);
+  await fromMenu(client, '#keys-toggle');
+  // It stays away while the test looks.
+  await client.evaluate(() => { window.WebSocket = class extends EventTarget { send() {} close() {} }; });
+  await host.evaluate(() => window.__hostPc.close());
+  await client.waitForSelector('#stage-connect:not([hidden])', { timeout: 40000 });
+  for (const s of [...SIZES, { width: 667, height: 375, insets: NONE }, { width: 932, height: 430, insets: NONE }]) {
+    const where = nameOf(s);
+    await size(s);
+    const others = await boxes(client, `#keys, #menu-button, ${BUTTONS}`);
+    assert.equal(others.length, 10, where);
+    const message = await boxes(client, '#stage-title, #stage-detail, #connect-big');
+    assert.ok(message.length >= 2, where);
+    for (const { id, ...b } of message) {
+      noneOver([{ id, ...b }, ...others], where);
+      assert.equal(await client.evaluate(({ x, y }) => document.elementFromPoint(x, y).id, middle(b)), id, where);
+    }
+  }
+  // Too low for the keys and the message: it is not squeezed to nothing.
+  await size({ width: 844, height: 390, insets: NONE });
+  // Once the page has taken the new size, which sets the height too.
+  await boxes(client, '#stage');
+  await keyboard(client, 210);
+  const low = await box(client, '#stage-connect');
+  assert.equal(low.bottom, 180);
+  assert.ok(low.height >= 136, JSON.stringify(low));
+  assert.deepEqual(errors, []);
+});
+
+test('the menu button is seen to go to where it waits, and back', { timeout: 60000 }, async (t) => {
+  const { client, errors } = await start(t);
+  await client.evaluate(() => {
+    window.__glides = [];
+    for (const ev of ['transitionend', 'transitioncancel']) {
+      document.getElementById('menu-button').addEventListener(ev, (e) => { if (e.propertyName === 'transform') window.__glides.push(ev); });
+    }
+  });
+  const glides = async () => {
+    await client.waitForTimeout(600);
+    return client.evaluate(() => window.__glides.splice(0));
+  };
+  await glides();
+  await fromMenu(client, '#connect');
+  assert.deepEqual(await glides(), ['transitionend'], 'disconnected');
+  await client.tap('#connect-big');
+  await padUp(client);
+  assert.deepEqual(await glides(), ['transitionend'], 'connected');
+  assert.deepEqual(errors, []);
+});
+
+test('the buttons are read in the order they are in upright, by names that are not keys', { timeout: 60000 }, async (t) => {
+  const { client, errors } = await start(t);
+  const names = [];
+  for (const b of await client.locator(BUTTONS).all()) {
+    await b.focus();
+    names.push(await client.evaluate(() => document.activeElement.getAttribute('aria-label')));
+  }
+  assert.deepEqual(names, ['Volume down', 'Mute', 'Volume up', 'Previous track', 'Play or pause', 'Next track', 'Left mouse button', 'Right mouse button']);
+  const order = await boxes(client, BUTTONS);
+  assert.ok(order.every((b, i) => !i || b.top > order[i - 1].top || b.left > order[i - 1].left), JSON.stringify(order));
+  assert.deepEqual(errors, []);
+});
+
 test('each media key reaches the PC as one press and one release', { timeout: 60000 }, async (t) => {
   const { client, errors, touch, clear, sent } = await start(t);
   for (const { id, ...b } of (await boxes(client, BUTTONS)).filter((b) => !b.id.startsWith('pad-'))) {

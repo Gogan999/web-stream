@@ -217,8 +217,9 @@ body.touch #fullscreen { display: none; }
 /* Until the first touch, in the middle of the pad. */
 #pad-hint { position: absolute; top: var(--pad-top, 0px); bottom: var(--pad-bars, 0px); left: 50%; width: 180px; transform: translateX(-50%); display: flex; flex-direction: column; justify-content: center; margin: 0; font-size: 15px; line-height: 1.6; text-align: center; color: #8a8a8a; pointer-events: none; }
 body.staged #pad-hint, #pad-hint.tight { display: none; }
-/* What else is on the stage keeps clear of the buttons. */
-body.pad #stage-connect { bottom: var(--pad-bars, 0px); padding-top: calc(var(--stage-top, 0px) + 8px); padding-bottom: 8px; }
+/* What else is on the stage keeps clear of the buttons, and the message of the extra keys above it.
+   Where there is no room for that, as with the phone's keyboard open too, they cover some of it. */
+body.pad #stage-connect { top: max(0px, min(var(--pad-top, 0px), 100% - var(--pad-bars, 0px) - 136px)); bottom: var(--pad-bars, 0px); padding-top: calc(var(--stage-top, 0px) + 8px); padding-bottom: 8px; }
 body.pad #keys { max-height: calc(100% - var(--top) - max(6px, var(--sab), var(--pad-bars, 0px))); }
 /* There is no picture to have figures of. */
 body.pad #stats { display: none; }

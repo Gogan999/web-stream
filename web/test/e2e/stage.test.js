@@ -455,6 +455,8 @@ test('phone: a host error sent while waiting for the picture is shown, and read 
   await pair(host, client);
   await titled(client, 'Waiting for the picture');
   await client.waitForFunction(() => document.getElementById('status').textContent === 'Connected');
+  // The page can say so before the host's end of the channel is open.
+  await host.waitForFunction(() => window.__control?.readyState === 'open');
   await forget(client);
   const message = 'video is not available: no encoder for H.265 on this GPU, and H.264 failed to start (NV_ENC_ERR_UNSUPPORTED_PARAM)';
   const send = () => host.evaluate((message) => window.__control.send(JSON.stringify({ type: 'error', message })), message);

@@ -33,6 +33,11 @@ export class MouseButtons {
     this.onChange(button, false);
   }
 
+  // Whether anyone but `by` holds a button.
+  heldWithout(by) {
+    return [...this.held.values()].some((holders) => holders.size > (holders.has(by) ? 1 : 0));
+  }
+
   // A finger lifted, whatever it held.
   lift(by) {
     for (const button of [...this.held.keys()]) this.release(button, by);
@@ -57,7 +62,7 @@ const CLICK_WAIT_MS = 500;
 // reader. A tap counts as the finger lifts: Chromium sends no click while another finger is down.
 export class Taps {
   constructor() {
-    this.down = new Map(); // finger -> the key it is on, and where it came down
+    this.down = new Map(); // finger -> the key it is on, where it came down, and whether it is spent
     this.last = null;
   }
 
@@ -71,15 +76,22 @@ export class Taps {
     if (!from) return null;
     this.down.delete(finger);
     this.last = { key: from.key, t };
-    return Math.hypot(x - from.x, y - from.y) < SLOP_PX ? from.key : null;
+    return !from.spent && Math.hypot(x - from.x, y - from.y) < SLOP_PX ? from.key : null;
   }
 
   cancel(finger) {
     this.down.delete(finger);
   }
 
+  // The finger is still down, but its lift does nothing any more, and neither does the click after it.
+  spend(finger) {
+    const from = this.down.get(finger);
+    if (from) from.spent = true;
+  }
+
+  // The PC has let go of everything: so for every finger.
   forget() {
-    this.down.clear();
+    for (const finger of this.down.keys()) this.spend(finger);
   }
 
   // Whether a click on `key` stands by itself, with no finger behind it that has had its say.

@@ -213,6 +213,84 @@ for (const [exit, go] of Object.entries(EXITS)) {
   });
 }
 
+test('after everything was let go, lifting a finger that still rests on a button presses nothing', async () => {
+  const page = await openPad();
+  const buttons = { left: page.$('pad-left'), right: page.$('pad-right'), play: page.key('pad', 'MediaPlayPause') };
+  const ends = {
+    blur: () => page.window.fire('blur'),
+    // The buttons went from under it.
+    gone: (button) => button.fire('lostpointercapture', FINGER),
+  };
+  for (const [name, button] of Object.entries(buttons)) {
+    for (const [end, letGo] of Object.entries(ends)) {
+      await page.clock.advance(1000);
+      button.fire('pointerdown', FINGER);
+      letGo(button);
+      page.took();
+      button.fire('pointerup', FINGER);
+      button.click();
+      assert.deepEqual(page.took(), [], `${name}, ${end}`);
+    }
+    // Pressed while it was grey, and lifted after.
+    await page.clock.advance(1000);
+    page.peer.setState('disconnected');
+    await page.clock.advance(5000);
+    assert.equal(button.disabled, true);
+    button.fire('pointerdown', FINGER);
+    page.peer.setState('connected');
+    await page.settle();
+    assert.equal(button.disabled, false);
+    page.took();
+    button.fire('pointerup', FINGER);
+    button.click();
+    assert.deepEqual(page.took(), [], `${name}, grey`);
+    // The next tap is one again.
+    await page.clock.advance(1000);
+    button.fire('pointerdown', FINGER);
+    button.fire('pointerup', FINGER);
+    button.click();
+    assert.equal(page.took().length, 2, name);
+  }
+});
+
+test('the button glides to where it waits and back, as with a picture', async () => {
+  const page = await openPad();
+  const button = page.$('menu-button');
+  const PARKED = 'translate(1228px, 20px)';
+  assert.notEqual(button.style.transform, PARKED);
+  assert.equal(button.classList.contains('glide'), true, 'connected');
+  await page.click('menu-button');
+  await page.click('menu-button');
+  assert.equal(button.classList.contains('glide'), false);
+  await page.click('connect');
+  assert.equal(button.style.transform, PARKED);
+  assert.equal(button.classList.contains('glide'), true, 'disconnected');
+});
+
+test('Settings tells this view\'s gestures, and greys what only a picture has', async () => {
+  const page = await open({ stored: { 'ws-stream-settings': { mouseMode: 'absolute' } } });
+  await page.goLive();
+  const list = () => page.$('gesture-list').querySelectorAll('dt').map((el) => el.textContent);
+  const grey = () => ['display2', 'mic', 'autotune', 'stats-toggle'].map((id) => page.$(id).disabled);
+  const usual = [page.text('gesture-head'), ...list()];
+  assert.ok(usual.includes('Pinch') && usual[0].includes('Direct'), usual.join());
+  assert.deepEqual(grey(), [false, false, false, false]);
+  await page.host({ type: 'secondDisplay', id: 1 });
+  await page.click('pad-toggle');
+  await page.accept();
+  assert.equal(page.has('pad'), true);
+  assert.equal(page.text('gesture-head'), 'Touch gestures (Trackpad)');
+  assert.ok(list().includes('Touch and hold, then drag') && !list().includes('Pinch'), list().join());
+  assert.deepEqual(grey(), [true, true, true, true]);
+  assert.equal(page.$('display2').value, 'off');
+  await page.choose('mouse-mode', 'absolute');
+  assert.equal(page.text('gesture-head'), 'Touch gestures (Trackpad)');
+  await page.click('pad-toggle');
+  await page.goLive();
+  assert.deepEqual([page.text('gesture-head'), ...list()], usual);
+  assert.deepEqual(grey(), [false, false, false, false]);
+});
+
 test('a media key goes down and up once for each tap', async () => {
   const page = await openPad();
   page.took();

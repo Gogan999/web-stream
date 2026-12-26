@@ -85,7 +85,7 @@ export class HoldCounter {
 
 export class InputCapture {
   constructor({ session, video, video2 = null, stage, onHotkey, keyTarget = null, onKeySent = null, onReleaseAll = null, displaySize = null, displaySize2 = null, zoom = null, onBeforePaste = null, blocked = null, pageZoomed = null, pad = null }) {
-    this.pad = pad; // no picture, only a trackpad: { speed(), button(b, down) } (pad.js)
+    this.pad = pad; // no picture, only a trackpad: { speed(), button(b, down), holds() } (pad.js)
     this.blocked = blocked; // page UI is in use: nothing goes to the host
     this.pageZoomed = pageZoomed; // touches move the page back, not the host
     this.session = session;
@@ -110,6 +110,7 @@ export class InputCapture {
       move: (dx, dy) => this.touchMove(dx, dy),
       moveTo: (x, y, reliable) => this.touchMoveTo(x, y, reliable),
       button: (b, down) => (this.pad ? this.pad.button(b, down) : this.touchButton(b, down)),
+      holds: () => !!this.pad?.holds(),
       wheel: (dx, dy) => {
         const b = this.touchBatch;
         if (b) {

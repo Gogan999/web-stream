@@ -30,6 +30,30 @@ test('trackpad: tap clicks, drag moves without clicking', () => {
   assert.deepEqual(log, [['move', 15, 0], ['move', 5, -5]]);
 });
 
+test('trackpad: while a button on the screen is held a finger only moves, after a rest and after a tap', () => {
+  const { g, log } = rig('trackpad');
+  let held = true;
+  g.out.holds = () => held;
+  g.down(1, 100, 100, 0);
+  g.tick(HOLD_MS);
+  g.move(1, 100, 104, 600);
+  held = false;
+  g.tick(700);
+  g.move(1, 100, 120, 710);
+  g.up(1, 800);
+  assert.deepEqual(log.splice(0), [['move', 0, 4], ['move', 0, 16]]);
+  // Tap, then drag.
+  g.down(1, 100, 100, 2000);
+  g.up(1, 2050);
+  log.length = 0;
+  held = true;
+  g.down(1, 100, 100, 2100);
+  g.move(1, 100, 130, 2110);
+  g.move(1, 100, 140, 2300);
+  g.up(1, 2400);
+  assert.deepEqual(log, [['move', 0, 30], ['move', 0, 10]]);
+});
+
 test('trackpad: hold then drag drags with the left button', () => {
   const { g, log } = rig('trackpad');
   g.down(1, 100, 100, 0);

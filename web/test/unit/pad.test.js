@@ -54,6 +54,20 @@ test('letting go releases every button once, and the fingers still down hold not
   assert.deepEqual(take(), ['+0']);
 });
 
+test('whether anyone else holds a button: a finger on it, not the pad\'s own drag', () => {
+  const { held } = buttons();
+  assert.equal(held.heldWithout('gesture'), false);
+  held.press(0, 'gesture');
+  assert.equal(held.heldWithout('gesture'), false);
+  held.press(0, 1);
+  assert.equal(held.heldWithout('gesture'), true);
+  held.lift(1);
+  held.press(2, 1);
+  assert.equal(held.heldWithout('gesture'), true);
+  held.forget();
+  assert.equal(held.heldWithout('gesture'), false);
+});
+
 test('once the PC let go of everything nothing more is sent, but the buttons look released', () => {
   const { held, take, shown } = buttons();
   held.press(0, 1);
@@ -77,7 +91,18 @@ test('a tap counts as the finger lifts, not after it slid away or was cancelled'
   assert.equal(taps.end(1, 100, 100, 0), null, 'cancelled');
   taps.start(1, 'mute', 100, 100);
   taps.forget();
-  assert.equal(taps.end(1, 100, 100, 0), null, 'the PC is gone');
+  assert.equal(taps.end(1, 100, 100, 5000), null, 'the PC is gone');
+  assert.equal(taps.stands('mute', 5010), false, 'nor does its click count');
+  assert.equal(taps.stands('mute', 6000), true);
+  taps.start(1, 'mute', 100, 100);
+  assert.equal(taps.end(1, 100, 100, 7000), 'mute', 'the next tap does');
+  taps.start(1, 'mute', 100, 100);
+  taps.start(2, 'next', 200, 100);
+  taps.spend(2);
+  taps.spend(9);
+  assert.equal(taps.end(2, 200, 100, 8000), null);
+  assert.equal(taps.stands('next', 8010), false);
+  assert.equal(taps.end(1, 100, 100, 8000), 'mute');
   // Two fingers on two keys.
   taps.start(1, 'mute', 100, 100);
   taps.start(2, 'next', 200, 100);

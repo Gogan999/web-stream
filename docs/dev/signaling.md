@@ -221,7 +221,8 @@ The host is always the offerer.
   `receiver.jitterBufferTarget = 25`: from a single packet a browser cannot
   build up a buffer, and the first one to come late would be heard. The web
   client sets this transceiver's direction to `sendrecv` before
-  `createAnswer` and adds or removes the mic later with
+  `createAnswer` (not in a session with `media=none`, where it stays
+  `recvonly`) and adds or removes the mic later with
   `transceiver.sender.replaceTrack(micTrack | null)`, so no new offer is
   needed.
 - **Data channels**, opened by the host (handle them in `ondatachannel` by

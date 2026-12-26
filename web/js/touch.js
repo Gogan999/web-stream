@@ -38,6 +38,9 @@ export const GESTURES = {
   ],
 };
 
+// Trackpad only (pad.js): there is no picture to zoom.
+export const PAD_GESTURES = GESTURES.trackpad.filter(([gesture]) => gesture !== 'Pinch');
+
 const LEFT = 0;
 const RIGHT = 2;
 const MIDDLE = 1;
@@ -147,16 +150,23 @@ export class TouchGestures {
 
   // Would leaving 'pending' by moving press a button?
   get presses() {
-    return this.mode === 'direct' || this.tapDrag;
+    return this.mode === 'direct' || this.tapDrags;
+  }
+
+  // Tap, then drag: not while a button on the screen is held (pad.js), when a finger on the pad only
+  // moves. Left would stay down after that button's own finger had let go of it.
+  get tapDrags() {
+    return this.tapDrag && !this.out.holds?.();
   }
 
   // The finger moved past the slop: from where it landed to where it is now.
   startMove(p) {
     this.slid = false;
     if (this.mode === 'trackpad') {
-      this.state = this.tapDrag ? 'holding' : 'moving';
+      const drags = this.tapDrags;
+      this.state = drags ? 'holding' : 'moving';
       this.out.move(p.x - p.sx, p.y - p.sy);
-      if (this.tapDrag) this.pressLeft();
+      if (drags) this.pressLeft();
     } else {
       this.state = 'dragging';
       this.out.moveTo(p.sx, p.sy, true); // the drag starts where the finger landed
@@ -207,6 +217,11 @@ export class TouchGestures {
       return;
     }
     if (t - this.t0 < HOLD_MS) return;
+    // As above: resting before a drag that a button on the screen holds is no press of its own.
+    if (this.out.holds?.()) {
+      this.state = 'moving';
+      return;
+    }
     this.out.haptic?.();
     if (this.mode === 'trackpad') {
       this.state = 'holding';

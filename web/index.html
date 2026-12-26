@@ -105,7 +105,6 @@
   </div>
   <p id="pad-hint" hidden><span>Drag to move.</span> <span>Tap to click.</span> <span>Two fingers scroll.</span></p>
   <div id="pad" role="group" aria-label="Trackpad" hidden>
-    <button id="pad-left" type="button" data-button="0">Left</button>
     <div id="pad-media" role="group" aria-label="Media keys">
       <button type="button" data-media="AudioVolumeDown" aria-label="Volume down"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="solid" d="M4 9.5H7.5L12 5.5V18.5L7.5 14.5H4Z"></path><path d="M16 12H21"></path></svg></button>
       <button type="button" data-media="AudioVolumeMute" aria-label="Mute"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="solid" d="M4 9.5H7.5L12 5.5V18.5L7.5 14.5H4Z"></path><path d="M16 9.5 21 14.5M21 9.5 16 14.5"></path></svg></button>
@@ -114,7 +113,8 @@
       <button type="button" data-media="MediaPlayPause" aria-label="Play or pause"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="solid" d="M4 6V18L13 12Z"></path><path d="M16.5 6V18M20.5 6V18"></path></svg></button>
       <button type="button" data-media="MediaTrackNext" aria-label="Next track"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="solid" d="M6 6V18L15.5 12Z"></path><path d="M18 6V18"></path></svg></button>
     </div>
-    <button id="pad-right" type="button" data-button="2">Right</button>
+    <button id="pad-left" type="button" data-button="0" aria-label="Left mouse button">Left</button>
+    <button id="pad-right" type="button" data-button="2" aria-label="Right mouse button">Right</button>
   </div>
   <div id="scrim"></div>
   <button id="fs-settings" type="button" aria-expanded="false" aria-controls="more" title="Settings (Ctrl+Alt+Shift+O)" hidden>Settings</button>

@@ -20,7 +20,7 @@ import { StallWatchdog, POLL_MS, watchdogOptions } from './watchdog.js';
 import { ClientReporter } from './telemetry.js';
 import { detectDecoders } from './decoders.js';
 import { stageView, phaseOf, UNSURE } from './connection.js';
-import { GESTURES, SLOP_PX } from './touch.js';
+import { GESTURES, PAD_GESTURES, SLOP_PX } from './touch.js';
 import { BUTTON_PX, ENTRIES, LEAST_PX, barLook, buttonPlace, buttonRoom, disconnectSide, dragPlace, entryLook, helpPlace, linePlace, lineTime, listPlace, listSize, parkedPlace, placeAt } from './menu.js';
 import { loadUi, saveUi } from './uistate.js';
 import { MouseButtons, Taps, padBars } from './pad.js';
@@ -553,6 +553,7 @@ async function connect(next = target, pad = null) {
     pad: media ? null : {
       speed: () => settings.padSpeed,
       button: (b, down) => (down ? mouseButtons.press(b, 'gesture') : mouseButtons.release(b, 'gesture')),
+      holds: () => mouseButtons.heldWithout('gesture'),
     },
     displaySize: () => host?.displays.find((d) => d.id === host.active) ?? null,
     displaySize2: () => displayById(host?.second),
@@ -902,7 +903,7 @@ function showMouseLabel() {
   ui.mouseToggle.title = touch
     ? 'Trackpad: drag moves the pointer. Direct: the pointer goes where you touch.'
     : 'Game: the mouse is captured and moves relatively. Desktop: the pointer follows yours. Ctrl+Alt+Shift+M';
-  showGestures(relative ? 'trackpad' : 'direct');
+  showGestures(padShown() || relative ? 'trackpad' : 'direct');
 }
 // The gestures of the current touch mode, in Settings and on the card.
 function showGestures(mode) {
@@ -910,7 +911,7 @@ function showGestures(mode) {
   ui.gestureHead.textContent = `Touch gestures (${name})`;
   ui.gestureTitle.textContent = `${name} gestures`;
   for (const list of [ui.gestureList, ui.gestureRows]) {
-    list.replaceChildren(...GESTURES[mode].flatMap(([gesture, does]) => [
+    list.replaceChildren(...(padShown() ? PAD_GESTURES : GESTURES[mode]).flatMap(([gesture, does]) => [
       Object.assign(document.createElement('dt'), { textContent: gesture }),
       Object.assign(document.createElement('dd'), { textContent: does }),
     ]));
@@ -2291,9 +2292,14 @@ function showPad() {
   document.body.classList.toggle('pad', on);
   ui.padHint.hidden = !on || padTouched;
   for (const b of ui.pad.querySelectorAll('button')) b.disabled = retrying();
-  // Neither has anything to work on.
-  for (const el of [ui.autotune, ui.statsToggle]) el.disabled = on;
-  if (changed) placeMenu();
+  // None has anything to work on.
+  for (const el of [ui.autotune, ui.statsToggle, ui.mic]) el.disabled = on;
+  if (!changed) return;
+  // Nor has the second monitor's choice, which would go on showing the last picture's.
+  if (on) fillSecond([], null);
+  showMouseLabel();
+  // Gliding if the button goes to or from where it waits (repark), as with a picture.
+  placeMenu(canPark() && parked === hostThere());
 }
 ui.video.addEventListener('pointerdown', () => {
   if (padTouched || !padShown()) return;
@@ -2309,13 +2315,14 @@ function pressMedia(name) {
 ui.pad.addEventListener('pointerdown', (e) => {
   const button = e.target.closest('button');
   // The other mouse buttons press nothing, and a zoomed page moves under the finger.
-  if (!button || button.disabled || e.button || pageZoomed()) return;
+  if (!button || e.button || pageZoomed()) return;
   const { media } = button.dataset;
-  if (media) mediaTaps.start(e.pointerId, media, e.clientX, e.clientY);
-  else {
+  mediaTaps.start(e.pointerId, media ?? button.id, e.clientX, e.clientY);
+  // Grey while reconnecting. It can be back before the finger lifts, which then presses nothing.
+  if (button.disabled) mediaTaps.spend(e.pointerId);
+  else if (!media) {
     // A mouse that slides off keeps holding it, as a finger does.
     button.setPointerCapture?.(e.pointerId);
-    mediaTaps.start(e.pointerId, button.id, e.clientX, e.clientY);
     mouseButtons.press(Number(button.dataset.button), e.pointerId);
   }
 });
@@ -2324,12 +2331,15 @@ document.addEventListener('pointerup', (e) => {
   const key = mediaTaps.end(e.pointerId, e.clientX, e.clientY, performance.now());
   if (key && !key.startsWith('pad-')) pressMedia(key);
 });
-for (const [el, ev] of [[document, 'pointercancel'], [ui.pad, 'lostpointercapture']]) {
-  el.addEventListener(ev, (e) => {
-    mouseButtons.lift(e.pointerId);
-    mediaTaps.cancel(e.pointerId);
-  });
-}
+document.addEventListener('pointercancel', (e) => {
+  mouseButtons.lift(e.pointerId);
+  mediaTaps.cancel(e.pointerId);
+});
+// Also as the buttons go from under a finger that is still down.
+ui.pad.addEventListener('lostpointercapture', (e) => {
+  mouseButtons.lift(e.pointerId);
+  mediaTaps.spend(e.pointerId);
+});
 // From a keyboard or a screen reader. A finger's has done its work.
 ui.pad.addEventListener('click', (e) => {
   const button = e.target.closest('button');

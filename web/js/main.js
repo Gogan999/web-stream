@@ -2324,6 +2324,7 @@ ui.pad.addEventListener('pointerdown', (e) => {
     // A mouse that slides off keeps holding it, as a finger does.
     button.setPointerCapture?.(e.pointerId);
     mouseButtons.press(Number(button.dataset.button), e.pointerId);
+    input?.gestures.screenButton();
   }
 });
 document.addEventListener('pointerup', (e) => {

@@ -232,6 +232,14 @@ export class TouchGestures {
     }
   }
 
+  // A button on the screen went down (pad.js): from here on that one holds, and the finger only moves.
+  // Otherwise a finger that rested on the pad before would keep Left down after that button is let go.
+  screenButton() {
+    if (this.state !== 'holding') return;
+    this.state = 'moving';
+    this.releaseLeft();
+  }
+
   // pointercancel, blur, mode change: let go of anything held.
   cancel() {
     this.releaseLeft();

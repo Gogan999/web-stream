@@ -182,6 +182,18 @@ test('a tap on the pad does not end a drag that Left holds', async () => {
   assert.deepEqual(page.took(), ['-Left']);
 });
 
+test('Left lets go with its own finger, also when another rested on the pad first', async () => {
+  const page = await openPad();
+  page.took();
+  page.$('video').fire('pointerdown', { pointerType: 'touch', pointerId: 5, button: 0, clientX: 100, clientY: 100 });
+  await page.clock.advance(600);
+  assert.deepEqual(page.took(), ['+Left'], 'touch and hold');
+  page.$('pad-left').fire('pointerdown', FINGER);
+  assert.deepEqual(page.took(), [], 'still the one press');
+  page.document.body.fire('pointerup', FINGER);
+  assert.deepEqual(page.took(), ['-Left']);
+});
+
 const EXITS = {
   'opening the list': (page) => page.click('menu-button'),
   'opening Settings': (page) => page.click('more-toggle'),

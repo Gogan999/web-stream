@@ -54,6 +54,22 @@ test('trackpad: while a button on the screen is held a finger only moves, after 
   assert.deepEqual(log, [['move', 0, 30], ['move', 0, 10]]);
 });
 
+test('trackpad: a button on the screen takes over from a finger that rested first', () => {
+  const { g, log } = rig('trackpad');
+  g.down(1, 100, 100, 0);
+  g.tick(HOLD_MS);
+  assert.deepEqual(log.splice(0), [['haptic'], ['down', 0]]);
+  g.screenButton();
+  g.move(1, 100, 110, 700);
+  g.up(1, 800);
+  assert.deepEqual(log.splice(0), [['up', 0], ['move', 0, 10]]);
+  // Any other finger is left as it is: here the tap still clicks.
+  g.down(1, 100, 100, 5000);
+  g.screenButton();
+  g.up(1, 5050);
+  assert.deepEqual(log, [['down', 0], ['up', 0]]);
+});
+
 test('trackpad: hold then drag drags with the left button', () => {
   const { g, log } = rig('trackpad');
   g.down(1, 100, 100, 0);

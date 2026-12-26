@@ -6,7 +6,9 @@
 * { box-sizing: border-box; }
 /* Page pinch zoom stays for accessibility; double-tap zoom, which fires by accident, does not. */
 html { touch-action: manipulation; }
-:focus-visible { outline: 2px solid #8bb4ff; outline-offset: 2px; }
+:focus-visible, .keyed:focus { outline: 2px solid #8bb4ff; outline-offset: 2px; }
+/* Focused by script after a tap (main.js). */
+.quiet:focus-visible { outline: none; }
 [hidden] { display: none !important; }
 html, body { margin: 0; height: 100%; background: #000; color: #ddd; font: 13px system-ui, sans-serif; }
 body { display: flex; flex-direction: column; height: 100vh; height: var(--app-height, 100dvh); overscroll-behavior: none; }
@@ -35,7 +37,7 @@ body.more-open #more, body.files-open #files, body.menu-open #menu { display: bl
 /* In fullscreen, Settings leaves its button in sight: the desktop's above it, on a touch screen the
    menu button, which closes it, below or beside it (main.js). */
 #stage > #more { --top: calc(max(6px, var(--sat)) + 42px); top: var(--top); max-height: calc(100% - var(--top) - max(6px, var(--sab))); }
-body.touch #stage > #more { --top: max(6px, var(--sat)); right: max(8px, var(--sar), var(--button-right, 0px)); max-height: calc(100% - var(--top) - max(6px, var(--sab), var(--button-bottom, 0px))); }
+body.touch #stage > #more { --top: max(6px, var(--sat), var(--button-top, 0px)); --left: max(8px, var(--sal), var(--button-left, 0px)); --right: max(8px, var(--sar), var(--button-right, 0px)); right: var(--right); max-width: calc(100% - var(--left) - var(--right)); max-height: calc(100% - var(--top) - max(6px, var(--sab), var(--button-bottom, 0px))); }
 .panel section { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 8px 0; border-bottom: 1px solid #2c2c2c; }
 .panel section:last-child { border-bottom: 0; }
 .panel h2 { margin: 0; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: #a8a8a8; }
@@ -55,7 +57,7 @@ body.touch #stage > #more { --top: max(6px, var(--sat)); right: max(8px, var(--s
 .gestures { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 0; font-size: 12px; line-height: 1.35; }
 .gestures dt { color: #eee; }
 .gestures dd { margin: 0; color: #aaa; }
-body:not(.touch) #gestures { display: none; }
+body:not(.touch) :is(#gestures, #menu-side-setting) { display: none; }
 #files { width: 360px; }
 
 /* No live picture: what is going on and the one next step, in the middle of the stage. */
@@ -64,7 +66,7 @@ body:not(.touch) #gestures { display: none; }
 body.touch #stage-connect { padding-top: calc(var(--stage-top, 0px) + 12px); }
 /* Upright, a long list of PCs can be scrolled clear of the menu button. */
 @media (orientation: portrait) {
-  body.touch #stage-connect { padding-bottom: calc(var(--button-bottom, 0px) + 8px); }
+  body.touch #stage-connect { padding-top: max(calc(var(--stage-top, 0px) + 12px), calc(var(--button-top, 0px) + 8px)); padding-bottom: calc(var(--button-bottom, 0px) + 8px); }
 }
 /* With a session up, the message lies over the stream: only what it shows takes presses. */
 body.connected #stage-connect { pointer-events: none; background: rgba(0, 0, 0, .65); }
@@ -136,13 +138,27 @@ body.immersive { --stage-top: var(--sat); }
 /* What the notch and the home indicator leave of the stage, for main.js to measure. */
 #safe-area { position: absolute; top: var(--stage-top, 0px); right: var(--sar); bottom: var(--sab); left: var(--sal); visibility: hidden; pointer-events: none; }
 /* Placed by main.js. No page zoom from the stream's own controls. */
-#menu-button { display: none; position: absolute; z-index: 1; width: 44px; height: 44px; padding: 0; border: 1px solid rgba(255, 255, 255, .45); border-radius: 50%; background: rgba(30, 30, 30, .78); touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
-#menu-button svg { display: block; width: 20px; height: 20px; margin: auto; stroke: #fff; stroke-width: 2; stroke-linecap: round; fill: none; }
+#menu-button { display: none; position: absolute; z-index: 1; left: 0; top: 0; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 50%; background: none; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+/* What is seen of it. All 44 px take the touch, also where this is smaller. */
+#menu-button::before { content: ''; position: absolute; inset: 0; border: 1px solid rgba(255, 255, 255, .45); border-radius: 50%; background: rgba(30, 30, 30, .78); }
+#menu-button.drag::before { background: rgba(61, 79, 107, .95); }
+/* Not used for a while (main.js), over a live picture: 36 px and faint. */
+@media not all and (prefers-contrast: more) {
+  body:not(.staged, .menu-open, .more-open) #menu-button.idle:is(.quiet, :not(:focus-visible, .keyed:focus))::before { background: rgb(30, 30, 30); opacity: .5; transform: scale(.82); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  #menu-button.glide { transition: transform .15s ease-out; }
+  #menu-button::before { transition: transform .2s, opacity .2s, background-color .2s; }
+}
+#menu-button svg { position: relative; display: block; width: 20px; height: 20px; margin: auto; stroke: #fff; stroke-width: 2; stroke-linecap: round; fill: none; }
 body.touch #menu-button { display: block; }
 /* In a window, Settings and Files cover the place and close from the toolbar. */
 body:not(.immersive):is(.more-open, .files-open) #menu-button { display: none; }
 /* It closes what is open. */
 body:not(.menu-open, .more-open) #menu-button .cross, body:is(.menu-open, .more-open) #menu-button .lines { display: none; }
+/* The first-time help beside it. A tap on it puts it away. */
+#menu-help { position: absolute; z-index: 1; width: 184px; padding: 8px 10px; font-size: 14px; line-height: 1.35; color: #eee; background: #263045; border: 1px solid #5d7399; border-radius: 8px; cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+body:is(.menu-open, .more-open, .files-open) #menu-help { display: none; }
 #menu { right: auto; padding: 8px; border-radius: 8px; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
 #menu .group { display: grid; grid-template-columns: repeat(var(--columns, 2), 1fr); gap: 5px; }
 /* A group with nothing to offer takes no room. */
@@ -159,7 +175,7 @@ body:not(.menu-open, .more-open) #menu-button .cross, body:is(.menu-open, .more-
 #keys .fkeys button:focus-visible { outline-offset: -3px; }
 body.touch #fullscreen { display: none; }
 /* A page the user has zoomed takes its pinch and pans back everywhere, to get out again. */
-body.page-zoomed :is(#view, #video, #video2, #menu-button, #menu, #keys, #keys .fkeys, #scrim) { touch-action: auto; }
+body.page-zoomed :is(#view, #video, #video2, #menu-button, #menu-help, #menu, #keys, #keys .fkeys, #scrim) { touch-action: auto; }
 
 /* The first touch connection's gesture list: low on the stage, clear of the middle of the picture and,
    upright, of the menu button beside it. */
@@ -169,10 +185,12 @@ body.page-zoomed :is(#view, #video, #video2, #menu-button, #menu, #keys, #keys .
 #gesture-ok { font: 14px system-ui, sans-serif; color: #fff; background: #3d4f6b; border: 1px solid #5d7399; border-radius: 6px; min-width: 64px; min-height: 44px; }
 @media (orientation: portrait) {
   #gesture-card { right: calc(max(8px, var(--sar)) + 52px); }
+  [data-button-side="left"] > #gesture-card { left: calc(max(8px, var(--sal)) + 52px); right: max(8px, var(--sar)); }
 }
-/* Held sideways the picture is as tall as the stage: to one side of it. */
-@media (max-height: 500px) {
+/* Held sideways the picture is as tall as the stage: to one side of it, away from the button. */
+@media (orientation: landscape) and (max-height: 500px) {
   #gesture-card { right: auto; width: 270px; max-height: calc(100% - 16px); margin: 0; }
+  [data-button-side="left"] > #gesture-card { left: auto; right: max(8px, var(--sar)); }
 }
 
 /* Over the stream and its keys while a panel is open: a tap or click there closes the panel and goes no further.
@@ -189,6 +207,7 @@ body.fake-fs #bar { display: none; }
 /* Touch screens: controls get finger-sized, the panel spans a narrow screen, no hotkey hint. */
 @media (max-width: 480px) {
   .panel:not(#menu) { left: max(8px, var(--sal)); width: auto !important; }
+  body.touch #stage > #more { left: var(--left); }
   /* A phone's toolbar: shorter buttons, and the status takes a line of its own if it must. */
   #bar { flex-wrap: wrap; gap: 4px; }
   #status { flex: 1 1 60px; }

@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { hidUsage } from '../../js/keymap.js';
 import { SENTINEL } from '../../js/softkeys.js';
+import { FakeResizeObserver } from '../lib/fake-dom.js';
 import { HOME, LINK, openPage } from '../lib/fake-page.js';
 
 const page = await openPage({ url: `${HOME}/#pair=${LINK}`, pcs: {}, touch: true });
@@ -162,7 +163,7 @@ test('Paste shares the clipboard first, or types it when the host does not take 
 });
 
 test('a tap leaves the focus where it was; a keyboard or a screen reader gets the first control', async () => {
-  const finger = { pointerType: 'touch', pointerId: 7 };
+  const finger = { pointerType: 'touch', pointerId: 7, clientX: 0, clientY: 0 };
   const button = page.$('menu-button');
   const inside = (panel) => page.$(panel).contains(page.document.activeElement);
   // Presses the button, opens the list with what follows, and says whether the focus went in.
@@ -177,9 +178,10 @@ test('a tap leaves the focus where it was; a keyboard or a screen reader gets th
     return went;
   };
   const lifted = () => page.document.body.fire('pointerup', finger);
+  const slid = () => button.fire('pointermove', { ...finger, clientX: 11, clientY: 0 });
   assert.equal(await opens(lifted), false, 'a tap');
   // Presses that gave no click: the next one is not theirs.
-  assert.equal(await opens(lifted, () => page.clock.advance(1000)), true, 'after a finger that slid off');
+  assert.equal(await opens(slid, lifted, () => page.clock.advance(1000)), true, 'after a finger that slid off');
   assert.equal(await opens(() => button.fire('pointercancel', finger)), true, 'after a cancelled touch');
   assert.equal(await opens(() => page.document.body.fire('pointerup', { ...finger, pointerId: 8 }), () => page.clock.advance(1000)), false, "another finger's lift is not its own");
 
@@ -197,7 +199,7 @@ test('a tap leaves the focus where it was; a keyboard or a screen reader gets th
 });
 
 test('a press on the button or an entry takes no focus, which would close the keyboard', () => {
-  for (const id of ['menu-button', 'kbd-toggle', 'menu']) {
+  for (const id of ['menu-button', 'menu-help', 'kbd-toggle', 'menu']) {
     for (const ev of ['pointerdown', 'mousedown']) assert.equal(page.$(id).fire(ev, { pointerType: 'touch' }).defaultPrevented, true, `${ev} on ${id}`);
     page.$(id).fire('pointercancel', { pointerType: 'touch' });
   }
@@ -268,6 +270,159 @@ test('where fullscreen is refused the page fills the window itself, with Setting
   assert.equal(page.document.activeElement.id, 'menu-button');
   await pick('touch-fullscreen');
   assert.equal(page.has('immersive'), false);
+});
+
+test('the menu button acts as the finger lifts, once, whether a click follows or not', async () => {
+  const button = page.$('menu-button');
+  const finger = { pointerType: 'touch', pointerId: 7, clientX: 100, clientY: 100 };
+  const tap = () => { for (const ev of ['pointerdown', 'pointerup', 'lostpointercapture']) button.fire(ev, finger); };
+  tap();
+  assert.equal(page.has('menu-open'), true, 'no click yet');
+  await page.click('menu-button');
+  assert.equal(page.has('menu-open'), true, 'and none left for it to do');
+  await page.click('menu-button');
+  assert.equal(page.has('menu-open'), false, 'the next one is its own');
+  // A tap that brings no click, and another right after it.
+  tap();
+  tap();
+  assert.equal(page.has('menu-open'), false);
+  tap();
+  assert.equal(page.has('menu-open'), true);
+  // Gone without a lift or a cancel, the finger does nothing and the next one counts.
+  button.fire('pointerdown', finger);
+  button.fire('lostpointercapture', finger);
+  assert.equal(page.has('menu-open'), true);
+  tap();
+  assert.equal(page.has('menu-open'), false);
+  await page.clock.advance(1000);
+});
+
+test('focus given back after a tap is quiet until a key is pressed or the focus goes', async () => {
+  const button = page.$('menu-button');
+  const finger = { pointerType: 'touch', pointerId: 7, clientX: 100, clientY: 100 };
+  const tap = (el) => { for (const ev of ['pointerdown', 'pointerup']) el.fire(ev, finger); };
+  const quiet = () => [page.document.activeElement === button, button.classList.has('quiet'), button.classList.has('keyed')];
+  page.$('stage').focus();
+  tap(button);
+  tap(button);
+  assert.deepEqual(quiet(), [true, true, false], 'closed by a tap');
+  button.fire('blur');
+  assert.deepEqual(quiet(), [true, true, false], 'the app was away for a while');
+  button.fire('keydown', { key: 'Shift' });
+  assert.deepEqual(quiet(), [true, false, true], 'a key');
+  tap(button);
+  assert.deepEqual(quiet(), [true, true, false], 'a finger again');
+  tap(button);
+  page.$('stage').focus();
+  assert.deepEqual(quiet(), [false, false, false], 'the focus went on');
+  // Opened and closed with a keyboard.
+  button.focus();
+  button.fire('keydown', { key: 'Enter' });
+  await page.click('menu-button');
+  page.document.activeElement.fire('keydown', { key: 'Escape' });
+  assert.deepEqual(quiet(), [true, false, true]);
+  await page.clock.advance(1000);
+});
+
+test('the menu button counts as unused 3 s after its last use', async () => {
+  const button = page.$('menu-button');
+  await page.click('menu-button');
+  await page.click('menu-button');
+  await page.clock.advance(2999);
+  assert.equal(button.classList.has('idle'), false);
+  await page.clock.advance(1);
+  assert.equal(button.classList.has('idle'), true);
+  button.fire('pointerdown', { pointerType: 'touch', pointerId: 7, clientX: 9, clientY: 9 });
+  assert.equal(button.classList.has('idle'), false);
+  button.fire('pointercancel', { pointerType: 'touch', pointerId: 7 });
+  // Closing the list is a use too, however it is closed.
+  await page.click('menu-button');
+  await page.clock.advance(4000);
+  assert.equal(button.classList.has('idle'), true);
+  page.document.body.fire('keydown', { key: 'Escape' });
+  assert.equal(button.classList.has('idle'), false);
+});
+
+test('a drag opens nothing and is kept, apart from the stream settings; Reset forgets it', async () => {
+  const button = page.$('menu-button');
+  const at = (x, y, pointerId = 7) => ({ pointerType: 'touch', pointerId, clientX: x, clientY: y });
+  const settings = page.storage.get('ws-stream-settings');
+  FakeResizeObserver.resized(page.$('stage'));
+  // The stage is 1280 by 720 here, and the button starts at 1242,493.
+  const still = button.style.transform;
+  assert.match(still, /^translate\(/);
+  button.fire('pointerdown', at(1240, 490));
+  button.fire('pointermove', at(1231, 490));
+  assert.equal(button.style.transform, still, '9 px');
+  button.fire('pointermove', at(200, 357));
+  button.fire('pointerdown', at(5, 5, 8));
+  button.fire('pointermove', at(1200, 5, 8));
+  button.fire('pointerup', at(1200, 5, 8));
+  assert.equal(page.has('menu-open'), false, 'a second finger is not heard');
+  button.fire('pointerup', at(200, 357));
+  await page.click('menu-button');
+  assert.equal(page.has('menu-open'), false, 'nor the click after a drag');
+  assert.deepEqual(page.saved('ws-ui'), { v: 1, button: { upright: null, sideways: { side: 'left', y: 0.5 } }, seen: { button: true, handle: false } });
+  assert.equal(page.storage.get('ws-stream-settings'), settings);
+  await page.click('menu-side');
+  assert.deepEqual(page.saved('ws-ui').button.sideways, { side: 'right', y: (493 - 30) / 660 });
+  button.fire('pointerdown', at(1240, 490));
+  button.fire('pointermove', at(1240, 200));
+  button.fire('pointerup', at(1240, 200));
+  await page.clock.advance(1000);
+  assert.notEqual(button.style.transform, still);
+  await page.click('reset-settings');
+  assert.deepEqual(page.saved('ws-ui').button, { upright: null, sideways: null });
+  assert.equal(button.style.transform, still, 'at once');
+});
+
+test('a drag cut short by a key, a shortcut or a click leaves the button at its side', async () => {
+  const button = page.$('menu-button');
+  const at = (x, y) => ({ pointerType: 'touch', pointerId: 7, clientX: x, clientY: y });
+  const cut = async (name, how) => {
+    button.fire('pointerdown', at(1240, 490));
+    button.fire('pointermove', at(700, 350));
+    assert.equal(button.classList.has('drag'), true, name);
+    await how();
+    assert.equal(button.classList.has('drag'), false, name);
+    assert.match(button.style.transform, /^translate\(1220px, /, name);
+    assert.equal(page.saved('ws-ui').button.sideways.side, 'right', name);
+    const { transform } = button.style;
+    button.fire('pointermove', at(300, 200));
+    assert.equal(button.style.transform, transform, `${name}: the finger has lost it`);
+  };
+  const end = async () => {
+    button.fire('pointerup', at(300, 200));
+    await page.clock.advance(1000);
+  };
+  await cut('a key', () => button.fire('keydown', { key: 'a' }));
+  button.fire('pointerup', at(300, 200));
+  await page.click('menu-button');
+  assert.equal(page.has('menu-open'), false, 'the click after it is the drag\'s');
+  await page.clock.advance(1000);
+  await cut('the shortcut', () => page.hotkey('KeyB'));
+  assert.equal(page.has('menu-open'), true);
+  // An entry pressed while the finger is still down.
+  page.$('kbd-toggle').fire('pointerdown', { ...at(1000, 300), pointerId: 8 });
+  page.$('kbd-toggle').fire('pointercancel', { ...at(1000, 300), pointerId: 8 });
+  page.document.body.fire('keydown', { key: 'Escape' });
+  await end();
+  await cut('a click by script', () => page.click('menu-button'));
+  assert.equal(page.has('menu-open'), false);
+  await end();
+});
+
+test('the button is awake again when the picture goes and when it comes', async () => {
+  const button = page.$('menu-button');
+  await page.clock.advance(4000);
+  assert.equal(button.classList.has('idle'), true);
+  await page.click('connect');
+  assert.equal(button.classList.has('idle'), false, 'gone');
+  await page.clock.advance(4000);
+  assert.equal(button.classList.has('idle'), true);
+  await page.click('connect');
+  await page.goLive();
+  assert.equal(button.classList.has('idle'), false, 'back');
 });
 
 test('a page zoomed by the browser lets go of the host; a keyboard over it shrinks it', () => {

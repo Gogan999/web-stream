@@ -28,6 +28,8 @@ const DISABLED_WITHOUT_HOST = {
 };
 // Not in a narrow touch toolbar; the control named here does the same and is counted itself.
 const REPLACED_ON_PHONE = { fullscreen: 'touch-fullscreen', sas: 'keys-sas', 'mic-toggle': 'mic' };
+// About the menu button, which a mouse does not get: hidden there.
+const TOUCH_ONLY = ['menu-side'];
 
 const VIEWPORTS = [
   { name: 'desktop', roots: ['bar'], context: { viewport: { width: 1280, height: 720 } } },
@@ -124,6 +126,10 @@ for (const { name, roots, context } of VIEWPORTS) {
           continue;
         }
         const where = `${connected ? 'connected' : 'not connected'}: ${c.label}`;
+        if (!context.hasTouch && TOUCH_ONLY.includes(c.id)) {
+          assert.equal(await client.evaluate((id) => getComputedStyle(document.getElementById(id).closest('.setting')).display, c.id), 'none', `${where} is offered`);
+          continue;
+        }
         at = `${where}, restoring the connection after ${Object.keys(counts).at(-1)}`;
         await setConnected(connected).catch(named);
         at = `${where}, closing panels`;
@@ -202,8 +208,9 @@ for (const { name, context, fake } of FULLSCREEN) {
     });
     const enable = () => offer(client, ['autotune-keep', 'diag-save', 'unpair'], ['update-host', 'clip-enabled']);
 
-    const controls = await client.evaluate((selector) => [...document.querySelectorAll(`#more :is(${selector})`)]
-      .map((el) => ({ id: el.id, jump: el.dataset.jump ?? '', tag: el.tagName })), CONTROLS);
+    const controls = (await client.evaluate((selector) => [...document.querySelectorAll(`#more :is(${selector})`)]
+      .map((el) => ({ id: el.id, jump: el.dataset.jump ?? '', tag: el.tagName })), CONTROLS))
+      .filter((c) => touch || !TOUCH_ONLY.includes(c.id));
     assert.ok(controls.length > 25, `only ${controls.length} controls found`);
     for (const c of controls) {
       const where = c.id || c.jump;

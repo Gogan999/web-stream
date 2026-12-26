@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { BUTTON_PX, ENTRIES, buttonPlace, buttonRoom, entryLook, listPlace, listSize } from '../../js/menu.js';
+import { BUTTON_PX, ENTRIES, LEAST_PX, buttonPlace, buttonRoom, dragPlace, entryLook, helpPlace, listPlace, listSize, placeAt } from '../../js/menu.js';
 
 const NONE = { top: 0, right: 0, bottom: 0, left: 0 };
 const NOTCH = { top: 0, right: 47, bottom: 21, left: 47 };
@@ -39,6 +39,85 @@ test('the button is inside the window, above the bottom safe area and clear of t
     else {
       const fromMiddle = place.y - ((s.windowHeight ?? s.height) / 2 - (s.windowTop ?? 0));
       assert.ok(box.right <= s.width - s.safe.right || fromMiddle >= 127, `${s.name}: ${fromMiddle} below the middle`);
+    }
+  }
+});
+
+// Every place a drag can leave the button in, on both sides.
+const PLACES = ['left', 'right'].flatMap((side) => Array.from({ length: 101 }, (_, i) => ({ side, y: i / 100 })));
+
+test('wherever it was left, the button is inside the window, clear of the notch and the edges', () => {
+  for (const s of SCREENS) {
+    for (const place of PLACES) {
+      const at = buttonPlace({ ...s, place });
+      const box = boxOf(at);
+      const where = `${s.name}, ${JSON.stringify(place)}: ${JSON.stringify(box)}`;
+      const edge = place.side === 'left' ? box.left : s.width - box.right;
+      assert.ok(edge >= 8 && edge <= 80, where);
+      assert.ok(box.top >= s.safe.top + (s.upright ? 8 : 20) - 0.01, where);
+      assert.ok(box.bottom <= s.height - s.safe.bottom - 8 + 0.01, where);
+      if (s.upright) assert.equal(edge, s.safe[place.side] + 8, where);
+      const fromMiddle = Math.abs(at.y - ((s.windowHeight ?? s.height) / 2 - (s.windowTop ?? 0)));
+      assert.ok(edge >= s.safe[place.side] || fromMiddle >= 127, `${where}: beside the notch`);
+    }
+  }
+  // Beside the notch it is at the safe area's edge, and above and below in the middle of the strip.
+  const at = (y) => buttonPlace({ width: 844, height: 390, safe: NOTCH, upright: false, place: { side: 'left', y } });
+  assert.equal(at(0.5).x - R, 47);
+  assert.deepEqual([at(0), at(1)].map(({ x }) => Math.round(x)), [38, 38]);
+  assert.equal(at(0).y - R, 20);
+});
+
+test('a place on the screen and the stored one turn into each other', () => {
+  for (const s of SCREENS) {
+    for (const place of PLACES) {
+      const at = buttonPlace({ ...s, place });
+      const again = buttonPlace({ ...s, place: placeAt({ ...s, ...at }) });
+      assert.ok(Math.abs(again.x - at.x) < 0.01 && Math.abs(again.y - at.y) < 0.01, `${s.name}, ${JSON.stringify(place)}: ${JSON.stringify([at, again])}`);
+    }
+  }
+  const screen = { width: 390, height: 844, safe: NONE, upright: true };
+  assert.deepEqual(placeAt({ ...screen, x: 194, y: 422 }), { side: 'left', y: 0.5 });
+  assert.deepEqual(placeAt({ ...screen, x: 196, y: 422 }), { side: 'right', y: 0.5 });
+  assert.deepEqual([-50, 2000].map((y) => placeAt({ ...screen, x: 0, y }).y), [0, 1]);
+  // The stage of a window too small for anything still gives a share.
+  assert.deepEqual(placeAt({ ...screen, height: 40, x: 0, y: 20 }), { side: 'left', y: 0 });
+});
+
+test('a keyboard moves a stored place up only as far as it must, and the toolbar does not move it', () => {
+  const whole = { width: 390, height: 844, safe: NONE, upright: true };
+  const typing = { ...whole, height: 508, windowHeight: 844 };
+  for (const y of [0.2, 0.5]) {
+    const place = { side: 'left', y };
+    assert.deepEqual(buttonPlace({ ...typing, place }), buttonPlace({ ...whole, place }), `${y}: there is room`);
+  }
+  assert.equal(buttonPlace({ ...typing, place: { side: 'left', y: 0.9 } }).y + R, 500);
+  const place = { side: 'right', y: 0.4 };
+  const under = buttonPlace({ ...whole, height: 780, windowHeight: 844, windowTop: 64, place });
+  assert.ok(Math.abs(under.y + 64 - buttonPlace({ ...whole, place }).y) < 0.01);
+  // The least a stage can have and still hold it.
+  const least = { width: 844, height: LEAST_PX, safe: NONE, upright: false, windowHeight: 390 };
+  for (const p of PLACES) assert.deepEqual([buttonPlace({ ...least, place: p }).y - R, LEAST_PX], [20, 72]);
+});
+
+test('under a finger the button stays on the stage', () => {
+  const s = { width: 844, height: 390, safe: NOTCH, upright: false };
+  assert.deepEqual(dragPlace({ ...s, x: 400, y: 200 }), { x: 400, y: 200 });
+  assert.deepEqual(dragPlace({ ...s, x: -9, y: -9 }), { x: 30, y: 42 });
+  assert.deepEqual(dragPlace({ ...s, x: 999, y: 999 }), { x: 814, y: 390 - 21 - 30 });
+});
+
+test('the first-time help is beside the button, inside the safe area', () => {
+  const help = { helpWidth: 184, helpHeight: 60 };
+  for (const s of SCREENS) {
+    for (const place of PLACES) {
+      const button = buttonPlace({ ...s, place });
+      const { left, top } = helpPlace({ button, ...s, ...help });
+      const box = { left, right: left + 184, top, bottom: top + 60 };
+      const where = `${s.name}, ${JSON.stringify(place)}: ${JSON.stringify(box)}`;
+      assert.equal(overlap(box, boxOf(button)), 0, where);
+      assert.ok(box.left >= s.safe.left && box.right <= s.width - s.safe.right, where);
+      assert.ok(box.top >= s.safe.top + 8 - 0.01 && box.bottom <= s.height - s.safe.bottom - 8 + 0.01, where);
     }
   }
 });
@@ -98,6 +177,24 @@ test('the list is inside the safe area, beside or above the button, and scrolls 
   }
 });
 
+test('wherever the button was left, the list is beside it and inside the safe area', () => {
+  for (const s of SCREENS) {
+    for (const place of PLACES) {
+      const button = buttonPlace({ ...s, place });
+      const size = listSize({ button, ...s });
+      for (const listHeight of [120, 316]) {
+        const list = listPlace({ button, ...s, listWidth: size.width, listHeight });
+        const box = { left: list.left, right: list.left + size.width, top: list.top, bottom: list.top + Math.min(listHeight, list.maxHeight) };
+        const where = `${s.name}, ${JSON.stringify(place)}, ${listHeight} high: ${JSON.stringify(box)}`;
+        assert.equal(overlap(box, boxOf(button)), 0, where);
+        assert.ok(box.left >= s.safe.left + 8 - 0.01 && box.right <= s.width - s.safe.right - 8 + 0.01, where);
+        assert.ok(box.top >= s.safe.top + 8 - 0.01 && box.bottom <= s.height - s.safe.bottom - 8 + 0.01, where);
+        assert.ok(size.width >= 250 && list.maxHeight >= 200, `${where}: too small to use`);
+      }
+    }
+  }
+});
+
 test('with the button near the top the list goes below it; with no button, to the top', () => {
   const screen = { width: 390, height: 844, safe: NONE, upright: true };
   const button = { x: 360, y: 60 };
@@ -108,9 +205,14 @@ test('with the button near the top the list goes below it; with no button, to th
   assert.deepEqual(listPlace({ ...desktop, listWidth: size.width, listHeight: 100 }), { left: 380, top: 8, maxHeight: 704 });
 });
 
-test('a panel over the stage leaves the button free', () => {
-  assert.deepEqual(buttonRoom({ button: { x: 360, y: 814 }, width: 390, height: 844, upright: true }), { right: 0, bottom: 60 });
-  assert.deepEqual(buttonRoom({ button: { x: 806, y: 328 }, width: 844, height: 390, upright: false }), { right: 68, bottom: 0 });
+test('a panel over the stage leaves the button free, on the side where that costs less', () => {
+  const none = { top: 0, right: 0, bottom: 0, left: 0 };
+  const upright = { width: 390, height: 844, upright: true };
+  assert.deepEqual(buttonRoom({ button: { x: 360, y: 814 }, ...upright }), { ...none, bottom: 60 });
+  assert.deepEqual(buttonRoom({ button: { x: 30, y: 100 }, ...upright }), { ...none, top: 130 });
+  const sideways = { width: 844, height: 390, upright: false };
+  assert.deepEqual(buttonRoom({ button: { x: 806, y: 328 }, ...sideways }), { ...none, right: 68 });
+  assert.deepEqual(buttonRoom({ button: { x: 38, y: 42 }, ...sideways }), { ...none, left: 68 });
 });
 
 const shown = (state) => ENTRIES.filter((e) => !entryLook(e, state, { open: false, hidden: false }).hidden).map((e) => e.id);

@@ -344,7 +344,7 @@ export class FakeWindow extends FakeTarget {
     super();
     this.document = new FakeDocument(this, html);
     this.visualViewport = Object.assign(new FakeTarget(), { scale: 1, height: 720, offsetTop: 0 });
-    Object.assign(this, { isSecureContext: true, innerHeight: 720, scrollY: 0, closed: false, popupsBlocked: false });
+    Object.assign(this, { isSecureContext: true, innerWidth: 1280, innerHeight: 720, scrollY: 0, closed: false, popupsBlocked: false });
     this.popups = [];
     this.opens = []; // what open() was called with, blocked or not
   }

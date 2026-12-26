@@ -24,27 +24,71 @@ const BELOW_NOTCH = 133;
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
-// The middle of the button. Its usual height, the strip and the notch belong to the whole window,
-// `windowHeight` high with the stage `windowTop` down in it: so the button stays put when the toolbar
-// goes, and where a keyboard takes the lower part of the stage it moves up only as far as it must.
-export function buttonPlace({ width, height, safe, upright, windowHeight = height, windowTop = 0 }) {
-  const lowest = height - safe.bottom - GAP - RADIUS;
-  if (upright) {
-    const usual = windowHeight - windowTop - safe.bottom - UPRIGHT_GAP - RADIUS;
-    return { x: width - safe.right - GAP - RADIUS, y: Math.min(usual, lowest) };
-  }
+// The highest and the lowest the middle of the button may be on the stage.
+const highest = ({ safe, upright }) => safe.top + (upright ? GAP : SIDEWAYS_TOP) + RADIUS;
+const lowest = ({ height, safe }) => height - safe.bottom - GAP - RADIUS;
+// With less than this left of the stage there is no room for the button.
+export const LEAST_PX = SIDEWAYS_TOP + BUTTON_PX + GAP;
+
+// A `screen` is the stage, `width` by `height`, in a window `windowHeight` high, `windowTop` down in
+// it. A stored place { side, y } has its height as a share of what the window allows, whatever takes
+// a part of it for a while: so the button stays put when the toolbar goes, and where a keyboard
+// takes the lower part of the stage it moves up only as far as it must.
+const shareRange = ({ height, safe, windowHeight = height }) => [GAP + RADIUS, windowHeight - safe.bottom - GAP - RADIUS];
+
+// The middle of the button at the stored `place`; without one, at its usual place on the right.
+export function buttonPlace({ place = null, ...screen }) {
+  const { width, height, safe, upright, windowHeight = height, windowTop = 0 } = screen;
+  const side = place?.side ?? 'right';
   const middle = windowHeight / 2 - windowTop;
-  const y = Math.max(safe.top + SIDEWAYS_TOP + RADIUS, Math.min(middle + BELOW_NOTCH, lowest));
-  const strip = (width - Math.min(width, windowHeight * PICTURE)) / 2;
-  let fromEdge = strip >= STRIP_PX ? strip / 2 : EDGE_PX + RADIUS;
-  // The strip reaches into the unsafe area, which is free above and below the notch only.
-  if (safe.right && Math.abs(y - middle) < NOTCH_PX) fromEdge = Math.max(fromEdge, safe.right + RADIUS);
-  return { x: width - fromEdge, y };
+  let y = upright ? windowHeight - windowTop - safe.bottom - UPRIGHT_GAP - RADIUS : middle + BELOW_NOTCH;
+  if (place) {
+    const [from, to] = shareRange(screen);
+    y = from + place.y * (to - from) - windowTop;
+  }
+  y = Math.max(highest(screen), Math.min(y, lowest(screen)));
+  let fromEdge = safe[side] + GAP + RADIUS;
+  if (!upright) {
+    const strip = (width - Math.min(width, windowHeight * PICTURE)) / 2;
+    fromEdge = strip >= STRIP_PX ? strip / 2 : EDGE_PX + RADIUS;
+    // The strip reaches into the unsafe area, which is free above and below the notch only.
+    if (safe[side] && Math.abs(y - middle) < NOTCH_PX) fromEdge = Math.max(fromEdge, safe[side] + RADIUS);
+  }
+  return { x: side === 'left' ? fromEdge : width - fromEdge, y };
 }
 
-// What a panel that spans the stage leaves free for the button: below it upright, beside it sideways.
+// Under a finger the button goes anywhere on the stage that it could be left at, and between.
+export function dragPlace({ x, y, ...screen }) {
+  return {
+    x: clamp(x, GAP + RADIUS, screen.width - GAP - RADIUS),
+    y: Math.max(highest(screen), Math.min(y, lowest(screen))),
+  };
+}
+
+// The place to store for a button let go at x, y: the nearer side, at that height.
+export function placeAt({ x, y, ...screen }) {
+  const [from, to] = shareRange(screen);
+  return { side: x < screen.width / 2 ? 'left' : 'right', y: clamp((y + (screen.windowTop ?? 0) - from) / Math.max(1, to - from), 0, 1) };
+}
+
+// What a panel that spans the stage leaves free for the button: above or below it upright, where
+// the button has less, and beside it sideways.
 export function buttonRoom({ button, width, height, upright }) {
-  return upright ? { right: 0, bottom: height - button.y + RADIUS + GAP } : { right: width - button.x + RADIUS + GAP, bottom: 0 };
+  const { x, y } = button;
+  const room = { top: 0, right: 0, bottom: 0, left: 0 };
+  if (upright && y < height / 2) room.top = y + RADIUS + GAP;
+  else if (upright) room.bottom = height - y + RADIUS + GAP;
+  else if (x < width / 2) room.left = x + RADIUS + GAP;
+  else room.right = width - x + RADIUS + GAP;
+  return room;
+}
+
+// Where the first-time help goes, `helpWidth` by `helpHeight`: beside the button, towards the middle.
+export function helpPlace({ button, width, height, safe, helpWidth, helpHeight }) {
+  return {
+    left: button.x < width / 2 ? button.x + RADIUS + GAP : button.x - RADIUS - GAP - helpWidth,
+    top: Math.max(safe.top + GAP, Math.min(button.y - helpHeight / 2, height - safe.bottom - GAP - helpHeight)),
+  };
 }
 
 // The list's width and columns. `button` is null where none is shown (a mouse, and the shortcut).
@@ -52,7 +96,8 @@ export function listSize({ button, width, safe, upright }) {
   const left = safe.left + GAP;
   const right = width - safe.right - GAP;
   if (button && upright) return { width: Math.min(300, right - left), columns: 2 };
-  const room = button ? Math.min(right, button.x - RADIUS - GAP) - left : right - left;
+  let room = right - left;
+  if (button) room = button.x < width / 2 ? right - Math.max(left, button.x + RADIUS + GAP) : Math.min(right, button.x - RADIUS - GAP) - left;
   const w = Math.min(520, room);
   return { width: w, columns: w < 440 ? 3 : 4 };
 }
@@ -66,16 +111,18 @@ export function listPlace({ button, width, height, safe, upright, listWidth, lis
   const top = safe.top + GAP;
   const bottom = height - safe.bottom - GAP;
   if (!button) return { left: (width - listWidth) / 2, top, maxHeight: bottom - top };
+  const onLeft = button.x < width / 2;
   if (!upright) {
     const maxHeight = bottom - top;
     const shown = Math.min(listHeight, maxHeight);
-    return { left: button.x - RADIUS - GAP - listWidth, top: clamp(button.y - shown / 2, top, bottom - shown), maxHeight };
+    const beside = onLeft ? Math.max(left, button.x + RADIUS + GAP) : button.x - RADIUS - GAP - listWidth;
+    return { left: beside, top: clamp(button.y - shown / 2, top, bottom - shown), maxHeight };
   }
   const above = button.y - RADIUS - GAP - top;
   const below = bottom - button.y - RADIUS - GAP;
   const maxHeight = Math.max(above, below);
   return {
-    left: clamp(button.x + RADIUS - listWidth, left, right - listWidth),
+    left: clamp(onLeft ? button.x - RADIUS : button.x + RADIUS - listWidth, left, right - listWidth),
     top: above >= below ? button.y - RADIUS - GAP - Math.min(listHeight, maxHeight) : button.y + RADIUS + GAP,
     maxHeight,
   };

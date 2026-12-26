@@ -20,8 +20,9 @@ import { StallWatchdog, POLL_MS, watchdogOptions } from './watchdog.js';
 import { ClientReporter } from './telemetry.js';
 import { detectDecoders } from './decoders.js';
 import { stageView, phaseOf, UNSURE } from './connection.js';
-import { GESTURES } from './touch.js';
-import { BUTTON_PX, ENTRIES, buttonPlace, buttonRoom, entryLook, listPlace, listSize } from './menu.js';
+import { GESTURES, SLOP_PX } from './touch.js';
+import { BUTTON_PX, ENTRIES, LEAST_PX, buttonPlace, buttonRoom, dragPlace, entryLook, helpPlace, listPlace, listSize, placeAt } from './menu.js';
+import { loadUi, saveUi } from './uistate.js';
 
 const $ = (id) => document.getElementById(id);
 // First thing: the pairing link's secret leaves the address bar (and history) before anything else
@@ -51,7 +52,7 @@ const ui = {
   addCode: $('add-code'), addConfirm: $('add-confirm'), addCancel: $('add-cancel'), addMsg: $('add-msg'),
   gestureList: $('gesture-list'), gestureHead: $('gesture-head'), gestureCard: $('gesture-card'), gestureTitle: $('gesture-title'), gestureRows: $('gesture-rows'), gestureOk: $('gesture-ok'),
   scrim: $('scrim'), touchSettings: $('touch-settings'), fsSettings: $('fs-settings'), bar: $('bar'), touchEsc: $('touch-esc'),
-  menuButton: $('menu-button'), menu: $('menu'), safeArea: $('safe-area'),
+  menuButton: $('menu-button'), menuHelp: $('menu-help'), menuSide: $('menu-side'), menu: $('menu'), safeArea: $('safe-area'),
   addTrust: $('add-trust'), addTrustHost: $('add-trust-host'), addTrustCa: $('add-trust-ca'), addTrustOpen: $('add-trust-open'),
 };
 
@@ -73,7 +74,7 @@ const pageZoomed = () => document.body.classList.contains('page-zoomed');
 // Safari pinch-zooms the page whatever touch-action says: not from the stream or its controls.
 for (const ev of ['gesturestart', 'gesturechange', 'gestureend']) {
   document.addEventListener(ev, (e) => {
-    if (!pageZoomed() && e.target.closest?.('#view, #menu-button, #menu, #keys, #gesture-card, #scrim')) e.preventDefault();
+    if (!pageZoomed() && e.target.closest?.('#view, #menu-button, #menu-help, #menu, #keys, #gesture-card, #scrim')) e.preventDefault();
   }, { passive: false });
 }
 ui.zoomReset.addEventListener('click', () => zoom.reset());
@@ -105,6 +106,9 @@ const reporter = new ClientReporter({ getPc: () => session?.pc, send: (m) => ses
 let prevSnap = null;
 const frameTimer = new FrameTimer(ui.video);
 const alerts = new Alerts();
+
+// Where the menu button was left, and which help was shown (uistate.js).
+const uiState = loadUi();
 
 // Stream settings and what the host reported.
 const settings = settingsStore.load();
@@ -154,7 +158,34 @@ function showGestureCard() {
     try { settingsStore.pageStorage().setItem(GESTURES_SEEN_KEY, '1'); } catch { }
   }
   ui.gestureCard.hidden = !(live && gestureCardUp);
+  showMenuHelp();
 }
+// Then a word on the menu button, also once per device. It stays until the button is used.
+let menuHelpUp = false;
+// A screen reader hears it after what comes with the picture: said at once it would replace that.
+const HELP_SAY_MS = 1000;
+function showMenuHelp() {
+  const live = connection.phase === 'connected' && hasPicture && ui.gestureCard.hidden;
+  if (live && !uiState.seen.button && isTouch()) {
+    uiState.seen.button = menuHelpUp = true;
+    saveUi(uiState);
+    setTimeout(() => { if (menuHelpUp) ui.announce.textContent = ui.menuHelp.textContent; }, HELP_SAY_MS);
+  }
+  const shows = live && menuHelpUp;
+  if (ui.menuHelp.hidden !== shows) return;
+  ui.menuHelp.hidden = !shows;
+  if (shows) placeMenu();
+}
+function menuButtonUsed() {
+  menuHelpUp = false;
+  // Someone who found it with the card still up needs no telling.
+  if (connection.phase === 'connected' && hasPicture && !uiState.seen.button) {
+    uiState.seen.button = true;
+    saveUi(uiState);
+  }
+  showMenuHelp();
+}
+ui.menuHelp.addEventListener('click', menuButtonUsed);
 ui.gestureOk.addEventListener('click', () => {
   gestureCardUp = false;
   showGestureCard();
@@ -187,7 +218,9 @@ function showStage() {
     const host = ui.stageHost.textContent;
     ui.stageHost.hidden = !host || (!ui.pcs.hidden && targets().some((t) => t.name === host));
   }
-  // Narrow screens drop the toolbar's status while the stage says it (style.css).
+  // Narrow screens drop the toolbar's status while the stage says it, and the menu button is not
+  // faint then (style.css).
+  if (document.body.classList.contains('staged') !== !!view) wakeMenuButton();
   document.body.classList.toggle('staged', !!view);
   // Once per change of state: a PC's name arriving later is not one.
   const key = view ? `${connection.phase}:${connection.code}:${target?.id}` : 'live';
@@ -874,6 +907,9 @@ ui.resetSettings.addEventListener('click', () => {
   setMouseMode(settings.mouseMode);
   if (mic) setMic(false);
   if (matched) ui.matchHost.dispatchEvent(new Event('change'));
+  uiState.button = { upright: null, sideways: null };
+  saveUi(uiState);
+  placeMenu();
   session?.sendControl(settingsStore.audioConfig(settings));
   if (session) applySettings();
   setStatus('Settings reset to defaults', ui.status.dataset.state);
@@ -1167,7 +1203,7 @@ function hotkeyPanel(panel, setOpen) {
   // Pressed in the second monitor's window: the panel is in this one.
   if (open && popout && (held !== document)) window.focus();
   setOpen(open);
-  if (open) controlsOf(panel)[0]?.focus();
+  if (open) focusFirst(panel);
   return open;
 }
 
@@ -1249,6 +1285,8 @@ const controlsOf = (panel) => [...panel.querySelectorAll('button, select, input'
 let panelOpener = null;
 function claimInput(opener) {
   panelOpener = opener;
+  // A shortcut can open a panel during a drag, and it is laid out around the button.
+  finishDrag();
   input?.releaseAll();
   ui.kbdInput.blur();
 }
@@ -1290,6 +1328,7 @@ function setMenuOpen(open, opener = null) {
   } else {
     // What changed while it was open.
     showEntries();
+    wakeMenuButton();
   }
 }
 function closePanels() {
@@ -1297,11 +1336,37 @@ function closePanels() {
   setFilesOpen(false);
   setMenuOpen(false);
 }
+// Focus given by script: browsers guess whether to outline it, and guess wrong. After a tap Chromium
+// and Safari take it for a keyboard's, for good on a phone, where no key ever moves it on; and
+// after an earlier tap Safari leaves a keyboard's without. So it is marked `quiet` or `keyed`
+// (style.css) by what was used last, until it goes elsewhere.
+let byPointer = false;
+function markFocus(el) {
+  el.classList.toggle('quiet', byPointer);
+  el.classList.toggle('keyed', !byPointer);
+}
+document.addEventListener('pointerdown', () => { byPointer = true; }, { capture: true });
+document.addEventListener('keydown', () => {
+  byPointer = false;
+  if (document.activeElement?.classList.contains('quiet')) markFocus(document.activeElement);
+}, { capture: true });
+document.addEventListener('blur', (e) => {
+  // The focus is still there when it is the app that lost it.
+  if (e.target !== document.activeElement) e.target.classList?.remove('quiet', 'keyed');
+}, { capture: true });
+function giveFocus(el) {
+  el.focus({ preventScroll: true });
+  markFocus(el);
+}
+function focusFirst(panel) {
+  const [first] = controlsOf(panel);
+  if (first) giveFocus(first);
+}
 // After Esc or a panel's own button. A scrim tap moves no focus.
 function focusBack(opener) {
   // Focused, the fullscreen button would stay over the picture and take the host's clicks.
   if (opener === ui.fsSettings) ui.fsSettings.hidden = true;
-  (opener?.getClientRects().length ? opener : ui.stage).focus({ preventScroll: true });
+  giveFocus(opener?.getClientRects().length ? opener : ui.stage);
 }
 // The section shortcuts scroll the panel and move focus there, so Tab carries on from the section.
 const jumpRow = $('set-jump');
@@ -1323,29 +1388,69 @@ for (const el of settingsOpeners) {
   });
 }
 
-// The menu button and its list, placed again whenever the stage, the safe area or the list itself
-// changes size (menu.js).
-function placeMenu() {
+// The window without a phone keyboard: some browsers make the window itself smaller for one, and
+// the button's place must not change with it.
+let wholeWindow = { width: 0, height: 0, now: 0 };
+function windowHeight() {
+  const { innerWidth: width, innerHeight: now } = window;
+  // The keyboard still covers it for a moment after the text field has lost the focus.
+  const typing = document.activeElement === ui.kbdInput || now === wholeWindow.now;
+  const height = typing && width === wholeWindow.width ? Math.max(now, wholeWindow.height) : now;
+  wholeWindow = { width, height, now };
+  return height;
+}
+// The stage as menu.js takes it; null under a pairing form, where there is none.
+function measureStage() {
   const { clientWidth: width, clientHeight: height } = ui.stage;
-  // Under a pairing form there is no stage.
-  if (!width || !height) return;
+  if (!width || !height) return null;
   const area = ui.safeArea;
-  const safe = {
-    top: area.offsetTop, left: area.offsetLeft,
-    right: width - area.offsetLeft - area.clientWidth, bottom: height - area.offsetTop - area.clientHeight,
+  const whole = windowHeight();
+  return {
+    width, height,
+    safe: {
+      top: area.offsetTop, left: area.offsetLeft,
+      right: width - area.offsetLeft - area.clientWidth, bottom: height - area.offsetTop - area.clientHeight,
+    },
+    // Not the media query: a keyboard that makes the window smaller can leave it wider than tall.
+    upright: whole >= window.innerWidth,
+    windowHeight: whole, windowTop: ui.stage.getBoundingClientRect().top,
   };
-  const upright = matchMedia('(orientation: portrait)').matches;
-  const place = buttonPlace({
-    width, height, safe, upright, windowHeight: window.innerHeight, windowTop: ui.stage.getBoundingClientRect().top,
-  });
-  ui.menuButton.style.left = `${place.x - BUTTON_PX / 2}px`;
-  ui.menuButton.style.top = `${place.y - BUTTON_PX / 2}px`;
-  const room = buttonRoom({ button: place, width, height, upright });
-  ui.stage.style.setProperty('--button-right', `${room.right}px`);
-  ui.stage.style.setProperty('--button-bottom', `${room.bottom}px`);
+}
+// Upright and sideways the button has a place each.
+const heldNow = (screen) => (screen.upright ? 'upright' : 'sideways');
+// The stage and the middle of the button on it, as last placed.
+let onScreen = null;
+let buttonAt = { x: 0, y: 0 };
+function moveButton(at) {
+  buttonAt = at;
+  ui.menuButton.style.transform = `translate(${at.x - BUTTON_PX / 2}px, ${at.y - BUTTON_PX / 2}px)`;
+}
+
+// The menu button, its help and its list, placed again whenever the stage, the safe area or the list
+// itself changes size (menu.js). `glide` is true for a button let go: it is seen to go to its side.
+function placeMenu(glide) {
+  const screen = measureStage();
+  if (!screen) return;
+  // A turned phone ends the drag, where it had got to before.
+  if (press?.dragging && screen.upright !== onScreen.upright) endDrag();
+  onScreen = screen;
+  const { width, height, safe, upright } = screen;
+  ui.menuButton.classList.toggle('glide', glide === true);
+  ui.menuButton.hidden = height < LEAST_PX;
+  moveButton(press?.dragging ? dragPlace({ ...buttonAt, ...screen })
+    : buttonPlace({ ...screen, place: uiState.button[heldNow(screen)] }));
+  const room = buttonRoom({ button: buttonAt, width, height, upright });
+  for (const [side, px] of Object.entries(room)) ui.stage.style.setProperty(`--button-${side}`, `${px}px`);
+  ui.stage.dataset.buttonSide = buttonAt.x < width / 2 ? 'left' : 'right';
+  if (!ui.menuHelp.hidden) {
+    const { offsetWidth: helpWidth, offsetHeight: helpHeight } = ui.menuHelp;
+    const help = helpPlace({ button: buttonAt, width, height, safe, helpWidth, helpHeight });
+    ui.menuHelp.style.left = `${help.left}px`;
+    ui.menuHelp.style.top = `${help.top}px`;
+  }
   if (openPanel() !== ui.menu) return;
   const { menu } = ui;
-  const button = isTouch() ? place : null;
+  const button = isTouch() && !ui.menuButton.hidden ? buttonAt : null;
   const size = listSize({ button, width, safe, upright });
   menu.style.width = `${size.width}px`;
   menu.style.setProperty('--columns', size.columns);
@@ -1357,34 +1462,119 @@ function placeMenu() {
   menu.style.maxHeight = `${list.maxHeight}px`;
 }
 const menuSizes = new ResizeObserver(placeMenu);
-for (const el of [ui.stage, ui.safeArea, ui.menu]) menuSizes.observe(el);
+for (const el of [ui.stage, ui.safeArea, ui.menu, ui.menuHelp]) menuSizes.observe(el);
 // The window's height, which counts too, can be known later than the stage's.
 window.addEventListener('resize', placeMenu);
-// The finger or mouse behind the next click on the button or an entry; null for a keyboard or a
-// screen reader. The click does not say: Chromium counts none for a tap whose pointerdown was
-// prevented, as it does for a keyboard's.
-let menuPointer = null;
-let menuPointerTimer = 0;
+// The finger or mouse on the button or an entry, and behind the click that follows; null for a
+// keyboard or a screen reader. The click does not say: Chromium counts none for a tap whose
+// pointerdown was prevented, as it does for a keyboard's.
+// `down`: not lifted yet. `moved`: too far for a tap. `dragging`: the button goes with it.
+// `done`: the button did its work as the finger lifted, so the click has none left.
+let press = null;
+let pressTimer = 0;
 // The click comes at once after the release, or not at all: the finger slid off, or was a second one.
 const CLICK_WAIT_MS = 500;
+function forgetPress() {
+  finishDrag();
+  clearTimeout(pressTimer);
+  press = null;
+}
 for (const el of [ui.menuButton, ui.menu]) {
   el.addEventListener('pointerdown', (e) => {
-    clearTimeout(menuPointerTimer);
-    menuPointer = e.pointerId;
+    // The other mouse buttons press nothing.
+    if (e.button) return;
+    const button = el === ui.menuButton;
+    // The first finger has the button, dragging or not.
+    if (button && press?.button && press.down) return;
+    forgetPress();
+    press = {
+      id: e.pointerId, button, touch: e.pointerType !== 'mouse', down: true, moved: false, dragging: false, done: false,
+      x: e.clientX, y: e.clientY, from: buttonAt,
+    };
+    if (!button) return;
+    ui.menuButton.setPointerCapture?.(e.pointerId);
+    // Focused from a keyboard before, and now under a finger.
+    if (document.activeElement === ui.menuButton) markFocus(ui.menuButton);
+    wakeMenuButton();
   });
-  el.addEventListener('keydown', () => { menuPointer = null; });
+  el.addEventListener('keydown', () => {
+    // A key ends a drag, but the click at the end of it is still to come.
+    if (press?.down && press.moved) finishDrag();
+    else forgetPress();
+  });
 }
-document.addEventListener('pointerup', (e) => {
-  if (e.pointerId !== menuPointer) return;
-  clearTimeout(menuPointerTimer);
-  menuPointerTimer = setTimeout(() => { menuPointer = null; }, CLICK_WAIT_MS);
+ui.menuButton.addEventListener('pointermove', (e) => {
+  if (!press?.button || !press.down || e.pointerId !== press.id) return;
+  const dx = e.clientX - press.x;
+  const dy = e.clientY - press.y;
+  if (!press.moved) {
+    if (Math.hypot(dx, dy) < SLOP_PX) return;
+    press.moved = true;
+    // An open panel is laid out around the button, and a zoomed page moves under the finger.
+    if (!onScreen || openPanel() || pageZoomed()) return;
+    press.dragging = true;
+    ui.menuButton.classList.remove('glide');
+    ui.menuButton.classList.add('drag');
+    menuButtonUsed();
+  }
+  if (press.dragging) moveButton(dragPlace({ ...onScreen, x: press.from.x + dx, y: press.from.y + dy }));
 });
-document.addEventListener('pointercancel', (e) => { if (e.pointerId === menuPointer) menuPointer = null; });
+// Chromium takes a drag for a scroll, with nothing to scroll or not, and then sends no click for the
+// next tap anywhere on the page.
+ui.menuButton.addEventListener('touchmove', (e) => { if (!pageZoomed()) e.preventDefault(); }, { passive: false });
+// Keeps the place the button was dragged to.
+function endDrag() {
+  press.dragging = false;
+  ui.menuButton.classList.remove('drag');
+  uiState.button[heldNow(onScreen)] = placeAt({ ...onScreen, ...buttonAt });
+  saveUi(uiState);
+}
+function finishDrag() {
+  if (!press?.dragging) return;
+  endDrag();
+  placeMenu(true);
+}
+function endPress(e) {
+  if (!press?.down || e.pointerId !== press.id) return;
+  press.down = false;
+  if (press.button) wakeMenuButton();
+  finishDrag();
+  if (e.type !== 'pointerup') {
+    forgetPress();
+    return;
+  }
+  pressTimer = setTimeout(forgetPress, CLICK_WAIT_MS);
+  // Not every tap brings a click: Chromium sends none while another finger rests on the picture. The
+  // entries wait for theirs, as iOS opens the keyboard and reads the clipboard only there.
+  if (!press.button || !press.touch || press.moved) return;
+  press.done = true;
+  pressMenuButton();
+}
+document.addEventListener('pointerup', endPress);
+document.addEventListener('pointercancel', endPress);
+// Follows either; by itself where the browser took the pointer away.
+ui.menuButton.addEventListener('lostpointercapture', endPress);
+// A long press is a tap that took its time.
+ui.menuButton.addEventListener('contextmenu', (e) => e.preventDefault());
+
+// Unused for this long, the button is faint over a live picture (style.css).
+const IDLE_MS = 3000;
+let idleTimer = 0;
+function wakeMenuButton() {
+  ui.menuButton.classList.remove('idle');
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => {
+    if (press?.button && press.down) wakeMenuButton();
+    else ui.menuButton.classList.add('idle');
+  }, IDLE_MS);
+}
+ui.menuButton.addEventListener('blur', wakeMenuButton);
 // A key held down presses once: its repeats would go on to what the press opened.
 for (const el of [ui.menuButton, ui.menu, ui.more]) {
   el.addEventListener('keydown', (e) => { if (e.repeat && e.key === 'Enter') e.preventDefault(); });
 }
-ui.menuButton.addEventListener('click', () => {
+function pressMenuButton() {
+  menuButtonUsed();
   if (openPanel()) {
     closePanels();
     focusBack(ui.menuButton);
@@ -1392,7 +1582,23 @@ ui.menuButton.addEventListener('click', () => {
   }
   setMenuOpen(true, ui.menuButton);
   // From a keyboard or a screen reader, on to the first entry.
-  if (menuPointer === null) controlsOf(ui.menu)[0]?.focus();
+  if (press === null) focusFirst(ui.menu);
+}
+ui.menuButton.addEventListener('click', () => {
+  // The end of a drag, or of a tap that has done its work.
+  if (press?.moved || press?.done) forgetPress();
+  else pressMenuButton();
+});
+// For anyone who cannot drag. Its usual height, on the other side.
+ui.menuSide.addEventListener('click', () => {
+  const screen = measureStage();
+  if (!screen) return;
+  const held = heldNow(screen);
+  const side = uiState.button[held]?.side === 'left' ? 'right' : 'left';
+  uiState.button[held] = { ...placeAt({ ...screen, ...buttonPlace(screen) }), side };
+  saveUi(uiState);
+  placeMenu();
+  setStatus(`Menu button moved to the ${side}`, ui.status.dataset.state);
 });
 // A choice closes the list before the entry's own handler runs, still inside the tap: iOS opens the
 // keyboard and reads the clipboard only there.
@@ -1405,7 +1611,7 @@ ui.menu.addEventListener('click', (e) => {
 // Whatever opened the list gets the focus back from Settings too.
 ui.touchSettings.addEventListener('click', () => {
   setSettingsOpen(true, panelOpener);
-  if (menuPointer === null) controlsOf(ui.more)[0]?.focus();
+  if (press === null) focusFirst(ui.more);
 });
 ui.touchEsc.addEventListener('click', () => input?.tapKey(hidUsage('Escape')));
 
@@ -1665,7 +1871,7 @@ if (matchMedia('(pointer: coarse)').matches) markTouch();
 showPageZoom();
 document.addEventListener('pointerdown', (e) => { if (e.pointerType === 'touch') markTouch(); }, { capture: true });
 
-for (const el of [ui.menuButton, ui.menu, ui.keys, ui.gestureCard]) {
+for (const el of [ui.menuButton, ui.menuHelp, ui.menu, ui.keys, ui.gestureCard]) {
   for (const ev of ['pointerdown', 'mousedown']) el.addEventListener(ev, (e) => e.preventDefault());
 }
 // Opens the keyboard on click, inside the tap's user activation.

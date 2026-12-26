@@ -58,6 +58,12 @@ export function buttonPlace({ place = null, ...screen }) {
   return { x: side === 'left' ? fromEdge : width - fromEdge, y };
 }
 
+// Where it waits without a connection: at the top right, clear of the list of PCs.
+export const parkedPlace = ({ width, height, safe }) => ({
+  x: width - safe.right - GAP - RADIUS,
+  y: Math.min(safe.top + SIDEWAYS_TOP + RADIUS, lowest({ height, safe })),
+});
+
 // Under a finger the button goes anywhere on the stage that it could be left at, and between.
 export function dragPlace({ x, y, ...screen }) {
   return {

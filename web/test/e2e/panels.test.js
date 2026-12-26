@@ -686,6 +686,7 @@ for (const [name, context] of [['upright', PHONE], ['sideways', LANDSCAPE]]) {
     await client.tap('#files-close');
 
     await openMenu(client);
+    await client.focus('#pc-quick');
     await client.selectOption('#pc-quick', 'other');
     await client.waitForFunction(() => /OTHER/.test(document.getElementById('stage-title').textContent), null, { timeout: 5000 });
     assert.deepEqual([await isOpen(client, 'menu'), await client.textContent('#menu-pc')], [true, 'OTHER'], 'open while it connects');
@@ -694,6 +695,7 @@ for (const [name, context] of [['upright', PHONE], ['sideways', LANDSCAPE]]) {
     assert.equal(await isOpen(client, 'menu'), true);
     await fail();
     await client.waitForSelector('#menu', { state: 'hidden', timeout: 20000 });
+    assert.equal(await focused(client), 'menu-button');
     assert.equal(await client.evaluate(() => document.getElementById('connect-big').dataset.act !== 'cancel' && document.getElementById('pcs').checkVisibility()), true);
     await client.locator('#pc-list button', { hasText: 'MOCK-PC' }).first().tap();
     await live(client);

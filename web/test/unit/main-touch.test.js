@@ -583,6 +583,171 @@ test('text the PC copied waits in the list for the click, which says it was copi
   await page.clock.advance(1000);
 });
 
+test('dots on the button: the microphone is on, a file or copied text waits', async () => {
+  const dots = () => [page.$('menu-button').getAttribute('aria-label'), !page.$('mic-dot').hidden, !page.$('wait-dot').hidden];
+  const offer = async (id) => {
+    await page.host({ type: 'fileOffer', id, name: 'notes.txt', size: 3 });
+    await page.clock.advance(16);
+  };
+  assert.deepEqual(dots(), ['Menu', false, false], 'Files has shown its file');
+  await page.click('mic-toggle');
+  assert.deepEqual(dots(), ['Menu, microphone on', true, false]);
+  await offer(6);
+  assert.deepEqual(dots(), ['Menu, microphone on, file waiting', true, true]);
+  const { clipboard } = navigator;
+  const { writeText } = clipboard;
+  clipboard.writeText = async () => { throw new Error('NotAllowedError'); };
+  await page.host({ type: 'clipboard', text: 'more from the PC' });
+  assert.deepEqual(dots(), ['Menu, microphone on, file waiting, copied text waiting', true, true]);
+  clipboard.writeText = writeText;
+  await page.click('clipboard');
+  assert.deepEqual(dots(), ['Menu, microphone on, file waiting', true, true], 'copied');
+  await page.click('files-toggle');
+  assert.deepEqual(dots(), ['Menu, microphone on', true, false], 'seen');
+  await offer(7);
+  await page.click('files-close');
+  assert.deepEqual(dots(), ['Menu, microphone on', true, false], 'came while Files was open');
+  await offer(8);
+  assert.equal(dots()[2], true);
+  await page.host({ type: 'fileWithdrawn', id: 8 });
+  await page.clock.advance(16);
+  assert.equal(dots()[2], false, 'taken back');
+  page.peer.setState('disconnected');
+  await page.settle();
+  assert.equal(dots()[1], true, 'an interruption leaves it on');
+  page.peer.setState('connected');
+  await page.settle();
+  await page.click('mic-toggle');
+  assert.deepEqual(dots(), ['Menu', false, false]);
+  // The PC ends the session.
+  await page.click('mic-toggle');
+  await offer(9);
+  assert.deepEqual(dots(), ['Menu, microphone on, file waiting', true, true]);
+  await page.host({ type: 'bye', reason: 'host_shutdown' });
+  await page.clock.advance(16);
+  assert.deepEqual(dots(), ['Menu', false, false]);
+  await page.click('connect-big');
+  await page.goLive();
+  assert.deepEqual(dots(), ['Menu, microphone on', true, false], 'on again with the connection');
+  await page.click('mic-toggle');
+  // The PC offers its files again, under the same ids.
+  await offer(7);
+  assert.deepEqual(dots(), ['Menu', false, false], 'seen before the reconnect');
+  await offer(9);
+  assert.equal(dots()[2], true, 'not seen yet');
+  await page.host({ type: 'fileWithdrawn', id: 9 });
+  await offer(10);
+  assert.equal(dots()[2], true, 'a new one');
+  await page.host({ type: 'fileWithdrawn', id: 10 });
+  await page.clock.advance(16);
+});
+
+test('without a connection the button waits at the top right; its own place is kept', async () => {
+  const button = page.$('menu-button');
+  const at = (x, y) => ({ pointerType: 'touch', pointerId: 7, clientX: x, clientY: y });
+  const PARKED = 'translate(1228px, 20px)';
+  const live = button.style.transform;
+  assert.notEqual(live, PARKED);
+  const places = page.storage.get('ws-ui');
+  for (const state of ['disconnected', 'failed']) {
+    page.peer.setState(state);
+    await page.clock.advance(2100);
+    FakeResizeObserver.resized(page.$('stage'));
+    assert.equal(button.style.transform, live, state);
+  }
+  await page.goLive();
+  await page.click('connect');
+  assert.equal(button.style.transform, PARKED);
+  assert.equal(button.classList.has('glide'), true, 'seen to go there');
+  // It can be dragged out of the way, and goes back.
+  button.fire('pointerdown', at(1250, 42));
+  button.fire('pointermove', at(300, 400));
+  assert.notEqual(button.style.transform, PARKED);
+  button.fire('pointerup', at(300, 400));
+  await page.clock.advance(1000);
+  assert.equal(button.style.transform, PARKED);
+  assert.equal(page.storage.get('ws-ui'), places);
+  await page.click('connect-big');
+  assert.equal(button.style.transform, PARKED, 'connecting');
+  // Under a finger as the connection comes up.
+  button.fire('pointerdown', at(1250, 42));
+  button.fire('pointermove', at(300, 400));
+  const { transform } = button.style;
+  await page.goLive();
+  assert.equal(button.style.transform, transform, 'it stays with the finger');
+  button.fire('pointerup', at(300, 400));
+  await page.clock.advance(1000);
+  assert.equal(button.style.transform, live);
+  assert.equal(page.storage.get('ws-ui'), places);
+
+  // Under a resting finger too, also when that is no tap in the end.
+  for (const end of ['pointercancel', 'pointerup']) {
+    await page.click('connect');
+    await page.click('connect-big');
+    button.fire('pointerdown', at(1250, 42));
+    await page.goLive();
+    FakeResizeObserver.resized(page.$('stage'));
+    assert.equal(button.style.transform, PARKED, `held, then ${end}`);
+    button.fire(end, at(1250, 42));
+    if (end === 'pointerup') {
+      assert.deepEqual([page.has('menu-open'), button.style.transform], [true, PARKED], 'the list opens where it was pressed');
+      button.click();
+      await page.click('menu-button');
+      assert.equal(page.has('menu-open'), false);
+    }
+    assert.equal(button.style.transform, live, end);
+  }
+});
+
+test('back in the app after the connection has died, the button waits for the new one in its own place', async () => {
+  const at = () => page.$('menu-button').style.transform;
+  const PARKED = 'translate(1228px, 20px)';
+  const live = at();
+  const show = async (visible) => {
+    page.document.hidden = !visible;
+    page.document.fire('visibilitychange');
+    await page.settle();
+  };
+  const die = async () => {
+    await show(false);
+    await page.host({ type: 'bye', reason: 'host_shutdown' });
+    FakeResizeObserver.resized(page.$('stage'));
+    assert.equal(at(), live, 'while the page is hidden');
+    await show(true);
+    assert.equal(page.text('stage-title'), 'Connecting to pc.local:8443…');
+    assert.equal(at(), live, 'connecting again');
+  };
+  await die();
+  await page.goLive();
+  assert.equal(at(), live);
+  // Cancelled, or failed.
+  await die();
+  await page.click('connect-big');
+  assert.equal(at(), PARKED, 'cancelled');
+  await page.click('connect-big');
+  assert.equal(at(), PARKED, 'connecting by hand');
+  await page.goLive();
+  assert.equal(at(), live);
+  await die();
+  page.socket.refuse();
+  await page.settle();
+  assert.equal(at(), PARKED, 'failed');
+  // Back again it stays there until there is a connection, instead of going to and fro.
+  await show(false);
+  await show(true);
+  assert.equal(at(), PARKED);
+  await page.goLive();
+  assert.equal(at(), live);
+  // Shown again with nothing to connect to.
+  await show(false);
+  await page.click('connect');
+  assert.equal(at(), live);
+  await show(true);
+  assert.equal(at(), PARKED);
+  await page.click('connect-big');
+  await page.goLive();
+});
+
 test('a form has a toolbar over it for its status; the picture has none', async () => {
   const where = () => page.$('status').parentNode.id;
   assert.equal(where(), 'menu-head');

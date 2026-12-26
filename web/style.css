@@ -155,6 +155,11 @@ body.immersive { --stage-top: var(--sat); }
   #menu-button::before { transition: transform .2s, opacity .2s, background-color .2s; }
 }
 #menu-button svg { position: relative; display: block; width: 20px; height: 20px; margin: auto; stroke: #fff; stroke-width: 2; stroke-linecap: round; fill: none; }
+/* Red: the microphone is recording. Blue: a file or copied text from the PC waits. On the rim, and as bright
+   when the button is faint. */
+#menu-button i { position: absolute; right: 3px; width: 14px; height: 14px; border: 2px solid #1e1e1e; border-radius: 50%; }
+#mic-dot { top: 3px; background: #ff5a52; }
+#wait-dot { bottom: 3px; background: #4da6ff; }
 body.touch #menu-button { display: block; }
 /* Settings and Files may take its place, and have a button of their own to close them. */
 body:is(.more-open, .files-open) #menu-button { display: none; }

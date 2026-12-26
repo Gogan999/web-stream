@@ -21,7 +21,7 @@ import { ClientReporter } from './telemetry.js';
 import { detectDecoders } from './decoders.js';
 import { stageView, phaseOf, UNSURE } from './connection.js';
 import { GESTURES, SLOP_PX } from './touch.js';
-import { BUTTON_PX, ENTRIES, LEAST_PX, barLook, buttonPlace, buttonRoom, disconnectSide, dragPlace, entryLook, helpPlace, linePlace, lineTime, listPlace, listSize, placeAt } from './menu.js';
+import { BUTTON_PX, ENTRIES, LEAST_PX, barLook, buttonPlace, buttonRoom, disconnectSide, dragPlace, entryLook, helpPlace, linePlace, lineTime, listPlace, listSize, parkedPlace, placeAt } from './menu.js';
 import { loadUi, saveUi } from './uistate.js';
 
 const $ = (id) => document.getElementById(id);
@@ -52,7 +52,7 @@ const ui = {
   addCode: $('add-code'), addConfirm: $('add-confirm'), addCancel: $('add-cancel'), addMsg: $('add-msg'),
   gestureList: $('gesture-list'), gestureHead: $('gesture-head'), gestureCard: $('gesture-card'), gestureTitle: $('gesture-title'), gestureRows: $('gesture-rows'), gestureOk: $('gesture-ok'),
   scrim: $('scrim'), touchSettings: $('touch-settings'), fsSettings: $('fs-settings'), bar: $('bar'), touchEsc: $('touch-esc'),
-  menuButton: $('menu-button'), menuHelp: $('menu-help'), menuSide: $('menu-side'), menu: $('menu'), menuHead: $('menu-head'), menuPc: $('menu-pc'), safeArea: $('safe-area'), messageLine: $('message-line'),
+  menuButton: $('menu-button'), micDot: $('mic-dot'), waitDot: $('wait-dot'), menuHelp: $('menu-help'), menuSide: $('menu-side'), menu: $('menu'), menuHead: $('menu-head'), menuPc: $('menu-pc'), safeArea: $('safe-area'), messageLine: $('message-line'),
   addTrust: $('add-trust'), addTrustHost: $('add-trust-host'), addTrustCa: $('add-trust-ca'), addTrustOpen: $('add-trust-open'),
 };
 
@@ -231,12 +231,14 @@ function setPhase(phase, code = null, raw = '') {
   // What was said before is about the old state, but a message keeps its time.
   if (phase !== connection.phase || code !== connection.code) notice = message?.line ? message.text : '';
   connection = { phase, code, raw };
+  if (phase !== 'connecting') returning = false;
   showStage();
   if (!switching || ['connecting', 'checking'].includes(phase)) return;
   switching = false;
   // The list has stayed open to show how it goes. Now the way on is under it, on the stage.
   if (phase !== 'connected' && openPanel() === ui.menu) {
-    const inList = ui.menu.contains(document.activeElement);
+    // Chromium takes the focus from the menu of PCs, which is grey by now.
+    const inList = document.activeElement === document.body || ui.menu.contains(document.activeElement);
     setMenuOpen(false);
     if (inList) focusBack(panelOpener);
   }
@@ -336,6 +338,7 @@ function showStage() {
   }
   showTouchKeys();
   showGestureCard();
+  repark();
 }
 const retrying = () => connection.phase === 'interrupted' || connection.phase === 'reconnecting';
 const hostThere = () => connection.phase === 'connected' || retrying();
@@ -356,6 +359,22 @@ function showEntries() {
     const el = $(entry.id);
     Object.assign(el, ui.bar.contains(el) ? barLook(entry, state) : entryLook(entry, state, { open, hidden: el.hidden }));
   }
+  showDots();
+}
+// The ids of the files that Files has shown. A PC offers its files again after a reconnect, under
+// the same random ids.
+const seenFiles = new Set();
+// What the menu button says of its list while that is closed. The microphone's dot means that this
+// device is recording, whether or not the PC hears it: also while connecting and reconnecting.
+function showDots() {
+  const list = files.list();
+  if (openPanel() === ui.files) for (const f of list) seenFiles.add(f.id);
+  const mic = !!micTrack && !micTrack.muted && sessionLive();
+  const file = list.some((f) => f.state === 'offered' && !seenFiles.has(f.id));
+  const text = clip.pending != null;
+  ui.micDot.hidden = !mic;
+  ui.waitDot.hidden = !file && !text;
+  ui.menuButton.setAttribute('aria-label', ['Menu', mic && 'microphone on', file && 'file waiting', text && 'copied text waiting'].filter(Boolean).join(', '));
 }
 // Each control there is once: where there is no toolbar its own are moved to the list, which keeps
 // their handlers. Only as the page opens or gets another kind of pointer, so nothing moves in use.
@@ -476,6 +495,8 @@ async function connect(next = target) {
   });
   session.addEventListener('closed', () => {
     releaseWakeLock();
+    // Nobody hears it any more. It stays on in the settings, for the next connection.
+    setMic(false);
     reporter.stop();
     setRemoteUpdate(false);
     clip.reset();
@@ -546,6 +567,15 @@ function onSessionStatus(current, detail) {
     recheck(target, current, code, text);
     return;
   }
+  // An error from the PC leaves the session open, but nothing hears the mic. One that comes over a
+  // working connection changes nothing about it, and neither does this.
+  if (state === 'failed' && !current.closed && current.pc?.connectionState !== 'connected') {
+    setMic(false);
+    micWaits = true;
+  } else if (state === 'connected' && micWaits) {
+    micWaits = false;
+    if (settings.mic) setMic(true);
+  }
   setPhase(phaseOf(detail), code, state === 'failed' ? text : '');
   if (code === 'bye:revoked') recheck(target, current, code, text);
 }
@@ -582,6 +612,7 @@ function teardown() {
   zoom.reset();
   micTrack?.stop();
   micTrack = null;
+  micWaits = false;
   input = null;
   cursor = null;
   cursor2 = null;
@@ -899,12 +930,14 @@ ui.matchHost.addEventListener('change', () => {
 
 // Starts or stops sending the mic.
 let micGen = 0;
+// Stopped by an error from the PC until the session is connected after all.
+let micWaits = false;
 async function setMic(on) {
   const s = session;
   const gen = ++micGen;
   micTrack?.stop();
   micTrack = null;
-  if (!s) return;
+  if (!s || s.closed || micWaits) return;
   let track = null;
   if (on) {
     try {
@@ -914,11 +947,8 @@ async function setMic(on) {
       track = stream.getAudioTracks()[0];
     } catch (err) {
       if (gen !== micGen || s !== session) return;
-      say(`Mic unavailable: ${err.message}`);
+      micUnavailable(err.message);
       on = false;
-      settings.mic = false;
-      showMic();
-      settingsStore.save(settings);
     }
     // Disconnected, or toggled again, while the browser asked for permission.
     if (gen !== micGen || s !== session) {
@@ -927,8 +957,23 @@ async function setMic(on) {
     }
   }
   micTrack = track;
+  // The browser or the system took the mic away. A track stopped here does not say so.
+  track?.addEventListener('ended', () => {
+    if (track !== micTrack) return;
+    micUnavailable('the browser or the system stopped it');
+    setMic(false);
+  });
+  // Only silenced, as by iOS for a call: it goes on by itself.
+  for (const ev of ['mute', 'unmute']) track?.addEventListener(ev, showDots);
+  showDots();
   await s.setMicTrack(track);
   s.sendControl({ type: 'setMicEnabled', enabled: on });
+}
+function micUnavailable(why) {
+  say(`Mic unavailable: ${why}`);
+  settings.mic = false;
+  showMic();
+  settingsStore.save(settings);
 }
 
 for (const [el, key] of [[ui.audioKbps, 'audioKbps'], [ui.audioFrame, 'audioFrame']]) {
@@ -1471,6 +1516,7 @@ function setFilesOpen(open, opener = null) {
 // Settings or Files came or went, and the menu button with it.
 function panelMoved(open) {
   showWords();
+  showDots();
   if (!open) wakeMenuButton();
 }
 function setMenuOpen(open, opener = null) {
@@ -1489,6 +1535,7 @@ function setMenuOpen(open, opener = null) {
     opened = null;
     // What changed while it was open.
     showEntries();
+    repark();
     wakeMenuButton();
   }
 }
@@ -1592,6 +1639,16 @@ const heldNow = (screen) => (screen.upright ? 'upright' : 'sideways');
 // The stage and the middle of the button on it, as last placed.
 let onScreen = null;
 let buttonAt = { x: 0, y: 0 };
+// Whether it waits at the top right, for there is no picture. It stays with an open list and under a
+// finger, dragged or not.
+let parked = true;
+// The page is shown again and connects by itself: mostly the picture is soon back, so the button stays
+// where it is, as while the page is hidden.
+let returning = false;
+const canPark = () => openPanel() !== ui.menu && !(press?.button && press.down) && !returning && !document.hidden;
+function repark() {
+  if (canPark() && parked === hostThere()) placeMenu(true);
+}
 function moveButton(at) {
   buttonAt = at;
   ui.menuButton.style.transform = `translate(${at.x - BUTTON_PX / 2}px, ${at.y - BUTTON_PX / 2}px)`;
@@ -1605,11 +1662,12 @@ function placeMenu(glide) {
   // A turned phone ends the drag, where it had got to before.
   if (press?.dragging && screen.upright !== onScreen.upright) endDrag();
   onScreen = screen;
+  if (canPark()) parked = !hostThere();
   const { width, height, safe, upright } = screen;
   ui.menuButton.classList.toggle('glide', glide === true);
   ui.menuButton.hidden = height < LEAST_PX;
   moveButton(press?.dragging ? dragPlace({ ...buttonAt, ...screen })
-    : buttonPlace({ ...screen, place: uiState.button[heldNow(screen)] }));
+    : parked ? parkedPlace(screen) : buttonPlace({ ...screen, place: uiState.button[heldNow(screen)] }));
   const room = buttonRoom({ button: buttonAt, height, upright });
   for (const [side, px] of Object.entries(room)) ui.stage.style.setProperty(`--button-${side}`, `${px}px`);
   ui.stage.dataset.buttonSide = buttonAt.x < width / 2 ? 'left' : 'right';
@@ -1684,6 +1742,8 @@ function forgetPress() {
   finishDrag();
   clearTimeout(pressTimer);
   press = null;
+  // The connection can have come or gone under the finger.
+  repark();
 }
 // Where in the window the button was when a press on it opened the list, and when and where the list
 // was last placed. The phone keyboard goes as the list opens, and both move down: a second tap on the
@@ -1742,10 +1802,11 @@ ui.menuButton.addEventListener('pointermove', (e) => {
 // Chromium takes a drag for a scroll, with nothing to scroll or not, and then sends no click for the
 // next tap anywhere on the page.
 ui.menuButton.addEventListener('touchmove', (e) => { if (!pageZoomed()) e.preventDefault(); }, { passive: false });
-// Keeps the place the button was dragged to.
+// Keeps the place the button was dragged to. A parked one goes back.
 function endDrag() {
   press.dragging = false;
   ui.menuButton.classList.remove('drag');
+  if (parked) return;
   uiState.button[heldNow(onScreen)] = placeAt({ ...onScreen, ...buttonAt });
   saveUi(uiState);
 }
@@ -1769,7 +1830,7 @@ function endPress(e) {
   // entries wait for theirs, as iOS opens the keyboard and reads the clipboard only there.
   if (!press.button || !press.touch || press.moved) return;
   press.done = true;
-  pressMenuButton();
+  if (!press.missed || openPanel() === ui.menu) pressMenuButton();
 }
 document.addEventListener('pointerup', endPress);
 document.addEventListener('pointercancel', endPress);
@@ -1782,7 +1843,8 @@ document.addEventListener('click', (e) => {
   e.stopImmediatePropagation();
   const { done, moved } = press;
   forgetPress();
-  if (!done && !moved) pressMenuButton();
+  // The list can have closed by itself.
+  if (!done && !moved && openPanel() === ui.menu) pressMenuButton();
 }, { capture: true });
 ui.menu.addEventListener('touchend', (e) => { if (press?.missed) e.preventDefault(); });
 // A long press is a tap that took its time.
@@ -2188,8 +2250,10 @@ function resumed() {
     for (const v of [ui.video, ui.video2]) if (v.srcObject && v.paused) v.play().catch(() => {});
     keepAwake();
   } else if (!userClosed && target && ui.addPc.hidden && ui.pair.hidden) {
+    returning = true;
     connect();
   }
+  repark();
 }
 document.addEventListener('visibilitychange', resumed);
 window.addEventListener('pageshow', (e) => { if (e.persisted) resumed(); });

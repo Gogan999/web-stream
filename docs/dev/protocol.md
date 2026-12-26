@@ -29,7 +29,7 @@ One binary frame per message, little-endian, first byte is the type. The host si
 | `0x02` | mouse absolute | `u8 type, u16 x, u16 y [, u16 seq]` (0..65535 across the active display) | 5 or 7 | input-motion, numbered (input: before a touch click and once the pointer rests, numbered too) |
 | `0x03` | mouse button | `u8 type, u8 button, u8 down` (0 left, 1 middle, 2 right, 3 back, 4 forward; down 1/0) | 3 | input |
 | `0x04` | wheel | `u8 type, i16 dx, i16 dy` (120 = one notch; +dy away from the user, +dx right, as Windows) | 5 | input |
-| `0x05` | key | `u8 type, u16 usage, u8 down` (USB HID usage, Keyboard page 0x07, physical position) | 4 | input |
+| `0x05` | key | `u8 type, u16 usage, u8 down` (USB HID usage, Keyboard page 0x07, physical position; three track keys use the Consumer page, see below) | 4 | input |
 | `0x06` | gamepad state | `u8 type, u8 index, u16 buttons, i16 lx, i16 ly, i16 rx, i16 ry, u8 lt, u8 rt [, u16 seq]` | 14 or 16 | input-motion |
 | `0x07` | gamepad disconnect | `u8 type, u8 index` | 2 | input |
 | `0x08` | release all | `u8 type` | 1 | input |
@@ -45,6 +45,7 @@ One binary frame per message, little-endian, first byte is the type. The host si
 - Gamepad `buttons` are `XINPUT_GAMEPAD_*` flags (DPAD_UP 0x0001 … Y 0x8000, plus 0x0400 for Guide). Sticks use XInput's sign (+y up). Index 0–3. Full state is sent on change and every 100 ms as a keepalive; the first state for an index plugs in a virtual pad, disconnect unplugs it.
 - `release all` is sent on window blur, tab hide, pointer-lock loss and disconnect; the host releases every key and button it holds for this client.
 - Key repeat: repeated `keydown`s are forwarded as further key-down messages.
+- Media keys: volume is on the Keyboard page (mute `0x7f`, up `0x80`, down `0x81`). Next track `0xb5`, previous track `0xb6` and play/pause `0xcd` have no usage there and are sent as their Consumer page (0x0c) usages; the message has no page field, so in `key` these three numbers always mean the track keys. A laptop's own media keys go to the host too while the page has the keyboard, if the browser and the system pass them to the page. A host that doesn't know a usage ignores the key without an error.
 - Client hotkeys (Ctrl+Alt+Shift + 1–9, S, F, M, Q, E) are handled in the browser and never forwarded.
 
 ## Control messages (`control`)

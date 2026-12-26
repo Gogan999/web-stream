@@ -1,4 +1,6 @@
 // KeyboardEvent.code -> USB HID usage ID (Keyboard/Keypad page 0x07).
+// The track keys have no usage there, so they carry their Consumer page (0x0c) one. The host reads
+// these three numbers that way; the keypad keys page 0x07 has there are never sent.
 
 const map = {
   Enter: 0x28, Escape: 0x29, Backspace: 0x2a, Tab: 0x2b, Space: 0x2c,
@@ -12,6 +14,7 @@ const map = {
   NumpadAdd: 0x57, NumpadEnter: 0x58, Numpad0: 0x62, NumpadDecimal: 0x63,
   IntlBackslash: 0x64, ContextMenu: 0x65, Power: 0x66, NumpadEqual: 0x67,
   AudioVolumeMute: 0x7f, AudioVolumeUp: 0x80, AudioVolumeDown: 0x81,
+  MediaTrackNext: 0xb5, MediaTrackPrevious: 0xb6, MediaPlayPause: 0xcd,
   NumpadComma: 0x85, IntlRo: 0x87, KanaMode: 0x88, IntlYen: 0x89,
   Convert: 0x8a, NonConvert: 0x8b, Lang1: 0x90, Lang2: 0x91,
   ControlLeft: 0xe0, ShiftLeft: 0xe1, AltLeft: 0xe2, MetaLeft: 0xe3,

@@ -20,6 +20,15 @@ test('known HID usages', () => {
   assert.equal(hidUsage('NoSuchKey'), 0);
 });
 
+test('volume and track keys', () => {
+  assert.equal(hidUsage('AudioVolumeMute'), 0x7f);
+  assert.equal(hidUsage('AudioVolumeUp'), 0x80);
+  assert.equal(hidUsage('AudioVolumeDown'), 0x81);
+  assert.equal(hidUsage('MediaTrackNext'), 0xb5);
+  assert.equal(hidUsage('MediaTrackPrevious'), 0xb6);
+  assert.equal(hidUsage('MediaPlayPause'), 0xcd);
+});
+
 test('no two codes share a usage', () => {
   const seen = new Map();
   for (const [code, u] of Object.entries(HID)) {

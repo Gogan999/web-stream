@@ -1,4 +1,8 @@
 //! Maps USB HID keyboard usages (page 0x07) to what Windows injects.
+//!
+//! Play/pause, next and previous track have no usage on that page, so they come as their Consumer
+//! page (0x0c) usages: 0xcd, 0xb5 and 0xb6. The message has no page field, and the keypad keys that
+//! page 0x07 has at those numbers are never sent, so the numbers stay unambiguous.
 
 /// What to inject for one physical key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -109,6 +113,9 @@ pub fn lookup(usage: u16) -> Option<KeyTarget> {
         0x8b => sc(0x7b),  // NonConvert
         0x90 => vk(0x15),  // Lang1 (Hangul/Kana toggle)
         0x91 => vk(0x19),  // Lang2 (Hanja)
+        0xb5 => vk(0xb0),  // MediaTrackNext (Consumer page)
+        0xb6 => vk(0xb1),  // MediaTrackPrevious (Consumer page)
+        0xcd => vk(0xb3),  // MediaPlayPause (Consumer page)
         0xe0 => sc(0x1d),  // ControlLeft
         0xe1 => sc(0x2a),  // ShiftLeft
         0xe2 => sc(0x38),  // AltLeft
@@ -149,6 +156,16 @@ mod tests {
     }
 
     #[test]
+    fn volume_and_track_keys() {
+        assert_eq!(lookup(0x7f), vk(0xad), "VK_VOLUME_MUTE");
+        assert_eq!(lookup(0x80), vk(0xaf), "VK_VOLUME_UP");
+        assert_eq!(lookup(0x81), vk(0xae), "VK_VOLUME_DOWN");
+        assert_eq!(lookup(0xb5), vk(0xb0), "VK_MEDIA_NEXT_TRACK");
+        assert_eq!(lookup(0xb6), vk(0xb1), "VK_MEDIA_PREV_TRACK");
+        assert_eq!(lookup(0xcd), vk(0xb3), "VK_MEDIA_PLAY_PAUSE");
+    }
+
+    #[test]
     fn exactly_the_e0_keys_are_extended() {
         let mut extended: Vec<u16> = vec![0x46, 0x54, 0x58, 0x65, 0xe3, 0xe4, 0xe6, 0xe7];
         extended.extend(0x49..=0x52);
@@ -170,7 +187,8 @@ mod tests {
         // The usages in web/js/keymap.js, minus Power.
         let mut usages: Vec<u16> = (0x04..=0x65).collect();
         usages.extend([
-            0x67, 0x7f, 0x80, 0x81, 0x85, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x90, 0x91,
+            0x67, 0x7f, 0x80, 0x81, 0x85, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x90, 0x91, 0xb5, 0xb6,
+            0xcd,
         ]);
         usages.extend(0x68..=0x73);
         usages.extend(0xe0..=0xe7);

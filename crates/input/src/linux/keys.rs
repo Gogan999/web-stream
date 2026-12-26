@@ -70,6 +70,9 @@ pub const fn linux_key(target: KeyTarget) -> Option<u16> {
             0xae => 114,
             0x15 => 122,
             0x19 => 123,
+            0xb0 => 163,
+            0xb1 => 165,
+            0xb3 => 164,
             _ => return None,
         },
     };
@@ -172,6 +175,10 @@ mod tests {
 
     fn kernel(usage: u16) -> Option<u16> {
         let code = match usage {
+            // Consumer page usages, from the same file's HID_UP_CONSUMER cases.
+            0xb5 => 163, // KEY_NEXTSONG
+            0xb6 => 165, // KEY_PREVIOUSSONG
+            0xcd => 164, // KEY_PLAYPAUSE
             0xe0..=0xe7 => MODIFIERS[usage as usize - 0xe0],
             u if (u as usize) < HID_KEYBOARD.len() => HID_KEYBOARD[u as usize],
             _ => 0,

@@ -508,6 +508,7 @@ pub fn run(s: &Scenario) -> Outcome {
             .div_ceil(TICK.as_micros());
         now = t0 + TICK * ticks as u32;
     }
+    session.log_end();
     out.target = target_sum / f64::from(samples);
     out.end = ends.iter().sum::<f64>() / ends.len() as f64;
     out.low = f64::from(low) / f64::from(samples);
@@ -537,7 +538,12 @@ impl Scenario {
 }
 
 mod tests {
+    use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::{EnvFilter, Layer};
 
     use super::*;
 
@@ -939,6 +945,197 @@ mod tests {
                     line += &format!(" | {what} n {n:2} off {off:.2} s on {on:.2} s");
                 }
                 println!("{line}");
+            }
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Written(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Written {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A run under the log the host's programs have (`ws_host::logging`), and what is in it.
+    fn logged(s: &Scenario) -> (Outcome, Vec<String>) {
+        let written = Written::default();
+        let to = written.clone();
+        let lines = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || to.clone())
+            .with_filter(EnvFilter::new("info,str0m=warn"));
+        let subscriber = tracing_subscriber::registry()
+            .with(lines)
+            .with(crate::probe_listener());
+        let out = tracing::subscriber::with_default(subscriber, || run(s));
+        let written = written.0.lock().unwrap().clone();
+        let lines = String::from_utf8(written).unwrap();
+        (out, lines.lines().map(|l| l.trim().to_string()).collect())
+    }
+
+    /// The figure called `name` in a line of the log.
+    fn figure<'a>(line: &'a str, name: &str) -> &'a str {
+        let found = line.split(' ').find_map(|f| {
+            let (n, v) = f.split_once('=')?;
+            (n == name).then_some(v)
+        });
+        found.unwrap_or_else(|| panic!("no {name} in {line}"))
+    }
+
+    fn number(line: &str, name: &str) -> u32 {
+        figure(line, name).parse().unwrap()
+    }
+
+    /// The ordinary log of a phone link that shakes, and of one that does not: only this crate's own
+    /// lines, each with figures that fit together.
+    #[test]
+    fn the_log_says_that_a_shaky_link_bunches_the_probes() {
+        for (name, shaky) in [("steady shaky", true), ("steady", false)] {
+            let mut bunched = 0;
+            for seed in 1..4 {
+                let (_, lines) = logged(&Scenario {
+                    restarts: true,
+                    ..case(name, seed)
+                });
+                let ours = "INFO ws_transport::session: bandwidth ";
+                assert!(lines.iter().all(|l| l.starts_with(ours)), "{lines:#?}");
+                let of = |what: &str| {
+                    let found = lines.iter().filter(|l| l.contains(what));
+                    found.collect::<Vec<_>>()
+                };
+                assert_eq!(of("after connecting: ").len(), 1, "{lines:#?}");
+                assert_eq!(of("last minute: ").len(), 1, "{lines:#?}");
+                let whole = of("whole connection: ");
+                assert_eq!(whole.len(), 1, "{lines:#?}");
+                let whole = whole[0];
+                bunched += number(whole, "bunched");
+                let over = number(whole, "bunched") + number(whole, "rejected_otherwise");
+                let over = over + number(whole, "measured");
+                let probes = number(whole, "probes");
+                assert!(over > 0 && over <= probes && over + 8 > probes, "{whole}");
+                for line in of("estimator restarted") {
+                    assert_ne!(figure(line, "probes"), "0", "{line}");
+                }
+            }
+            assert_eq!(bunched > 0, shaky, "{name}: {bunched}");
+        }
+    }
+
+    /// The restarts of 25 December that stood at the 300 kb/s they began from: what the link did to
+    /// the probes was all the estimator got, as hardly anything else was sent.
+    #[test]
+    fn a_restart_whose_probes_are_all_thrown_away_is_unanswered() {
+        let mut unanswered = 0;
+        for seed in 1..17 {
+            let (_, lines) = logged(&Scenario {
+                restarts: true,
+                watched: Box::new(|t| t < 12.0 || t % 2.0 < 0.3),
+                ..case("steady shaky", seed)
+            });
+            for line in lines.iter().filter(|l| l.contains("estimator restarted")) {
+                let stands = figure(line, "now_kbps") == figure(line, "start_kbps");
+                let result = figure(line, "result");
+                assert_eq!(result == "\"unanswered\"", stands, "{line}");
+                if stands {
+                    unanswered += 1;
+                    assert_eq!(figure(line, "measured"), "0", "{line}");
+                    assert_eq!(figure(line, "highest_kbps"), "none", "{line}");
+                    let first = figure(line, "first_rejection");
+                    assert!(first.starts_with("bunched:"), "{line}");
+                }
+            }
+        }
+        assert!(unanswered > 0);
+    }
+
+    /// The log must not change what it is about. str0m draws numbers of its own, so two runs with the
+    /// same seed differ a little anyway.
+    #[test]
+    fn the_rates_are_the_same_whether_or_not_the_probes_are_logged() {
+        let scenario = |seed| Scenario {
+            restarts: true,
+            ..case("swell", seed)
+        };
+        let without: Vec<_> = (1..9).map(|seed| run(&scenario(seed))).collect();
+        let with: Vec<_> = (1..9).map(|seed| logged(&scenario(seed)).0).collect();
+        let target = |all: &[Outcome]| mean(all, |o| o.target);
+        let ratio = target(&with) / target(&without);
+        println!(
+            "target {:.3} and {:.3} Mb/s",
+            target(&without),
+            target(&with)
+        );
+        assert!((0.9..1.1).contains(&ratio), "{ratio}");
+    }
+
+    /// What the listener takes: the time for a minute of a stream without it and with it, and the
+    /// lines it is given.
+    #[test]
+    #[ignore = "a figure to look at"]
+    fn cost() {
+        for name in ["swell", "steady shaky", "steady far setting 80"] {
+            let scenario = |seed| Scenario {
+                restarts: true,
+                ..case(name, seed)
+            };
+            let (mut without, mut with, mut megabytes) = (0.0, 0.0, 0.0);
+            let lines = Arc::new(AtomicU64::new(0));
+            for seed in 1..25 {
+                let quiet = tracing_subscriber::registry().with(
+                    tracing_subscriber::fmt::layer()
+                        .with_writer(std::io::sink)
+                        .with_filter(EnvFilter::new("info,str0m=warn")),
+                );
+                let start = Instant::now();
+                tracing::subscriber::with_default(quiet, || run(&scenario(seed)));
+                without += start.elapsed().as_secs_f64();
+                let start = Instant::now();
+                megabytes += logged(&scenario(seed)).0.sent;
+                with += start.elapsed().as_secs_f64();
+                let counter = lines.clone();
+                let count = tracing_subscriber::fmt::layer()
+                    .with_writer(move || {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        std::io::sink()
+                    })
+                    .with_filter(EnvFilter::new(
+                        "off,str0m::pacer::leaky=trace,str0m::bwe_::probe::estimator=trace,\
+                         str0m::bwe_::delay::trendline=trace",
+                    ));
+                let count = tracing_subscriber::registry().with(count);
+                tracing::subscriber::with_default(count, || run(&scenario(seed)));
+            }
+            let seconds = 24.0 * scenario(1).seconds;
+            println!(
+                "{name}: {:.3} -> {:.3} ms of work a second of stream, {:.0} lines a second, {:.1} Mb/s",
+                without * 1000.0 / seconds,
+                with * 1000.0 / seconds,
+                lines.load(Ordering::Relaxed) as f64 / seconds,
+                megabytes * 8.0 / seconds,
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "a log to look at"]
+    fn log() {
+        let get = |n: &str| std::env::var(n).ok();
+        let from = get("SIM_FROM").map_or(1, |v| v.parse().unwrap());
+        let seeds = get("SIM_SEEDS").map_or(1, |v| v.parse().unwrap());
+        for name in get("SIM_CASES").unwrap_or("steady shaky".into()).split(',') {
+            for seed in from..from + seeds {
+                let mut s = case(name, seed);
+                s.restarts = true;
+                for line in logged(&s).1 {
+                    println!("{name} {seed}: {line}");
+                }
             }
         }
     }

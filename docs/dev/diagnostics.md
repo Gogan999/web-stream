@@ -67,7 +67,7 @@ connect, reproduce, then Settings > Save diag log.
 | `bwe`, `encoder_bitrate`, `transport_stats`, `video_egress` | Bandwidth estimate, encoder rate changes, and once-a-second totals (NACKs, PLIs, loss, RTT; `transport_stats` ends with `audio_pkts`/`audio_bytes`, the Opus packets and bytes written since the last one, so digital silence under DTX shows as about 10 packets a second). `encoder_bitrate` ends with `sound`, the kb/s the video leaves of the estimate for game sound (`None` = not counted: game audio is off, or `WS_G50_AUDIO_SHARE=old`) |
 | `probe` | Packets went out on the video resend (RTX) streams, or as padding on SSRC 0, since the last stats report. That is where str0m's bandwidth probes show, but answers to NACKs too, so check `nacks` in `video_egress` for the same second; a probe also uses any video and audio sent during it, which is not counted. `pkts` and `bytes` in all (UDP payload; keep-alive padding of up to 120 bytes a packet is left out), `burst_pkts`, `burst_bytes` and `burst_ago_ms` the largest burst (packets at most 10 ms apart) and how long before this line it began, `desired_bps` the bitrate str0m was told to aim for until now (a periodic probe goes at twice that for 15 ms), `bwe_bps` the estimate. So one probe is at most `desired_bps` x 0.03 s / 8 bytes plus a packet and headers. `RUST_LOG=info,str0m::pacer::leaky=trace` puts every probe's own configuration (`Probe start`: kind and target bitrate) in the normal log |
 | `bwe_restart` | The bandwidth estimate fell to a fraction of what it was while the link looked healthy (round trip near its smallest, hardly any loss), so str0m's estimator was started over: `bps=` the collapsed estimate, `best_bps=` the best of the last minute, `start_bps=` where the new one starts, `limit_bps=` how far its probes may go, `rtt_ms=`, `rtt_min_ms=`, `loss=`, `wait_s=` the shortest time since the last restart that was allowed |
-| `bwe_restart_result` | How that restart turned out, about 2 s later: `result=` `recovered` (at least twice the collapsed estimate), `still_low` or `ended` (the connection went down first), `bps=` the estimate then, `was_bps=` the collapsed one, `ms=` since the restart |
+| `bwe_restart_result` | How that restart turned out, about 2 s later: `result=` `unanswered` (the estimate is still just what the new estimator started from), `recovered` (at least twice the collapsed estimate), `still_low` or `ended` (the connection went down first), `bps=` the estimate then, `was_bps=` the collapsed one, `ms=` since the restart |
 | `bwe_blind` | The browser's feedback arrived in two reports in a row, but too late for str0m to use: it remembers the last 1000 packets sent, and those spanned at least 150 ms more than the smallest round trip, so there is a deep queue. Its estimate stands still then whatever the link does, so the estimator starts over from `start_bps=`, a quarter of the `bps=` it had (300 kb/s at least). An outage, or a link that is only long and fast, does not cause it |
 | `loop_timer_late` | The transport's timer fired more than 4 ms late (pool busy or coarse timer) |
 | `fine_timer` | The transport took (`held=true`) or let go of 1 ms timer resolution; `scoped=false` means `WS_G50_TIMER=old`, held for the whole run |
@@ -192,14 +192,74 @@ The bandwidth estimator has its own lines, in `network.log` with the service, so
 look there too before saying that nothing was wrong with the estimate:
 
 ```
-bandwidth estimate collapsed on a healthy link; estimator restarted estimate_kbps=600 best_kbps=24000 rtt_ms=62 rtt_min_ms=55 loss=0.0 now_kbps=9800 result="recovered"
+bandwidth estimate collapsed on a healthy link; estimator restarted estimate_kbps=756 best_kbps=34882 rtt_ms=139 rtt_min_ms=93 loss=0.0 now_kbps=378 result="unanswered" start_kbps=378 age_ms=2000 probes=2 measured=0 rejected=2 highest_kbps=none first_rejection=bunched:all_at_once
 feedback too late for the bandwidth estimator; sending less estimate_kbps=5700 now_kbps=1425
 WS_G50_RESTART=old: a collapsed bandwidth estimate is left to recover
 ```
 
-The first comes about 2 s after the restart, with the figures of `bwe_restart` and
-`bwe_restart_result` above. The second is `bwe_blind`. The third is there once if
-the measurement switch is set.
+The first comes about 2 s after the restart (`age_ms`), with the figures of
+`bwe_restart` and `bwe_restart_result` above and what the new estimator's probes
+found up to then, as explained below. The second is `bwe_blind`. The third is
+there once if the measurement switch is set.
+
+What str0m's bandwidth probes found is in `network.log` too: one line about 3 s
+after connecting, one a minute while connected, and one when the connection ends:
+
+```
+bandwidth probes after connecting: probes_kbps=30000>25981,54333>35178 estimate_kbps=35177,13978,15765,16981 averaged_kbps=22588,14512,14512,15238
+bandwidth probes, last minute: seconds=61 overuse=46 probes=40 measured=26 bunched=11 rejected_otherwise=0 highest_kbps=35178 sent_kbps=190/496/16192 rtt_over_min_ms=0/41/79
+bandwidth probes, whole connection: seconds=74 overuse=54 probes=46 measured=34 bunched=11 rejected_otherwise=0 highest_kbps=35178 sent_kbps=190/496/16192 rtt_over_min_ms=0/44/87
+```
+
+A probe is a burst of about 15 ms at a higher rate than the estimate. str0m
+measures how fast it comes in, or throws the result away.
+
+- `probes_kbps`: the start-up probes, each with its rate and what came of it: the
+  rate measured, the reason it was rejected, or `open` if there is no result yet.
+- `estimate_kbps`, `averaged_kbps`: str0m's estimate as it is, and the average of
+  its changes in the last 3 s, at each report since connecting, one a second. The
+  encoder starts from the averaged one.
+- `overuse`: how often str0m decided that the delay rises, which cuts the estimate.
+- `probes`: how many were sent. `measured`: those that gave a rate, `highest_kbps`
+  the highest one. The rest got no result, because the estimator was restarted
+  meanwhile, or not yet: in the minute lines a measurement counts 3 s after its
+  probe was sent, so it can be in the line after the probe's own.
+- `bunched`: rejected because the packets came in at over twice the rate they went
+  out at, as they do when the network holds them back and lets them go together.
+  `rejected_otherwise`: for any other reason, mostly too few packets.
+  `rejected` in the restart line is both.
+- `first_rejection`: the reason of the first since the restart. `bunched:3.02` is
+  3.02 times the rate, `bunched:all_at_once` means that all packets came in at the
+  same moment (str0m calls that an invalid receive interval).
+  `cluster_too_small:0` means that none of the probe's packets was reported as
+  received; the number can be up to 3, as str0m needs 4. The others are str0m's own
+  words, such as `insufficient_bytes`.
+- `sent_kbps`: video and sound sent, without the probes' padding, as least, median
+  and most of the seconds. When nothing is lost, that is also what arrived.
+- `rtt_over_min_ms`: the round trip less the smallest of the last 2 minutes, as
+  least, median and 95th percentile. It is what queues and jitter add.
+
+`none` means that there was none. `missing` means that it is not known: str0m has
+said nothing of the kind on this connection yet, or not in the words this version
+of web-stream knows. On a calm link `overuse` can stay `missing` to the end, as
+str0m speaks of the delay only when its judgement of it changes. str0m does not
+say which probe a result is for, so of two sent together the wrong one can be
+named, but `probes`, `bunched` and `rejected_otherwise` are counted as str0m
+reports them.
+
+How to read a restart with `result="unanswered"`:
+
+- `rejected` with `first_rejection=bunched:...`: the probes arrived but could not
+  be measured. The link jitters; it may be fast or slow.
+- `measured` with about the same low `highest_kbps` time and again: the link was
+  slow.
+- `rejected` with `first_rejection=cluster_too_small:0`: nothing was heard of the
+  probe's packets, because they were lost or no feedback came. With 1 to 3, hardly
+  any came. str0m gives up on a probe after a second, so this is what missing
+  feedback looks like, and it is not the jitter above.
+- `probes=0`: no probe was sent, so something else is wrong.
+- `probes` with neither `measured` nor `rejected`: the probes went out less than
+  about a second before the line, so their results were still to come.
 
 `the encoder refused a bitrate asked_kbps=... running_kbps=...` is a warning, at
 most once a minute: the encoder went as near to the rate as it could and tries

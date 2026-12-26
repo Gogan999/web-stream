@@ -16,6 +16,7 @@ str0m = { version = "0.24", default-features = false, features = ["rust-crypto"]
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_Media", "Win32_System_Threading"] }
@@ -27,5 +28,4 @@ workspace = true
 rav1e = { version = "0.8.1", default-features = false }
 ws-audio.workspace = true
 tokio = { workspace = true, features = ["full"] }
-tracing-subscriber = { workspace = true, features = ["env-filter"] }
 ws-signaling = { path = "../signaling" }

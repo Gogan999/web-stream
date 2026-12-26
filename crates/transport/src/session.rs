@@ -16,11 +16,12 @@ use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive, TcpType};
 use str0m::rtp::Extension;
 use str0m::stats::PeerStats;
-use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
+use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig, RtcError};
 use ws_proto::{AudioPacket, EncodedFrame, SILENT_OPUS, SILENT_OPUS_MICROS, VideoCodec, channels};
 
 use crate::probe::{DesiredBitrate, Resends};
-use crate::recover::{Judged, Recover, Report, Restart};
+use crate::probe_log::{self, Found, ProbeLog};
+use crate::recover::{Recover, Report, Restart};
 use crate::redundancy::Redundancy;
 use crate::{Error, TransportConfig, TransportEvent, TransportStats};
 
@@ -93,6 +94,8 @@ pub struct Session {
     rtcp_received: bool,
     /// Kept only while diagnostics are on.
     resends: Resends,
+    /// What str0m says about its probes, for the log.
+    probe_log: ProbeLog,
     channels: HashMap<ChannelId, &'static str>,
     /// Media can flow: DTLS is up and ICE is not disconnected.
     connected: bool,
@@ -183,6 +186,7 @@ impl Session {
             rtp_sent: 0,
             rtcp_received: false,
             resends: Resends::default(),
+            probe_log: ProbeLog::default(),
             channels: chans,
             connected: false,
             dtls_up: false,
@@ -253,9 +257,22 @@ impl Session {
     pub fn mark_down(&mut self) -> bool {
         self.connected = false;
         if let Some(restart) = self.recover.disconnected() {
-            log_restart(&restart, None, "ended");
+            let found = self.probe_log.take_found();
+            log_restart(&restart, None, "ended", restart.at.elapsed(), &found);
         }
         !std::mem::replace(&mut self.down, true)
+    }
+
+    /// Logs what the probes of the whole connection found, now that it is over.
+    pub fn log_end(&mut self) {
+        if let Some(line) = self.probe_log.ended() {
+            tracing::info!("bandwidth probes, whole connection: {line}");
+        }
+    }
+
+    /// Hands str0m something. All it has to say about its probes it says while this runs.
+    fn handle_input(&mut self, now: Instant, input: Input<'_>) -> Result<(), RtcError> {
+        self.probe_log.listen(now, || self.rtc.handle_input(input))
     }
 
     pub fn is_connected(&self) -> bool {
@@ -307,21 +324,19 @@ impl Session {
         let Ok(contents) = data.try_into() else {
             return;
         };
-        if let Err(e) = self.rtc.handle_input(Input::Receive(
-            now,
-            Receive {
-                proto,
-                source,
-                destination,
-                contents,
-            },
-        )) {
+        let packet = Receive {
+            proto,
+            source,
+            destination,
+            contents,
+        };
+        if let Err(e) = self.handle_input(now, Input::Receive(now, packet)) {
             tracing::debug!("rtc input: {e}");
         }
     }
 
     pub fn timeout(&mut self, now: Instant) {
-        if let Err(e) = self.rtc.handle_input(Input::Timeout(now)) {
+        if let Err(e) = self.handle_input(now, Input::Timeout(now)) {
             tracing::debug!("rtc timeout: {e}");
         }
     }
@@ -539,7 +554,7 @@ impl Session {
                     early += 1;
                     let at = t.max(now);
                     fed = Some(at);
-                    if let Err(e) = self.rtc.handle_input(Input::Timeout(at)) {
+                    if let Err(e) = self.handle_input(at, Input::Timeout(at)) {
                         tracing::debug!("rtc timeout: {e}");
                         return t;
                     }
@@ -559,6 +574,9 @@ impl Session {
                 }
                 Ok(Output::Event(e)) => {
                     let ev = self.translate(e);
+                    if matches!(ev, Some(TransportEvent::Connected)) {
+                        self.probe_log.connected(clock());
+                    }
                     // Before the stats it came with, as the events of str0m's own are.
                     if let Some(bps) = self.raw_target.take() {
                         out(Step::Event(TransportEvent::TargetBitrate(bps)));
@@ -621,6 +639,7 @@ impl Session {
             Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. })
             | Event::EgressBitrateEstimate(BweKind::Remb { estimate, .. }) => {
                 ws_diag::diag!("bwe", "bps={}", estimate.as_u64());
+                self.probe_log.average(estimate.as_u64());
                 // An average that a collapse still weighs on; see [`crate::recover`].
                 if !self.recover.takes_average(estimate.as_u64()) {
                     return None;
@@ -700,6 +719,7 @@ impl Session {
                     if let Some(start) = start {
                         self.rtc.bwe().reset(Bitrate::bps(start));
                     }
+                    self.log_probes(&s);
                 }
                 let was = self.redundant_audio();
                 // Counted here rather than taken from str0m's per-stream totals: those arrive after
@@ -747,14 +767,16 @@ impl Session {
             now: s.timestamp,
         });
         self.raw_target = verdict.target;
-        if let Some(Judged {
-            restart,
-            estimate,
-            doubled,
-        }) = verdict.judged
-        {
-            let result = if doubled { "recovered" } else { "still_low" };
-            log_restart(&restart, Some(estimate), result);
+        if let Some(judged) = verdict.judged {
+            let found = self.probe_log.take_found();
+            let age = s.timestamp.saturating_duration_since(judged.restart.at);
+            log_restart(
+                &judged.restart,
+                Some(judged.estimate),
+                judged.result(),
+                age,
+                &found,
+            );
         }
         if let Some(bps) = verdict.slow_down {
             ws_diag::diag!("bwe_blind", "bps={estimate} start_bps={bps}");
@@ -764,10 +786,12 @@ impl Session {
                 "feedback too late for the bandwidth estimator; sending less"
             );
             self.desired.restart(estimate);
+            self.probe_log.reset();
             return Some(bps);
         }
         let restart = verdict.restart?;
         self.desired.restart(restart.best);
+        self.probe_log.restarted();
         ws_diag::diag!(
             "bwe_restart",
             "bps={} best_bps={} start_bps={} limit_bps={} rtt_ms={} rtt_min_ms={} loss={:.4} wait_s={}",
@@ -781,6 +805,32 @@ impl Session {
             restart.wait.as_secs()
         );
         Some(restart.start_bps())
+    }
+
+    /// Takes a stats report into the figures about the probes, and logs those that are due: one line
+    /// some seconds after connecting, and one a minute.
+    fn log_probes(&mut self, s: &PeerStats) {
+        // Without a connection nothing is sent, and the link's figures are old.
+        if !self.connected {
+            return;
+        }
+        let lines = self.probe_log.report(&probe_log::Report {
+            now: s.timestamp,
+            estimate: s.bwe_tx.map(|b| b.as_u64()),
+            // Without feedback it is still the last one's.
+            rtt: s.rtt.filter(|_| s.egress_loss_fraction.is_some()),
+            sent: s.bytes_tx,
+            path: s
+                .selected_candidate_pair
+                .as_ref()
+                .map(|p| (p.protocol, p.remote.addr)),
+        });
+        if let Some(line) = lines.opening {
+            tracing::info!("bandwidth probes after connecting: {line}");
+        }
+        if let Some(line) = lines.minute {
+            tracing::info!("bandwidth probes, last minute: {line}");
+        }
     }
 
     /// Logs a change in whether game audio goes out twice, after `cause` updated [`Redundancy`] with
@@ -828,13 +878,14 @@ impl Session {
 }
 
 /// The one line in the ordinary log for a restart of str0m's estimator, once its `result` is known;
-/// `after` is the estimate then, in bits per second.
-fn log_restart(restart: &Restart, after: Option<u64>, result: &str) {
+/// `after` is the estimate then, in bits per second, `age` the time since the restart, and `found`
+/// what the new estimator's probes found in it.
+fn log_restart(restart: &Restart, after: Option<u64>, result: &str, age: Duration, found: &Found) {
     ws_diag::diag!(
         "bwe_restart_result",
         "result={result} bps={after:?} was_bps={} ms={}",
         restart.estimate,
-        restart.at.elapsed().as_millis()
+        age.as_millis()
     );
     tracing::info!(
         estimate_kbps = restart.estimate / 1000,
@@ -844,6 +895,13 @@ fn log_restart(restart: &Restart, after: Option<u64>, result: &str) {
         loss = restart.loss,
         now_kbps = after.map(|bps| bps / 1000),
         result,
+        start_kbps = restart.start_bps() / 1000,
+        age_ms = age.as_millis() as u64,
+        probes = %found.probes(),
+        measured = %found.measured(),
+        rejected = %found.rejected(),
+        highest_kbps = %found.highest_kbps(),
+        first_rejection = %found.first_rejection(),
         "bandwidth estimate collapsed on a healthy link; estimator restarted"
     );
 }

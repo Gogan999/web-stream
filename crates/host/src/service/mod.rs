@@ -92,21 +92,16 @@ pub fn main(args: &[String]) -> anyhow::Result<String> {
 /// its host.log, the network host's network.log.
 pub fn init_logging(args: &[String]) {
     crate::panics::log_panics();
-    let logs = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,str0m=warn".into()),
-        )
-        .with_ansi(false);
+    let lines = tracing_subscriber::fmt::layer().with_ansi(false);
     #[cfg(windows)]
     if args.first().is_some_and(|a| a == "run") {
         if let Some(file) = service_log() {
-            return logs.with_writer(std::sync::Mutex::new(file)).init();
+            return crate::logging::init(lines.with_writer(std::sync::Mutex::new(file)));
         }
     }
     #[cfg(not(windows))]
     let _ = args;
-    logs.init();
+    crate::logging::init(lines);
 }
 
 /// Whether the service is installed and running.

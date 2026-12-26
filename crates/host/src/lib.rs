@@ -12,6 +12,7 @@ pub mod footprint;
 mod input;
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod logging;
 mod media;
 pub mod options;
 pub mod panics;

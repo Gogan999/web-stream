@@ -27,13 +27,9 @@ fn main() -> anyhow::Result<()> {
     {
         std::process::exit(ws_host::display_mode::helper_main());
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,str0m=warn".into()),
-        )
-        .with_ansi(std::io::stdout().is_terminal())
-        .init();
+    ws_host::logging::init(
+        tracing_subscriber::fmt::layer().with_ansi(std::io::stdout().is_terminal()),
+    );
     // Accepted for old scripts: `test-host serve [options]`.
     if args.first().is_some_and(|a| a == "serve") {
         args.remove(0);

@@ -155,15 +155,12 @@ fn run(args: &[String]) -> anyhow::Result<()> {
 /// it.
 fn init_logging(data_dir: &std::path::Path, file: &str) {
     ws_host::panics::log_panics();
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "info,str0m=warn".into());
-    let builder = tracing_subscriber::fmt().with_env_filter(filter);
+    let lines = tracing_subscriber::fmt::layer();
     match std::fs::File::create(data_dir.join(file)) {
-        Ok(file) => builder
-            .with_ansi(false)
-            .with_writer(Mutex::new(file))
-            .init(),
-        Err(_) => builder.init(),
+        Ok(file) => {
+            ws_host::logging::init(lines.with_ansi(false).with_writer(Mutex::new(file)));
+        }
+        Err(_) => ws_host::logging::init(lines),
     }
 }
 

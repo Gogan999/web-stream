@@ -126,15 +126,12 @@ fn service(args: &[String]) -> anyhow::Result<()> {
 
 fn init_logging() {
     crate::panics::log_panics();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,str0m=warn".into()),
-        )
-        .with_ansi(false)
-        .without_time()
-        .with_writer(std::io::stderr)
-        .init();
+    crate::logging::init(
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(std::io::stderr),
+    );
 }
 
 /// Flags of this program's own before the host options: (UPnP on, paired devices may open the
@@ -177,13 +174,9 @@ fn serve_foreground(args: &[String]) -> anyhow::Result<()> {
         return Ok(());
     }
     crate::panics::log_panics();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,str0m=warn".into()),
-        )
-        .with_ansi(std::io::stdout().is_terminal())
-        .init();
+    crate::logging::init(
+        tracing_subscriber::fmt::layer().with_ansi(std::io::stdout().is_terminal()),
+    );
     let (upnp_flag, remote_admin_flag, cli) = own_flags(args);
     let dir = flag_value(&cli, "--data-dir").map_or_else(options::default_data_dir, PathBuf::from);
     // SAFETY: no arguments.

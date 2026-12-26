@@ -6699,6 +6699,7 @@ dependencies = [
  "hmac",
  "igd-next",
  "libc",
+ "log",
  "qrcode",
  "serde",
  "serde_json",

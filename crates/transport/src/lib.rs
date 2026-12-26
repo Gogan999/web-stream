@@ -9,6 +9,7 @@
 
 mod net;
 mod probe;
+mod probe_log;
 mod recover;
 mod redundancy;
 mod remote;
@@ -16,6 +17,7 @@ mod session;
 mod timer;
 
 pub use net::lan_ips;
+pub use probe_log::listener as probe_listener;
 pub use remote::{Remote, RemoteCmd};
 
 use std::collections::{HashSet, VecDeque};
@@ -1155,6 +1157,7 @@ impl Driver {
             if s.mark_down() {
                 self.shared.emit(TransportEvent::Disconnected);
             }
+            s.log_end();
         }
         self.shared.connected.store(false, Ordering::Relaxed);
         for lane in 0..LANES {

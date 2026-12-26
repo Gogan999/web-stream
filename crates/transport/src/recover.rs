@@ -197,6 +197,21 @@ pub struct Judged {
     pub doubled: bool,
 }
 
+impl Judged {
+    /// The word for it in the log. An estimate that is just what the new estimator started from means
+    /// that nothing was measured since. As the start has a lower limit, that can be twice the
+    /// collapsed estimate all the same, which is no recovery.
+    pub fn result(&self) -> &'static str {
+        if self.estimate == self.restart.start_bps() {
+            "unanswered"
+        } else if self.doubled {
+            "recovered"
+        } else {
+            "still_low"
+        }
+    }
+}
+
 /// What a report leads to.
 #[derive(Debug, Default, PartialEq)]
 pub struct Verdict {
@@ -553,6 +568,25 @@ mod tests {
             (0..reports)
                 .filter(|_| self.report(estimate).restart.is_some())
                 .collect()
+        }
+    }
+
+    /// 300 kb/s after 134 is more than twice as much, but it is what the restart itself set.
+    #[test]
+    fn an_estimate_that_stays_where_the_restart_put_it_is_unanswered() {
+        for (before, after, result, wait) in [
+            (134_000, 300_000, "unanswered", FIRST_WAIT),
+            (134_000, 301_000, "recovered", FIRST_WAIT),
+            (800_000, 400_000, "unanswered", FIRST_WAIT * 2),
+            (800_000, 700_000, "still_low", FIRST_WAIT * 2),
+        ] {
+            let mut link = Link::settled();
+            assert_eq!(link.restarts(before, 1), [0]);
+            assert_eq!(link.report(after).judged, None);
+            let judged = link.report(after).judged.unwrap();
+            assert_eq!(judged.result(), result, "{before} {after}");
+            // The word changes nothing about when the next one may come.
+            assert_eq!(link.recover.wait, wait, "{before} {after}");
         }
     }
 

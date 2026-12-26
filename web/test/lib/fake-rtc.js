@@ -86,15 +86,30 @@ export class FakeChannel {
 
 let trackCount = 0;
 
-export class FakeTrack {
+export class FakeTrack extends EventTarget {
   constructor(kind) {
+    super();
     this.kind = kind;
     this.id = `track-${++trackCount}`;
     this.stopped = false;
+    this.muted = false;
   }
 
+  // Stopped by the page: no event.
   stop() {
     this.stopped = true;
+  }
+
+  // The browser or the system ends it.
+  end() {
+    this.stopped = true;
+    this.dispatchEvent(new Event('ended'));
+  }
+
+  // The system silences it, or lets it go on.
+  mute(muted) {
+    this.muted = muted;
+    this.dispatchEvent(new Event(muted ? 'mute' : 'unmute'));
   }
 }
 

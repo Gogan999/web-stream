@@ -509,7 +509,7 @@ test('the first-time help: after the card, beside the button, once, and gone wit
   assert.deepEqual(errors, []);
 });
 
-test('wherever the button is, the card, the list and the PC list leave it free, and Settings has the whole stage', { timeout: 180000 }, async (t) => {
+test('wherever the button is, the card and the list leave it free, and Settings has the whole stage', { timeout: 180000 }, async (t) => {
   const page = await start(t, PHONE, { card: true });
   const { client, errors } = page;
   await client.waitForSelector(CARD);
@@ -523,7 +523,7 @@ test('wherever the button is, the card, the list and the PC list leave it free, 
           await drag(page, right ? width - 40 : 40, stage.top + (stage.bottom - stage.top) * share);
           const at = await middle(client);
           assert.equal(at.x > width / 2, right);
-          await check(`${width}x${height}, ${right ? 'right' : 'left'} at ${share}`, height > width);
+          await check(`${width}x${height}, ${right ? 'right' : 'left'} at ${share}`);
         }
       }
     }
@@ -551,33 +551,117 @@ test('wherever the button is, the card, the list and the PC list leave it free, 
     assert.equal(await isOpen(client, 'more'), false, where);
     assert.deepEqual(await boxes(client, BUTTON), [button], `${where}: back where it was`);
   });
-  await fromMenu(client, '#touch-fullscreen');
-  // Not connected, with three PCs saved beside this one: everything there can be scrolled clear of it.
+  assert.deepEqual(errors, []);
+});
+
+test('without a connection it waits at the top right, over nothing, and then goes back to its place', { timeout: 120000 }, async (t) => {
+  const page = await start(t);
+  const { host, client, errors, cdp } = page;
+  await drag(page, 40, 500);
+  const own = await middle(client);
+  const kept = await stored(client);
+  // With three PCs saved beside this one.
   await client.evaluate(() => {
     localStorage.setItem('ws-hosts', JSON.stringify([1, 2, 3].map((n) => ({ id: `pc${n}`, origin: `https://pc${n}.invalid`, token: 't', name: `PC ${n}`, added: n }))));
-    localStorage.setItem('ws-stream-settings', JSON.stringify({ autoconnect: false }));
   });
   await client.reload();
-  await client.waitForSelector('#pc-add');
-  await everywhere(async (where, upright) => {
-    if (!upright) return;
-    const covered = await client.evaluate(() => {
-      const scroller = document.getElementById('stage-connect');
-      const left = new Set(scroller.querySelectorAll('#connect-big, #pad-connect, #pc-list button, #pc-add'));
-      if (left.size !== 14) return [`${left.size} buttons`];
-      const b = document.getElementById('menu-button').getBoundingClientRect();
-      const s = scroller.getBoundingClientRect();
-      for (let top = 0; top <= scroller.scrollHeight; top += 10) {
-        scroller.scrollTop = top;
-        for (const el of left) {
-          const r = el.getBoundingClientRect();
-          if (r.top >= s.top && r.bottom <= s.bottom && (r.right <= b.left || r.left >= b.right || r.bottom <= b.top || r.top >= b.bottom)) left.delete(el);
-        }
+  await live(client);
+  near(await middle(client), own, 'connected');
+  const parked = async (what) => {
+    for (const [width, height] of SIZES) {
+      const notched = { 390: { top: 47, right: 0, bottom: 34, left: 0 }, 844: NOTCH }[width];
+      for (const insets of notched ? [NONE, notched] : [NONE]) {
+        const where = `${what}, ${width}x${height}, notch ${insets !== NONE}`;
+        await client.setViewportSize({ width, height });
+        await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets });
+        await client.waitForTimeout(100);
+        near(await middle(client), { x: width - insets.right - 30, y: insets.top + 42 }, where);
+        const under = await client.evaluate(() => {
+          const scroller = document.getElementById('stage-connect');
+          scroller.scrollTop = 0;
+          const b = document.getElementById('menu-button').getBoundingClientRect();
+          return [...scroller.querySelectorAll('p, h1, h2, button')].filter((el) => el.checkVisibility()).filter((el) => {
+            const r = el.getBoundingClientRect();
+            return r.right > b.left && r.left < b.right && r.bottom > b.top && r.top < b.bottom;
+          }).map((el) => el.textContent);
+        });
+        assert.deepEqual(under, [], where);
       }
-      return [...left].map((el) => el.textContent);
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: NONE });
+    }
+    await client.setViewportSize(UPRIGHT);
+  };
+  await fromMenu(client, '#connect');
+  await client.waitForSelector('#pc-add');
+  assert.equal(await client.locator('#stage-connect button:visible').count(), 14);
+  await parked('not connected');
+  // Dragged, it goes back.
+  await drag(page, 60, 700);
+  near(await middle(client), { x: 360, y: 42 }, 'after a drag');
+  assert.equal(await stored(client), kept);
+  await client.tap('#connect-big');
+  await live(client);
+  near(await middle(client), own, 'connected again');
+  // A failure, with all the words it can have.
+  await host.waitForFunction(() => window.__control?.readyState === 'open');
+  await host.evaluate(() => window.__control.send(JSON.stringify({ type: 'bye', reason: 'replaced' })));
+  await client.waitForFunction(() => document.getElementById('stage-title').textContent === 'Another browser took over');
+  await parked('failed');
+
+  // It is seen to go, or not where that is not wanted.
+  const glides = () => client.evaluate(() => new Promise((done) => {
+    const button = document.getElementById('menu-button');
+    const from = button.style.transform;
+    let runs = false;
+    button.addEventListener('transitionrun', (e) => { runs ||= e.propertyName === 'transform' && !e.pseudoElement; });
+    const look = () => (button.style.transform === from ? setTimeout(look, 20) : setTimeout(() => done(runs), 300));
+    look();
+  }));
+  for (const reducedMotion of ['no-preference', 'reduce']) {
+    await client.emulateMedia({ reducedMotion });
+    await client.tap('#connect-big');
+    await live(client);
+    await client.waitForTimeout(300);
+    const moved = glides();
+    await fromMenu(client, '#connect');
+    assert.equal(await moved, reducedMotion === 'no-preference', reducedMotion);
+  }
+  assert.deepEqual(errors, []);
+});
+
+test('its dots are as bright when it is faint', { timeout: 60000 }, async (t) => {
+  const page = await start(t);
+  const { client, host, errors } = page;
+  await client.evaluate(() => { navigator.mediaDevices.getUserMedia = async () => new AudioContext().createMediaStreamDestination().stream; });
+  const dots = () => client.evaluate(() => {
+    const b = document.getElementById('menu-button').getBoundingClientRect();
+    return ['mic-dot', 'wait-dot'].map((id) => {
+      const el = document.getElementById(id);
+      if (!el.checkVisibility({ opacityProperty: true })) return null;
+      const r = el.getBoundingClientRect();
+      let opacity = 1;
+      for (let n = el; n; n = n.parentElement) opacity *= getComputedStyle(n).opacity;
+      const [red, , blue] = getComputedStyle(el).backgroundColor.match(/\d+/g).map(Number);
+      return { opacity, colour: red > blue ? 'red' : 'blue', inside: r.left >= b.left && r.right <= b.right && r.top >= b.top && r.bottom <= b.bottom, px: r.width };
     });
-    assert.deepEqual(covered, [], where);
   });
+  const dot = (colour) => ({ opacity: 1, colour, inside: true, px: 14 });
+  assert.deepEqual(await dots(), [null, null]);
+  await openMenu(client);
+  await client.tap('#mic-toggle');
+  await closeWithMenu(client);
+  await client.waitForSelector('#mic-dot', { state: 'visible', timeout: 3000 });
+  assert.deepEqual(await dots(), [dot('red'), null]);
+  await host.evaluate(() => window.mockShareFile(1, 'notes.txt', 'hi'));
+  await client.waitForSelector('#wait-dot', { state: 'visible', timeout: 3000 });
+  await client.waitForFunction(() => getComputedStyle(document.getElementById('menu-button'), '::before').opacity === '0.5', null, { timeout: 15000 });
+  assert.deepEqual(await dots(), [dot('red'), dot('blue')], 'faint');
+  await client.getByRole('button', { name: 'Menu, microphone on, file waiting', exact: true }).tap();
+  await client.tap('#files-toggle');
+  await client.tap('#files-close');
+  assert.deepEqual(await dots(), [dot('red'), null], 'seen');
+  await fromMenu(client, '#connect');
+  assert.deepEqual(await dots(), [null, null], 'disconnected');
   assert.deepEqual(errors, []);
 });
 

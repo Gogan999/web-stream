@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { BUTTON_PX, ENTRIES, LEAST_PX, barLook, buttonPlace, buttonRoom, disconnectSide, dragPlace, entryLook, helpPlace, linePlace, lineTime, listPlace, listSize, placeAt } from '../../js/menu.js';
+import { BUTTON_PX, ENTRIES, LEAST_PX, barLook, buttonPlace, buttonRoom, disconnectSide, dragPlace, entryLook, helpPlace, linePlace, lineTime, listPlace, listSize, parkedPlace, placeAt } from '../../js/menu.js';
 
 const NONE = { top: 0, right: 0, bottom: 0, left: 0 };
 const NOTCH = { top: 0, right: 47, bottom: 21, left: 47 };
@@ -98,6 +98,16 @@ test('a keyboard moves a stored place up only as far as it must, and the toolbar
   // The least a stage can have and still hold it.
   const least = { width: 844, height: LEAST_PX, safe: NONE, upright: false, windowHeight: 390 };
   for (const p of PLACES) assert.deepEqual([buttonPlace({ ...least, place: p }).y - R, LEAST_PX], [20, 72]);
+});
+
+test('without a connection it waits at the top right, inside the safe area', () => {
+  for (const { name, ...screen } of SCREENS) {
+    const { right, top, bottom } = boxOf(parkedPlace(screen));
+    assert.deepEqual([right, top], [screen.width - screen.safe.right - 8, screen.safe.top + 20], name);
+    assert.ok(bottom <= screen.height - screen.safe.bottom - 8, name);
+  }
+  // A keyboard leaves it no more than that.
+  assert.equal(parkedPlace({ width: 390, height: LEAST_PX - 5, safe: NONE }).y, LEAST_PX - 5 - 30);
 });
 
 test('under a finger the button stays on the stage', () => {

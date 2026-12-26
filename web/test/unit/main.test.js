@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { makeChunk } from '../../js/files.js';
 import { hidUsage } from '../../js/keymap.js';
 import { DISPLAYS, HOME, HOST_CONFIG, openPage } from '../lib/fake-page.js';
-import { FakePeer } from '../lib/fake-rtc.js';
+import { FakePeer, offerSdp } from '../lib/fake-rtc.js';
 
 const page = await openPage({ url: `${HOME}/?diag` });
 
@@ -888,6 +888,157 @@ test('a session the host ended says why, and a page shown again connects again',
   await page.goLive();
   await page.clock.advance(3000);
   assert.equal(page.text('autotune'), 'Auto-tune (test)', 'a tuning run ends with its session');
+});
+
+test('the mic stops recording as soon as the session is over, and comes back with the next', async () => {
+  const sending = () => page.peer.transceivers[1].sender.track;
+  await page.choose('mic', true);
+  const { mic } = page;
+  // An interruption, and a new connection of the same session, keep it.
+  page.peer.setState('disconnected');
+  await page.clock.advance(2100);
+  page.peer.setState('failed');
+  await page.settle();
+  assert.equal(mic.stopped, false);
+  await page.goLive();
+  assert.ok(sending() === mic && page.mic === mic);
+  // Lost for good: the tries to get it back fail as well.
+  page.peer.setState('failed');
+  await page.settle();
+  assert.equal(mic.stopped, false);
+  for (let i = 0; i < 4 && page.text('stage-title').includes('Trying again'); i++) {
+    page.socket.refuse();
+    await page.clock.advance(1000);
+  }
+  assert.equal(page.text('connect-big'), 'Connect again');
+  assert.equal(mic.stopped, true);
+  assert.deepEqual([page.$('mic').checked, settings().mic], [true, true], 'still on in the settings');
+  await page.click('connect-big');
+  await page.goLive();
+  assert.ok(page.mic !== mic && !page.mic.stopped && sending() === page.mic);
+
+  await page.host({ type: 'bye', reason: 'host_shutdown' });
+  assert.equal(page.mic.stopped, true, 'ended by the PC');
+  // Switched on now, it waits for a connection.
+  page.mic = null;
+  await page.choose('mic', false);
+  await page.choose('mic', true);
+  assert.equal(page.mic, null);
+  await page.click('connect-big');
+  await page.goLive();
+  assert.ok(sending() === page.mic);
+  await page.choose('mic', false);
+
+  // The session ends while the browser still asks.
+  const { getUserMedia } = navigator.mediaDevices;
+  let allow;
+  navigator.mediaDevices.getUserMedia = async () => {
+    await new Promise((r) => { allow = r; });
+    return getUserMedia();
+  };
+  await page.choose('mic', true);
+  await page.host({ type: 'bye', reason: 'host_shutdown' });
+  allow();
+  await page.settle();
+  assert.equal(page.mic.stopped, true, 'allowed too late');
+  navigator.mediaDevices.getUserMedia = getUserMedia;
+  await page.choose('mic', false);
+  await page.click('connect-big');
+  await page.goLive();
+});
+
+test('a mic that the browser or the system takes away is switched off, and the page says so', async () => {
+  const sending = () => page.peer.transceivers[1].sender.track;
+  const on = () => [page.$('mic').checked, settings().mic, !page.$('mic-dot').hidden, page.last('setMicEnabled').enabled];
+  await page.choose('mic', true);
+  const { mic } = page;
+  assert.deepEqual(on(), [true, true, true, true]);
+  // iOS silences it for a call and lets it go on after.
+  mic.mute(true);
+  await page.settle();
+  assert.deepEqual(on(), [true, true, false, true], 'not recording');
+  assert.ok(sending() === mic && !mic.stopped);
+  mic.mute(false);
+  assert.deepEqual(on(), [true, true, true, true]);
+
+  mic.end();
+  await page.settle();
+  assert.deepEqual(on(), [false, false, false, false]);
+  assert.equal(sending(), null);
+  assert.equal(page.text('status'), 'Mic unavailable: the browser or the system stopped it');
+  await page.choose('mic', true);
+  assert.ok(page.mic !== mic && sending() === page.mic);
+  // The end of an older track says nothing about this one.
+  mic.end();
+  await page.settle();
+  assert.deepEqual(on(), [true, true, true, true]);
+  // Nor does one that comes after the session.
+  const last = page.mic;
+  await page.click('connect');
+  const said = page.text('status');
+  last.end();
+  await page.settle();
+  assert.deepEqual([page.text('status'), settings().mic], [said, true]);
+  await page.click('connect');
+  await page.goLive();
+  await page.choose('mic', false);
+});
+
+test('an error from the PC stops the mic, until the session is connected after all', async () => {
+  const sending = () => page.peer.transceivers[1].sender.track;
+  const error = { type: 'error', code: 'session', message: 'no encoder' };
+  let asked = 0;
+  const { getUserMedia } = navigator.mediaDevices;
+  navigator.mediaDevices.getUserMedia = async () => {
+    asked++;
+    return getUserMedia();
+  };
+  await page.choose('mic', true);
+  await page.click('connect');
+  await page.click('connect');
+  assert.equal(asked, 2);
+  const { mic, socket } = page;
+  assert.equal(mic.stopped, false, 'while connecting');
+  socket.accept();
+  await page.settle();
+  socket.receive({ type: 'welcome', ice_servers: [] });
+  socket.receive(error);
+  await page.settle();
+  assert.equal(page.text('stage-raw'), 'Host error: no encoder');
+  assert.deepEqual([mic.stopped, page.$('mic-dot').hidden, settings().mic], [true, true, true]);
+  // Switched on now, it waits for the connection.
+  await page.choose('mic', false);
+  await page.choose('mic', true);
+  assert.equal(asked, 2);
+
+  // It goes on: one bad message is no end.
+  socket.receive({ type: 'offer', sdp: offerSdp('video', 'audio', 'video') });
+  await page.settle();
+  page.peer.setState('connected');
+  await page.settle();
+  assert.equal(asked, 3);
+  assert.ok(page.mic !== mic && !page.mic.stopped && sending() === page.mic);
+  assert.equal(page.$('mic-dot').hidden, false);
+  // Over a working connection an error stops nothing.
+  socket.receive(error);
+  await page.settle();
+  assert.ok(!page.mic.stopped && sending() === page.mic);
+  assert.equal(asked, 3);
+
+  // After an error, a new connection starts it by itself, once.
+  await page.click('connect');
+  await page.click('connect');
+  page.socket.accept();
+  await page.settle();
+  page.socket.receive(error);
+  await page.settle();
+  assert.equal(page.mic.stopped, true);
+  await page.click('connect-big');
+  assert.deepEqual([page.mic.stopped, asked], [false, 5]);
+  await page.goLive();
+  assert.ok(asked === 5 && sending() === page.mic);
+  navigator.mediaDevices.getUserMedia = getUserMedia;
+  await page.choose('mic', false);
 });
 
 test('without a toolbar the stage has both a failure\'s own words and what is said after it', async () => {

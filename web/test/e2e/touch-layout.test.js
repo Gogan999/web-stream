@@ -4,8 +4,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { startDevServer } from '../lib/dev-server.js';
+import { closeWithMenu, fromMenu, openMenu } from '../lib/menu.js';
 
-const SIZES = [[320, 568], [390, 844], [844, 390], [1280, 720]];
+const SIZES = [[320, 568], [390, 844], [844, 390], [667, 375], [1280, 720]];
 // A checkbox is tapped by its label. Links inside a sentence are exempt from a minimum size.
 const TARGETS = 'button, select, input:not([type="hidden"]):not([type="file"]):not([type="checkbox"]), label:has(> input[type="checkbox"])';
 
@@ -54,6 +55,8 @@ const measure = (client) => client.evaluate((selector) => {
 }, TARGETS);
 
 async function check(client, where, atLeast = 1) {
+  // The menu button is placed with the next frame after a change of size, before it is drawn.
+  await client.evaluate(() => new Promise((r) => { requestAnimationFrame(() => requestAnimationFrame(r)); }));
   const { count, ...got } = await measure(client);
   assert.ok(count >= atLeast, `${where}: only ${count} targets`);
   assert.deepEqual(got, { small: [], outside: [], scroll: 0, panels: [] }, where);
@@ -94,13 +97,15 @@ test('touch: target sizes, overflow and toolbar rows at phone and tablet sizes',
     await check(client, `${size} settings`, 20);
     await client.tap('#more-toggle');
 
+    await openMenu(client);
+    await check(client, `${size} menu`, 10);
     await client.tap('#keys-toggle');
     await check(client, `${size} keys`, 20);
     if (height <= 500) {
       const clear = await client.evaluate(() => (window.innerHeight - document.getElementById('keys').getBoundingClientRect().bottom) / window.innerHeight);
       assert.ok(clear > 0.4, `${size}: ${clear} of the window is below Keys`);
     }
-    await client.tap('#keys-toggle');
+    await fromMenu(client, '#keys-toggle');
 
     // Everything the toolbar can hold at once.
     const offered = ['pc-quick', 'clipboard', 'display-quick', 'sas', 'files-toggle'];
@@ -113,12 +118,12 @@ test('touch: target sizes, overflow and toolbar rows at phone and tablet sizes',
     await client.tap('#files-toggle');
     await client.evaluate((ids) => { for (const id of ids) document.getElementById(id).hidden = true; }, offered.filter((id) => id !== 'clipboard'));
 
-    await client.tap('#touch-fullscreen');
+    await fromMenu(client, '#touch-fullscreen');
     await client.waitForFunction(() => document.body.classList.contains('immersive'));
-    await client.tap('#touch-settings');
+    await fromMenu(client, '#touch-settings');
     await check(client, `${size} fullscreen settings`, 20);
-    await client.tap('#touch-settings');
-    await client.tap('#touch-fullscreen');
+    await closeWithMenu(client);
+    await fromMenu(client, '#touch-fullscreen');
     await client.waitForFunction(() => !document.body.classList.contains('immersive'));
   }
   // Saved PCs, not connected.
@@ -170,6 +175,14 @@ test('touch: safe areas stay clear', { timeout: 90000 }, async (t) => {
     assert.equal(sides, 0, 'pair form sides');
   }
   await pair(host, client);
+  // Sideways the button may use the strip beside the safe area, but only below the notch, which
+  // reaches 105 px from the middle; and never what the home indicator needs.
+  const buttonClear = async (insets, where) => {
+    const b = await client.locator('#menu-button').boundingBox();
+    const { width, height } = client.viewportSize();
+    assert.ok(b.y + b.height <= height - insets.bottom - 7.5 && b.x + b.width <= width - 7.5, `${where}: ${JSON.stringify(b)}`);
+    assert.ok(b.x + b.width <= width - insets.right + 0.5 || b.y >= height / 2 + 105 - 0.5, `${where}: ${JSON.stringify(b)}`);
+  };
   for (const { viewport, insets } of layouts) {
     const size = `${viewport.width}x${viewport.height}`;
     await client.setViewportSize(viewport);
@@ -178,17 +191,125 @@ test('touch: safe areas stay clear', { timeout: 90000 }, async (t) => {
     await client.tap('#more-toggle');
     await clear('.panel#more', insets, `${size} settings`);
     await client.tap('#more-toggle');
+    await buttonClear(insets, `${size} window`);
+    await openMenu(client);
+    await clear('#menu, #menu button', insets, `${size} menu`);
     await client.tap('#touch-fullscreen');
     await client.evaluate(() => document.getElementById('stats-toggle').click());
-    await client.tap('#keys-toggle');
-    await clear('#touchbar button, #keys button, #stats', insets, `${size} fill-window`);
+    await fromMenu(client, '#keys-toggle');
+    await clear('#keys button, #stats', insets, `${size} fill-window`);
+    await buttonClear(insets, `${size} fill-window`);
+    await openMenu(client);
+    await clear('#menu, #menu button', insets, `${size} fill-window menu`);
     await client.tap('#touch-settings');
     await clear('#more', insets, `${size} fill-window settings`);
-    await client.tap('#touch-settings');
-    await client.tap('#keys-toggle');
+    await closeWithMenu(client);
+    await fromMenu(client, '#keys-toggle');
     await client.evaluate(() => document.getElementById('stats-toggle').click());
-    await client.tap('#touch-fullscreen');
+    await fromMenu(client, '#touch-fullscreen');
   }
+  assert.deepEqual(errors, []);
+});
+
+test('touch: one button over the stream, clear of the picture; its list and Settings leave it free', { timeout: 90000 }, async (t) => {
+  const { host, ctx, client, errors } = await start(t);
+  await client.evaluate(() => { Element.prototype.requestFullscreen = () => Promise.reject(new Error('iPhone')); });
+  const cdp = await ctx.newCDPSession(client);
+  await pair(host, client);
+  await client.tap('#gesture-ok');
+  const NONE = { top: 0, right: 0, bottom: 0, left: 0 };
+  const over = (a, b) => client.evaluate(([a, b]) => {
+    const [p, q] = [a, b].map((s) => document.querySelector(s).getBoundingClientRect());
+    return Math.max(0, Math.min(p.right, q.right) - Math.max(p.left, q.left)) * Math.max(0, Math.min(p.bottom, q.bottom) - Math.max(p.top, q.top));
+  }, [a, b]);
+  // The pixels of a 16:9 picture, wherever the video is, that the button covers.
+  const covered = () => client.evaluate(() => {
+    const v = document.getElementById('video').getBoundingClientRect();
+    const b = document.getElementById('menu-button').getBoundingClientRect();
+    const w = Math.min(v.width, v.height * 16 / 9);
+    const h = w * 9 / 16;
+    const [x, y] = [v.left + (v.width - w) / 2, v.top + (v.height - h) / 2];
+    return Math.max(0, Math.min(b.right, x + w) - Math.max(b.left, x)) * Math.max(0, Math.min(b.bottom, y + h) - Math.max(b.top, y));
+  });
+  for (const fill of [false, true]) {
+    if (fill) await fromMenu(client, '#touch-fullscreen');
+    for (const [width, height] of SIZES) {
+      await client.setViewportSize({ width, height });
+      const upright = height > width;
+      const notch = Math.min(width, height) === 390 ? [upright ? { top: 47, right: 0, bottom: 34, left: 0 } : { top: 0, right: 47, bottom: 21, left: 47 }] : [];
+      for (const insets of [NONE, ...notch]) {
+        const where = `${width}x${height}${fill ? ' filled' : ''}${insets === NONE ? '' : ', notch'}`;
+        await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets });
+        await client.waitForTimeout(100);
+        assert.deepEqual(await client.evaluate(() => [...document.querySelectorAll('#stage button, #stage select')].filter((el) => el.checkVisibility()).map((el) => el.id)), ['menu-button'], where);
+        if (Math.min(width, height) === 390) assert.equal(await covered(), 0, where);
+        await openMenu(client);
+        assert.equal(await over('#menu', '#menu-button'), 0, `${where}: the list is over the button`);
+        const out = await client.evaluate((i) => {
+          const b = document.getElementById('menu').getBoundingClientRect();
+          return b.left < i.left || b.top < i.top || b.right > innerWidth - i.right || b.bottom > innerHeight - i.bottom;
+        }, insets);
+        assert.equal(out, false, `${where}: the list is outside the safe area`);
+        assert.equal(await client.evaluate(() => { const m = document.getElementById('menu'); return m.scrollHeight - m.clientHeight; }), 0, `${where}: the list scrolls`);
+        await client.tap('#touch-settings');
+        if (fill) {
+          assert.equal(await over('#more', '#menu-button'), 0, `${where}: Settings are over the button`);
+          await closeWithMenu(client);
+        } else {
+          assert.equal(await client.isVisible('#menu-button'), false, where);
+          await client.tap('#more-toggle');
+        }
+        assert.equal(await client.isVisible('#more'), false, where);
+      }
+      await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: NONE });
+    }
+  }
+  assert.deepEqual(errors, []);
+});
+
+test('touch: the button and its open list follow the stage and the turned phone', { timeout: 90000 }, async (t) => {
+  const { host, client, errors } = await start(t);
+  await client.evaluate(() => { Element.prototype.requestFullscreen = () => Promise.reject(new Error('iPhone')); });
+  await pair(host, client);
+  await client.tap('#gesture-ok');
+  await fromMenu(client, '#touch-fullscreen');
+  await client.evaluate(() => { window.__resizes = 0; window.addEventListener('resize', () => { window.__resizes++; }); });
+  const look = () => client.evaluate(async () => {
+    await new Promise((r) => { requestAnimationFrame(() => requestAnimationFrame(r)); });
+    const box = (id) => { const b = document.getElementById(id).getBoundingClientRect(); return { left: b.left, top: b.top, right: b.right, bottom: b.bottom }; };
+    const menu = document.getElementById('menu');
+    return { button: box('menu-button'), menu: menu.checkVisibility() ? box('menu') : null, stage: box('stage'), columns: menu.style.getPropertyValue('--columns') };
+  });
+  // What is left of the page above an iOS keyboard changes the stage alone.
+  const stageHeight = (px) => client.evaluate((px) => document.documentElement.style.setProperty('--app-height', px), px);
+  const cut = async () => {
+    await stageHeight('500px');
+    const l = await look();
+    assert.equal(l.stage.bottom, 500);
+    assert.equal(l.button.bottom, 492);
+    return l;
+  };
+  assert.equal((await look()).button.bottom, 804);
+  await cut();
+  await stageHeight('');
+  assert.equal((await look()).button.bottom, 804);
+  await openMenu(client);
+  assert.equal((await look()).menu.bottom, 804 - 44 - 8);
+  assert.equal((await cut()).menu.bottom, 492 - 44 - 8);
+  await stageHeight('');
+  const upright = await look();
+  assert.equal(upright.menu.bottom, 804 - 44 - 8);
+  assert.equal(upright.columns, '2');
+  assert.equal(await client.evaluate(() => window.__resizes), 0, 'the window kept its size');
+
+  await client.setViewportSize({ width: 844, height: 390 });
+  const side = await look();
+  assert.ok(side.menu, 'the list is still open');
+  assert.equal(side.columns, '4');
+  assert.equal(side.button.top + 22, 328);
+  assert.ok(Math.abs(side.menu.right - (side.button.left - 8)) < 0.5 && side.menu.left >= 8 && side.menu.top >= 8 && side.menu.bottom <= 382, JSON.stringify(side));
+  await client.setViewportSize({ width: 390, height: 844 });
+  assert.deepEqual(await look(), upright);
   assert.deepEqual(errors, []);
 });
 

@@ -11,6 +11,8 @@ export { pictureRect };
 
 const GAMEPAD_KEEPALIVE_MS = 100;
 const MAX_PADS = 4;
+// What presses a focused button of the page.
+const PRESSES = new Set(['Enter', 'NumpadEnter', 'Space']);
 const PASTE_USAGE = hidUsage('KeyV');
 const CTRL_L = hidUsage('ControlLeft');
 const CTRL_R = hidUsage('ControlRight');
@@ -125,6 +127,7 @@ export class InputCapture {
     });
     this.mode = 'relative'; // 'relative' (pointer lock) or 'absolute'
     this.heldKeys = new Set();
+    this.pageKey = null; // the last such key that went down for the page, not the host
     this.pads = new Array(MAX_PADS).fill(null); // last sent state per slot
     this.motion = { dx: 0, dy: 0, abs: null };
     this.padSentAt = new Array(MAX_PADS).fill(0);
@@ -452,15 +455,17 @@ export class InputCapture {
       e.stopPropagation();
       return;
     }
-    if (!this.active) return;
+    const { active } = this;
+    if (down && !e.repeat) this.pageKey = !active && PRESSES.has(e.code) ? e.code : null;
+    if (!active) return;
     if (e.target === this.keyTarget &&
         (e.keyCode === 229 || (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey))) return;
     const usage = hidUsage(e.code);
     if (!usage) return;
     e.preventDefault();
     e.stopPropagation();
-    // The auto-repeat of an Esc that closed a panel.
-    if (down && e.repeat && e.code === 'Escape' && !this.heldKeys.has(usage)) return;
+    // The auto-repeat of an Esc that closed a panel, or of the key that chose an entry of the list.
+    if (down && e.repeat && (e.code === 'Escape' || e.code === this.pageKey) && !this.heldKeys.has(usage)) return;
     if (down) this.heldKeys.add(usage);
     else if (!this.heldKeys.delete(usage)) return;
     this.sendKey(usage, down);

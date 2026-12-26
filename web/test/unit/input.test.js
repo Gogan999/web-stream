@@ -78,6 +78,34 @@ test('the auto-repeat of an Esc whose press was not the host\'s stays here', () 
   assert.equal(sent.length, 2, 'a held Esc pressed on the stream repeats');
 });
 
+test('the auto-repeat of the key that pressed a button of the page stays here', () => {
+  const sent = [];
+  let blocked = true;
+  const ic = new InputCapture({ session: { sendInput: (_, buf) => sent.push(buf) }, video: {}, stage: {}, blocked: () => blocked });
+  Object.defineProperty(ic, 'locked', { value: true });
+  const key = (code, repeat = false) => ({ code, key: code, repeat, preventDefault() {}, stopPropagation() {} });
+  for (const code of ['Enter', 'NumpadEnter', 'Space']) {
+    blocked = true;
+    ic.onKey(key(code), true);
+    // The press closed the panel.
+    blocked = false;
+    ic.onKey(key(code, true), true);
+    ic.onKey(key(code, true), true);
+    ic.onKey(key(code), false);
+    assert.equal(sent.length, 0, code);
+    ic.onKey(key(code), true);
+    ic.onKey(key(code, true), true);
+    ic.onKey(key(code), false);
+    assert.equal(sent.splice(0).length, 3, `${code} pressed on the stream repeats`);
+    // As before, one the host was made to let go of comes back with its repeats.
+    ic.onKey(key(code), true);
+    ic.heldKeys.clear();
+    ic.onKey(key(code, true), true);
+    ic.onKey(key(code), false);
+    assert.equal(sent.splice(0).length, 3, `${code} after letting go of everything`);
+  }
+});
+
 test('holds count each wait once, and one still going on up to now', () => {
   const h = new HoldCounter();
   h.note(false, 0);

@@ -1,9 +1,10 @@
-// A press on the stream while Settings or Files is open closes the panel and does nothing else: the
+// A press on the stream while Settings, Files or the menu button's list is open closes the panel and does nothing else: the
 // host gets no part of it.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { startDevServer } from '../lib/dev-server.js';
+import { fromMenu, openMenu } from '../lib/menu.js';
 
 const DESKTOP = { viewport: { width: 1280, height: 720 } };
 // Sideways, so the stream shows beside the panel.
@@ -11,9 +12,9 @@ const PHONE = { viewport: { width: 844, height: 390 }, isMobile: true, hasTouch:
 const MODES = [
   { name: 'desktop window', context: DESKTOP, panels: ['more', 'files'] },
   { name: 'desktop fullscreen', context: DESKTOP, fullscreen: true, panels: ['more'] },
-  { name: 'touch window', context: PHONE, panels: ['more', 'files'] },
-  { name: 'Android fullscreen', context: PHONE, fullscreen: true, panels: ['more'] },
-  { name: 'iPhone fill-window', context: PHONE, fullscreen: true, fake: true, panels: ['more'] },
+  { name: 'touch window', context: PHONE, panels: ['more', 'files', 'menu'] },
+  { name: 'Android fullscreen', context: PHONE, fullscreen: true, panels: ['more', 'menu'] },
+  { name: 'iPhone fill-window', context: PHONE, fullscreen: true, fake: true, panels: ['more', 'menu'] },
 ];
 
 for (const { name, context, fullscreen, fake, panels } of MODES) {
@@ -46,7 +47,7 @@ for (const { name, context, fullscreen, fake, panels } of MODES) {
       await client.waitForSelector('#files-toggle:not([hidden])');
     }
     if (fullscreen) {
-      await (touch ? client.tap('#touch-fullscreen') : client.click('#fullscreen'));
+      await (touch ? fromMenu(client, '#touch-fullscreen') : client.click('#fullscreen'));
       await client.waitForFunction(() => document.body.classList.contains('immersive'));
     }
 
@@ -83,9 +84,10 @@ for (const { name, context, fullscreen, fake, panels } of MODES) {
       'right-click': () => client.mouse.click(x, y, { button: 'right' }),
     };
     const open = async (panel) => {
-      if (panel === 'files') await (touch ? client.tap('#files-toggle') : client.click('#files-toggle'));
+      if (panel === 'menu') await openMenu(client);
+      else if (panel === 'files') await (touch ? client.tap('#files-toggle') : client.click('#files-toggle'));
       else if (!fullscreen) await (touch ? client.tap('#more-toggle') : client.click('#more-toggle'));
-      else if (touch) await client.tap('#touch-settings');
+      else if (touch) await fromMenu(client, '#touch-settings');
       else await client.keyboard.press('Control+Alt+Shift+KeyO');
       await client.waitForSelector(`#${panel}`, { state: 'visible', timeout: 3000 });
     };
@@ -131,7 +133,7 @@ for (const { name, context, fullscreen, fake, panels } of MODES) {
       }
     };
     for (const panel of panels) {
-      const drags = { text: () => middle(panel === 'more' ? '#set-display-h' : '#from-host h2') };
+      const drags = { text: () => middle({ more: '#set-display-h', files: '#from-host h2', menu: '#touch-settings' }[panel]) };
       if (!touch && panel === 'more') {
         drags.scrollbar = async () => {
           const bar = await client.evaluate(() => {

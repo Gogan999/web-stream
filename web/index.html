@@ -141,7 +141,7 @@
         <label title="Share copied text with the host, both ways, while connected. Off here, or off on the host (--no-clipboard), and nothing is shared."><input type="checkbox" id="clip-enabled" aria-describedby="clip-enabled-note"> Share clipboard</label>
         <p id="clip-enabled-note" class="note">Copy text on one device, paste it on the other.</p>
       </div>
-      <p class="hint note shortcuts">Shortcuts, Ctrl+Alt+Shift with: 1–9 display · S stats · L stats level · F fullscreen · O settings · M mouse mode · Q release mouse · E send Esc</p>
+      <p class="hint note shortcuts">Shortcuts, Ctrl+Alt+Shift with: 1–9 display · S stats · L stats level · F fullscreen · B menu · O settings · M mouse mode · Q release mouse · E send Esc</p>
     </section>
     <section id="set-stats" tabindex="-1" aria-labelledby="set-stats-h">
       <h2 id="set-stats-h">Stats</h2>
@@ -224,17 +224,6 @@
     <div class="head"><b id="gesture-title">Touch gestures</b><button id="gesture-ok" type="button">Got it</button></div>
     <dl id="gesture-rows" class="gestures"></dl>
   </div>
-  <div id="scrim"></div>
-  <button id="fs-settings" type="button" aria-expanded="false" aria-controls="more" title="Settings (Ctrl+Alt+Shift+O)" hidden>Settings</button>
-  <div id="touchbar">
-    <button id="touch-settings" type="button" aria-expanded="false" aria-controls="more" hidden>Settings</button>
-    <button id="zoom-pan" type="button" aria-pressed="false" title="On: two-finger drag moves around the zoomed view. Off: it scrolls on the host. Moving a pinch pans either way." hidden>Pan</button>
-    <button id="zoom-reset" type="button" title="Zoom back out to the whole screen" hidden>Fit</button>
-    <button id="kbd-toggle" type="button" aria-pressed="false" title="On-screen keyboard" hidden>Keyboard</button>
-    <button id="keys-toggle" type="button" aria-pressed="false" title="Esc, Tab, Ctrl, Alt, Win, arrows" hidden>Keys</button>
-    <button id="touch-paste" type="button" title="Paste this device's clipboard on the host" hidden>Paste</button>
-    <button id="touch-fullscreen" type="button">Fullscreen</button>
-  </div>
   <div id="keys" hidden>
     <button type="button" data-key="Escape">Esc</button>
     <button type="button" data-key="Tab">Tab</button>
@@ -256,6 +245,26 @@
     <span class="fkeys" role="group" aria-label="Function keys">
       <button type="button" data-key="F1">F1</button><button type="button" data-key="F2">F2</button><button type="button" data-key="F3">F3</button><button type="button" data-key="F4">F4</button><button type="button" data-key="F5">F5</button><button type="button" data-key="F6">F6</button><button type="button" data-key="F7">F7</button><button type="button" data-key="F8">F8</button><button type="button" data-key="F9">F9</button><button type="button" data-key="F10">F10</button><button type="button" data-key="F11">F11</button><button type="button" data-key="F12">F12</button>
     </span>
+  </div>
+  <div id="scrim"></div>
+  <button id="fs-settings" type="button" aria-expanded="false" aria-controls="more" title="Settings (Ctrl+Alt+Shift+O)" hidden>Settings</button>
+  <div id="safe-area"></div>
+  <button id="menu-button" type="button" aria-label="Menu" aria-expanded="false" aria-controls="menu"><svg viewBox="0 0 20 20" aria-hidden="true"><path class="lines" d="M3 5H17M3 10H17M3 15H17"></path><path class="cross" d="M4 4 16 16M16 4 4 16"></path></svg></button>
+  <div id="menu" class="panel" role="group" aria-label="Menu">
+    <div class="group">
+      <button id="zoom-reset" type="button" title="Zoom back out to the whole screen" hidden>Zoom out</button>
+      <button id="zoom-pan" type="button" aria-pressed="false" aria-label="Two fingers move the view" title="On: two-finger drag moves around the zoomed view. Off: it scrolls on the host. Moving a pinch pans either way." hidden>Move view</button>
+    </div>
+    <div class="group">
+      <button id="kbd-toggle" type="button" title="On-screen keyboard" hidden>Keyboard</button>
+      <button id="keys-toggle" type="button" aria-pressed="false" aria-label="Extra keys: Esc, Ctrl, arrows, F1 to F12" hidden>Extra keys</button>
+      <button id="touch-esc" type="button" title="Press Esc on the host" hidden>Esc</button>
+      <button id="touch-paste" type="button" title="Paste this device's clipboard on the host" hidden>Paste</button>
+    </div>
+    <div class="group">
+      <button id="touch-fullscreen" type="button">Fullscreen</button>
+      <button id="touch-settings" type="button">Settings</button>
+    </div>
   </div>
   <textarea id="kbd-input" tabindex="-1" aria-label="On-screen keyboard input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="enter"></textarea>
 </main>

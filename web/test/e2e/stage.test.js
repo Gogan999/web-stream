@@ -6,6 +6,7 @@ import { mkdir } from 'node:fs/promises';
 import net from 'node:net';
 import { chromium } from 'playwright';
 import { spawnDevServer } from '../lib/dev-server.js';
+import { closeWithMenu, openMenu } from '../lib/menu.js';
 
 const ARGS = ['--autoplay-policy=no-user-gesture-required', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'];
 const PHONE = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true };
@@ -117,8 +118,15 @@ for (const { name, context, fake, fullscreen } of MODES) {
     const see = (title, button, shot) => shows(client, `${name}: ${shot}`, title, button, `${file}-${shot}`);
     const sent = async () => (await host.evaluate(() => window.mockLog)).filter((e) => e.ev === 'input');
     const clearSent = () => host.evaluate(() => { window.mockLog.length = 0; });
-    const keysOffered = () => client.evaluate(() => ['kbd-toggle', 'keys-toggle'].map((id) => document.getElementById(id))
-      .map((el) => (el.checkVisibility() ? (el.disabled ? 'disabled' : 'on') : 'gone')));
+    // In the menu button's list; with a mouse there is no such button.
+    const keysOffered = async () => {
+      if (touch) await openMenu(client);
+      else assert.equal(await client.isVisible('#menu-button'), false);
+      const offered = await client.evaluate(() => ['kbd-toggle', 'keys-toggle'].map((id) => document.getElementById(id))
+        .map((el) => (el.checkVisibility() ? (el.disabled ? 'disabled' : 'on') : 'gone')));
+      if (touch) await closeWithMenu(client);
+      return offered;
+    };
 
     if (SHOTS) await client.screenshot({ path: `${SHOTS}/${file}-pair-form.png` });
     assert.match((await said(client)).at(-1), /isn't paired/);
@@ -127,6 +135,7 @@ for (const { name, context, fake, fullscreen } of MODES) {
     assert.match((await said(client)).at(-1), /^Connected to /);
 
     if (fake || fullscreen) {
+      if (touch) await openMenu(client);
       await press(touch ? '#touch-fullscreen' : '#fullscreen');
       await client.waitForFunction(() => document.body.classList.contains('immersive'));
     }
@@ -244,6 +253,7 @@ for (const { name, context } of [MODES[0], MODES[2]]) {
     const press = (selector) => (context.hasTouch ? client.tap(selector) : client.click(selector));
     await pair(host, client);
     await live(client);
+    if (context.hasTouch) await openMenu(client);
     await press(context.hasTouch ? '#touch-fullscreen' : '#fullscreen');
     await client.waitForFunction(() => document.body.classList.contains('immersive'));
     await client.evaluate(() => document.getElementById('connect').click());

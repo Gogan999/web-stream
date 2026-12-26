@@ -1,10 +1,11 @@
-// Settings and Files hold the keyboard and mouse while open, close on Esc and hand focus back; and
+// Settings, Files and the menu button's list hold the keyboard and mouse while open, close on Esc and hand focus back; and
 // the list of touch gestures, in Settings and on the first touch connection.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { chromium } from 'playwright';
 import { startDevServer } from '../lib/dev-server.js';
+import { closeWithMenu, fromMenu, openMenu } from '../lib/menu.js';
 
 const ARGS = ['--autoplay-policy=no-user-gesture-required', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'];
 const DESKTOP = { viewport: { width: 1280, height: 720 } };
@@ -51,6 +52,7 @@ const share = async (host, client) => {
   await client.waitForSelector('#files-toggle:not([hidden])', { state: 'attached' });
 };
 const enterFullscreen = async (client, press, button) => {
+  if (button === '#touch-fullscreen') await openMenu(client);
   await press(button);
   await client.waitForFunction(() => document.body.classList.contains('immersive'));
 };
@@ -66,7 +68,7 @@ async function panelKeys({ client, clear, sent }, panel, where) {
     assert.equal(await client.evaluate((id) => document.getElementById(id).contains(document.activeElement), panel), true, `${where}: Tab ${i + 1} is at ${await focused(client)}`);
     seen.add(await client.evaluate(() => document.activeElement.outerHTML));
   }
-  if (panel === 'more') assert.equal(seen.size, 3, `${where}: Tab does not move`);
+  if (panel !== 'files') assert.equal(seen.size, 3, `${where}: Tab does not move`);
   // Both ways round.
   const ends = await client.evaluate((id) => {
     const controls = [...document.getElementById(id).querySelectorAll('button, select, input')]
@@ -124,6 +126,35 @@ test('desktop: Settings and Files hold the keys, close on Esc and give focus bac
   await client.keyboard.press('Control+Alt+Shift+KeyO');
   await panelKeys(page, 'more', 'hotkey');
   assert.equal(await focused(client), 'stage');
+  await restOnStage();
+  await keyArrives(page);
+  // The menu button is for touch; its list opens with a shortcut, without what types.
+  assert.equal(await client.isVisible('#menu-button'), false);
+  await client.keyboard.press('Control+Alt+Shift+KeyB');
+  await client.waitForTimeout(200);
+  await page.clear();
+  assert.deepEqual(await client.$$eval('#menu button', (els) => els.filter((el) => el.checkVisibility()).map((el) => el.textContent)), ['Fullscreen', 'Settings']);
+  assert.equal(await focused(client), 'touch-fullscreen');
+  await client.keyboard.press('a');
+  await client.keyboard.press('Escape');
+  assert.equal(await isOpen(client, 'menu'), false);
+  assert.equal(await focused(client), 'stage');
+  await client.waitForTimeout(300);
+  assert.deepEqual(await page.sent(), []);
+  // Enter held on an entry: the pointer rests on the stream, so what follows would be the host's.
+  await restOnStage();
+  await client.keyboard.press('Control+Alt+Shift+KeyB');
+  await client.waitForTimeout(200);
+  await page.clear();
+  for (let i = 0; i < 4; i++) await client.keyboard.down('Enter');
+  await client.waitForFunction(() => document.body.classList.contains('immersive'));
+  await client.keyboard.down('Enter');
+  await client.keyboard.up('Enter');
+  await client.waitForTimeout(300);
+  assert.deepEqual((await page.sent()).filter((e) => e.type === 'key'), []);
+  await keyArrives(page);
+  await client.keyboard.press('Control+Alt+Shift+KeyF');
+  await client.waitForFunction(() => !document.body.classList.contains('immersive'));
   await restOnStage();
   await keyArrives(page);
 
@@ -250,22 +281,26 @@ for (const { name, context, fake, fullscreen } of TOUCH) {
     await share(host, client);
     await press('#gesture-ok');
     if (fullscreen) await enterFullscreen(client, press, '#touch-fullscreen');
-    const panels = [['more', fullscreen ? 'touch-settings' : 'more-toggle'], ...(fullscreen ? [] : [['files', 'files-toggle']])];
+    // Each panel, the button that closes it and, where that is not the one, how it opens.
+    const panels = [
+      ['menu', 'menu-button'],
+      ...(fullscreen ? [['more', 'menu-button', () => fromMenu(client, '#touch-settings')]] : [['more', 'more-toggle'], ['files', 'files-toggle']]),
+    ];
     const { width, height } = context.viewport;
-    for (const [panel, toggle] of panels) {
+    for (const [panel, toggle, open = () => press(`#${toggle}`)] of panels) {
       await client.touchscreen.tap(width / 2, height / 2);
-      await press('#kbd-toggle');
+      await fromMenu(client, '#kbd-toggle');
       assert.equal(await focused(client), 'kbd-input');
-      await press(`#${toggle}`);
+      await open();
       await panelKeys(page, panel, `${name} ${panel}`);
       assert.equal(await focused(client), toggle);
-      await press(`#${toggle}`);
+      await open();
       await press(`#${toggle}`);
       assert.equal(await isOpen(client, panel), false);
       assert.equal(await focused(client), toggle);
 
       // A tap on the stream beside the panel closes it and brings up no keyboard.
-      await press(`#${toggle}`);
+      await open();
       await client.touchscreen.tap(3, height - 40);
       await client.waitForSelector(`#${panel}`, { state: 'hidden' });
       assert.notEqual(await focused(client), 'kbd-input');
@@ -274,7 +309,7 @@ for (const { name, context, fake, fullscreen } of TOUCH) {
   });
 }
 
-// Keys and Paste type on the host. Where a panel leaves them in sight, a tap only closes it.
+// The extra keys type on the host. Where a panel leaves them in sight, a tap only closes it.
 const TYPING = [
   { name: 'phone sideways', context: LANDSCAPE },
   { name: 'tablet', context: touchScreen(768, 1024) },
@@ -282,54 +317,163 @@ const TYPING = [
   { name: 'iPhone fill-window', context: touchScreen(768, 1024), fake: true, fullscreen: true },
 ];
 for (const { name, context, fake, fullscreen } of TYPING) {
-  test(`${name}: with a panel open, a tap on a key or Paste only closes it`, { timeout: 120000 }, async (t) => {
+  test(`${name}: with a panel open, a tap on a key only closes it`, { timeout: 120000 }, async (t) => {
     const { host, client, errors, press, clear, sent } = await start(t, context, { fake });
-    await client.context().grantPermissions(['clipboard-read', 'clipboard-write']);
     await share(host, client);
     await press('#gesture-ok');
     if (fullscreen) await enterFullscreen(client, press, '#touch-fullscreen');
-    await press('#keys-toggle');
-    // The middle of each key, and of Paste, that no panel covers.
-    const exposed = () => client.evaluate(() => [...document.querySelectorAll('#keys button[data-key^="Arrow"], #keys button[data-key^="F"], #keys button[data-key="Escape"], #touch-paste')]
+    await fromMenu(client, '#keys-toggle');
+    // The middle of each key that no panel covers.
+    const exposed = () => client.evaluate(() => [...document.querySelectorAll('#keys button[data-key^="Arrow"], #keys button[data-key^="F"], #keys button[data-key="Escape"]')]
       .filter((el) => el.getClientRects().length)
       .map((el) => {
         const b = el.getBoundingClientRect();
         const x = b.left + b.width / 2;
         const y = b.top + b.height / 2;
         const top = document.elementFromPoint(x, y);
-        return { paste: el.id === 'touch-paste', x, y, covered: !!top.closest('#bar, .panel') };
+        return { x, y, covered: !!top.closest('#bar, .panel, #menu-button') };
       })
       .filter((p) => !p.covered));
-    const tried = { key: 0, paste: 0 };
-    for (const [panel, toggle] of [['more', fullscreen ? '#touch-settings' : '#more-toggle'], ...(fullscreen ? [] : [['files', '#files-toggle']])]) {
-      for (const kind of ['key', 'paste']) {
-        await client.evaluate(() => navigator.clipboard.writeText(`for ${Math.random()}`));
+    const tried = [];
+    const panels = [
+      ['menu', '#menu-button'],
+      ...(fullscreen ? [['more', '#menu-button', () => fromMenu(client, '#touch-settings')]] : [['more', '#more-toggle'], ['files', '#files-toggle']]),
+    ];
+    for (const [panel, toggle, open = () => press(toggle)] of panels) {
+      await open();
+      const [target] = await exposed();
+      if (!target) {
         await press(toggle);
-        const target = (await exposed()).find((p) => p.paste === (kind === 'paste'));
-        if (!target) {
-          await press(toggle);
-          continue;
-        }
-        const where = `${name} ${panel} ${kind}`;
-        await client.waitForTimeout(200);
-        await clear();
-        await client.touchscreen.tap(target.x, target.y);
-        await client.waitForSelector(`#${panel}`, { state: 'hidden', timeout: 3000 });
-        await client.waitForTimeout(600);
-        assert.deepEqual(await sent(), [], where);
-        // With the panel gone the same tap types.
-        await client.touchscreen.tap(target.x, target.y);
-        await host.waitForFunction(() => window.mockLog.some((e) => e.type === 'key' && !e.down), null, { timeout: 5000 })
-          .catch(() => assert.fail(`${where}: the next tap sent nothing`));
-        tried[kind]++;
+        continue;
       }
+      const where = `${name} ${panel}`;
+      await client.waitForTimeout(200);
+      await clear();
+      await client.touchscreen.tap(target.x, target.y);
+      await client.waitForSelector(`#${panel}`, { state: 'hidden', timeout: 3000 });
+      await client.waitForTimeout(600);
+      assert.deepEqual(await sent(), [], where);
+      // With the panel gone the same tap types.
+      await client.touchscreen.tap(target.x, target.y);
+      await host.waitForFunction(() => window.mockLog.some((e) => e.type === 'key' && !e.down), null, { timeout: 5000 })
+        .catch(() => assert.fail(`${where}: the next tap sent nothing`));
+      tried.push(panel);
     }
-    assert.ok(tried.key > 0, `${name}: no key was in sight`);
-    if (fullscreen) assert.ok(tried.paste > 0, `${name}: Paste was not in sight`);
-    t.diagnostic(`tried ${JSON.stringify(tried)}`);
+    assert.ok(tried.includes('menu') && tried.includes('more'), `${name}: a key was in sight only beside ${tried}`);
+    t.diagnostic(`tried ${tried}`);
     assert.deepEqual(errors, []);
   });
 }
+
+test('phone: every function is in the list, and only what it is for reaches the host', { timeout: 90000 }, async (t) => {
+  const { host, client, errors, press, clear } = await start(t, PHONE, { fake: true });
+  await client.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await press('#gesture-ok');
+  await client.waitForTimeout(300);
+  // Everything the host got, in every channel, after things have settled; but for the figures the
+  // page reports every second by itself.
+  const heard = async () => {
+    await client.waitForTimeout(400);
+    return (await host.evaluate(() => window.mockLog.splice(0))).filter((e) => e.type !== 'clientStats');
+  };
+  const onlyLetGo = async (what) => {
+    assert.deepEqual((await heard()).filter((e) => e.type !== 'release-all'), [], what);
+  };
+  const keys = async () => (await heard()).filter((e) => e.type === 'key').map((e) => [e.usage, e.down]);
+
+  await clear();
+  const inList = () => client.evaluate(() => document.getElementById('menu').contains(document.activeElement));
+  await openMenu(client);
+  assert.equal(await inList(), false, 'a tap moves no focus into the list');
+  await closeWithMenu(client);
+  await onlyLetGo('opened and closed');
+  // From a keyboard it opens on its first entry.
+  assert.equal(await focused(client), 'menu-button');
+  await client.keyboard.press('Enter');
+  assert.equal(await focused(client), 'kbd-toggle');
+  await client.keyboard.press('Escape');
+  assert.equal(await focused(client), 'menu-button');
+  await onlyLetGo('opened and closed with a keyboard');
+  // Held down, a key presses one thing, and its repeats go nowhere.
+  const hold = async (key) => {
+    for (let i = 0; i < 4; i++) await client.keyboard.down(key);
+    await client.keyboard.up(key);
+  };
+  await hold('Enter');
+  assert.equal(await isOpen(client, 'menu'), true);
+  assert.equal(await focused(client), 'kbd-toggle');
+  for (const key of ['Enter', 'Space']) {
+    if (!await isOpen(client, 'menu')) await client.keyboard.press('Control+Alt+Shift+KeyB');
+    await client.focus('#kbd-toggle');
+    await heard();
+    await hold(key);
+    assert.equal(await focused(client), 'kbd-input', key);
+    await onlyLetGo(`Keyboard chosen by holding ${key}`);
+    await client.keyboard.press('Enter');
+    assert.deepEqual(await keys(), [[0x28, true], [0x28, false]], `Enter typed after ${key}`);
+  }
+  await client.keyboard.press('Control+Alt+Shift+KeyB');
+  await client.focus('#touch-settings');
+  await hold('Enter');
+  assert.equal(await isOpen(client, 'more'), true);
+  assert.equal(await client.evaluate(() => document.activeElement.dataset.jump), 'set-display', 'the first control of Settings');
+  await client.keyboard.press('Escape');
+  await heard();
+  await openMenu(client);
+  await client.touchscreen.tap(30, 400);
+  await client.waitForSelector('#menu', { state: 'hidden' });
+  await onlyLetGo('closed on the picture');
+
+  // iOS opens the keyboard only for a focus given while the tap is being handled.
+  await client.evaluate(() => {
+    let inTap = false;
+    window.addEventListener('click', () => { inTap = true; }, { capture: true });
+    window.addEventListener('click', () => { inTap = false; });
+    document.getElementById('kbd-input').addEventListener('focus', () => { window.__openedInTap = inTap; });
+  });
+  await fromMenu(client, '#kbd-toggle');
+  assert.equal(await client.evaluate(() => window.__openedInTap), true);
+  assert.equal(await focused(client), 'kbd-input');
+  assert.equal(await isOpen(client, 'menu'), false);
+  await onlyLetGo('Keyboard');
+  await client.evaluate(() => document.activeElement.blur());
+  await fromMenu(client, '#keys-toggle');
+  assert.equal(await client.isVisible('#keys'), true);
+  assert.equal(await focused(client), 'menu-button');
+  await onlyLetGo('Extra keys on');
+  await fromMenu(client, '#keys-toggle');
+  assert.equal(await client.isVisible('#keys'), false);
+  await fromMenu(client, '#touch-settings');
+  assert.equal(await isOpen(client, 'more'), true);
+  assert.equal(await isOpen(client, 'menu'), false);
+  await press('#more-toggle');
+  await fromMenu(client, '#touch-fullscreen');
+  assert.equal(await client.isVisible('#bar'), false);
+  await openMenu(client);
+  assert.equal(await client.textContent('#touch-fullscreen'), 'Exit fullscreen');
+  await press('#touch-fullscreen');
+  assert.equal(await client.isVisible('#bar'), true);
+  await onlyLetGo('Extra keys off, Settings, Fullscreen');
+
+  await client.evaluate(() => document.activeElement.blur());
+  await fromMenu(client, '#touch-esc');
+  assert.equal(await focused(client), 'menu-button');
+  assert.deepEqual(await keys(), [[0x29, true], [0x29, false]]);
+  await client.evaluate(() => navigator.clipboard.writeText('from the phone'));
+  await client.evaluate(() => document.activeElement.blur());
+  await fromMenu(client, '#touch-paste');
+  assert.equal(await focused(client), 'menu-button');
+  assert.deepEqual(await keys(), [[0xe0, true], [0x19, true], [0x19, false], [0xe0, false]]);
+
+  // The shortcut opens it on its first entry and gives the focus to the stream.
+  await fromMenu(client, '#kbd-toggle');
+  await client.keyboard.press('Control+Alt+Shift+KeyB');
+  assert.equal(await focused(client), 'kbd-toggle');
+  await client.keyboard.press('Control+Alt+Shift+KeyB');
+  assert.equal(await isOpen(client, 'menu'), false);
+  assert.equal(await focused(client), 'stage');
+  assert.deepEqual(errors, []);
+});
 
 test('a first touch on a connected hybrid device brings up the card', { timeout: 90000 }, async (t) => {
   // A touch screen whose main pointer is a mouse.
@@ -359,6 +503,11 @@ async function cardIsClear(client, where, scrolls = false) {
     return { over, out, scrolls: el.scrollHeight > el.clientHeight + 1 };
   });
   assert.deepEqual(bad, { over: false, out: false, scrolls }, where);
+  const apart = await client.evaluate(() => {
+    const [c, b] = ['gesture-card', 'menu-button'].map((id) => document.getElementById(id).getBoundingClientRect());
+    return c.right <= b.left || c.bottom <= b.top;
+  });
+  assert.equal(apart, true, `${where}: the card and the menu button overlap`);
 }
 const shot = async (client, name) => {
   if (!SHOTS) return;
@@ -401,6 +550,7 @@ for (const { name, context, fake, fullscreen } of [...TOUCH, { name: 'tablet', c
     assert.deepEqual(await sent(), []);
 
     // Settings, then Controls.
+    if (fullscreen) await openMenu(client);
     await press(fullscreen ? '#touch-settings' : '#more-toggle');
     await press('#set-jump [data-jump="set-controls"]');
     const whole = () => client.evaluate(() => {

@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { startDevServer } from '../lib/dev-server.js';
+import { closeWithMenu, fromMenu, openMenu } from '../lib/menu.js';
 
 test('phone: touch input, on-screen keyboard and small-screen toolbar', { timeout: 60000 }, async (t) => {
   const base = await startDevServer(t);
@@ -30,7 +31,7 @@ test('phone: touch input, on-screen keyboard and small-screen toolbar', { timeou
   await client.waitForFunction(() => document.getElementById('video').videoWidth > 0, null, { timeout: 15000 });
 
   assert.equal(await client.isVisible('#priority'), false);
-  assert.equal(await client.isVisible('#touchbar'), true);
+  assert.equal(await client.isVisible('#menu-button'), true);
   await client.tap('#more-toggle');
   assert.equal(await client.isVisible('#priority'), true);
   assert.equal(await client.isVisible('#bitrate'), true);
@@ -105,14 +106,16 @@ test('phone: touch input, on-screen keyboard and small-screen toolbar', { timeou
   await touch('touchEnd', []);
   const zoomed = await client.locator('#video').boundingBox();
   assert.ok(zoomed.width > box.width * 1.8, `zoomed width ${zoomed.width}`);
+  await openMenu(client);
   assert.equal(await client.isVisible('#zoom-reset'), true);
+  await closeWithMenu(client);
   await client.waitForTimeout(200);
   assert.ok(!(await inputs()).some((e) => e.type === 'wheel' || e.type === 'mouse-button'));
   // The pointer zooms with the picture, staying in scale with what is around it.
   const zp = await client.locator('#cursor').boundingBox();
   const grew = zoomed.width / box.width;
   assert.ok(Math.abs(zp.width - pointer.width * grew) < 1, `pointer ${pointer.width} -> ${zp.width}, zoom ${grew}`);
-  // Zoomed in, a two-finger drag still scrolls; with Pan on it moves the view instead.
+  // Zoomed in, a two-finger drag still scrolls; with Move view on it moves the view instead.
   const drag = async () => {
     await touch('touchStart', [{ x: cx - 50, y: cy, id: 1 }, { x: cx + 50, y: cy, id: 2 }]);
     for (let i = 1; i <= 5; i++) await touch('touchMove', [{ x: cx - 50, y: cy + i * 10, id: 1 }, { x: cx + 50, y: cy + i * 10, id: 2 }]);
@@ -122,16 +125,21 @@ test('phone: touch input, on-screen keyboard and small-screen toolbar', { timeou
   await drag();
   await host.waitForFunction(() => window.mockLog.some((e) => e.type === 'wheel'));
   assert.equal((await client.locator('#video').boundingBox()).y, zoomed.y, 'scrolling left the view alone');
-  await client.tap('#zoom-pan');
+  await fromMenu(client, '#zoom-pan');
+  assert.equal(await client.isVisible('#menu'), true, 'Move view shows that it is on');
+  assert.equal(await client.getAttribute('#zoom-pan', 'aria-pressed'), 'true');
+  await closeWithMenu(client);
   await clearLog();
   await drag();
   await client.waitForTimeout(200);
-  assert.ok(!(await inputs()).some((e) => e.type === 'wheel'), 'Pan on: no scroll');
-  assert.ok((await client.locator('#video').boundingBox()).y > zoomed.y + 20, 'Pan on: the view moved');
-  await client.tap('#zoom-pan');
+  assert.ok(!(await inputs()).some((e) => e.type === 'wheel'), 'Move view on: no scroll');
+  assert.ok((await client.locator('#video').boundingBox()).y > zoomed.y + 20, 'Move view on: the view moved');
+  await fromMenu(client, '#zoom-pan');
   await client.tap('#zoom-reset');
   assert.equal((await client.locator('#video').boundingBox()).width, box.width);
+  await openMenu(client);
   assert.equal(await client.isVisible('#zoom-reset'), false);
+  await closeWithMenu(client);
 
   // Direct (absolute mode): a tap clicks where the finger is.
   await client.tap('#more-toggle');
@@ -158,7 +166,9 @@ test('phone: touch input, on-screen keyboard and small-screen toolbar', { timeou
   await touch('touchEnd', []);
   await client.waitForTimeout(200);
   assert.ok(!(await inputs()).some((e) => e.type === 'mouse-button'), 'no drag on the host');
+  await openMenu(client);
   assert.equal(await client.isVisible('#zoom-reset'), true);
+  await closeWithMenu(client);
   // Zoomed in, a tap still lands on the host pixel under the finger.
   const vb = await client.locator('#video').boundingBox();
   const vw = await client.evaluate(() => [document.getElementById('video').videoWidth, document.getElementById('video').videoHeight]);
@@ -170,17 +180,17 @@ test('phone: touch input, on-screen keyboard and small-screen toolbar', { timeou
   const zabs = (await inputs()).find((e) => e.type === 'mouse-abs');
   const want = { x: (cx + 30 - pic.left) / pic.w * 65535, y: (cy + 20 - pic.top) / pic.h * 65535 };
   assert.ok(Math.abs(zabs.x - want.x) < 300 && Math.abs(zabs.y - want.y) < 300, JSON.stringify({ zabs, want }));
-  await client.tap('#zoom-reset');
+  await fromMenu(client, '#zoom-reset');
 
+  await fromMenu(client, '#keys-toggle');
   await clearLog();
-  await client.tap('#kbd-toggle');
+  await fromMenu(client, '#kbd-toggle');
   assert.ok(await client.evaluate(() => document.activeElement.id === 'kbd-input'));
   await client.keyboard.insertText('Hi');
   await host.waitForFunction(() => window.mockLog.filter((e) => e.type === 'key').length >= 6);
   got = (await inputs()).filter((e) => e.type === 'key').map((e) => [e.usage, e.down]);
   assert.deepEqual(got, [[0xe1, true], [0x0b, true], [0x0b, false], [0xe1, false], [0x0c, true], [0x0c, false]]);
   await clearLog();
-  await client.tap('#keys-toggle');
   await client.tap('#keys [data-key="ControlLeft"]');
   await client.tap('#keys [data-key="Escape"]');
   await host.waitForFunction(() => window.mockLog.filter((e) => e.type === 'key').length >= 4);
@@ -203,8 +213,9 @@ test('phone: touch input, on-screen keyboard and small-screen toolbar', { timeou
   await clearLog();
   await client.keyboard.press('Backspace');
   await host.waitForFunction(() => window.mockLog.some((e) => e.type === 'key' && e.usage === 0x2a && !e.down));
-  await client.tap('#kbd-toggle');
-  assert.ok(await client.evaluate(() => document.activeElement.id !== 'kbd-input'));
+  await openMenu(client);
+  assert.ok(await client.evaluate(() => document.activeElement.id !== 'kbd-input'), 'the list closes the keyboard');
+  await closeWithMenu(client);
   await clearLog();
   await client.tap('#keys [data-key="ControlLeft"]');
   await client.touchscreen.tap(cx, cy);
@@ -213,10 +224,10 @@ test('phone: touch input, on-screen keyboard and small-screen toolbar', { timeou
   assert.deepEqual(got, [['key', 0xe0, true], ['btn', 0, true], ['btn', 0, false], ['key', 0xe0, false]]);
   assert.equal(await client.getAttribute('#keys [data-key="ControlLeft"]', 'aria-pressed'), 'false');
 
-  // Fullscreen from the overlay; Exit brings the toolbar back.
-  await client.tap('#touch-fullscreen');
+  // Fullscreen from the list; Exit fullscreen brings the toolbar back.
+  await fromMenu(client, '#touch-fullscreen');
   await client.waitForFunction(() => document.fullscreenElement?.id === 'stage' || document.body.classList.contains('fake-fs'));
-  await client.tap('#touch-fullscreen');
+  await fromMenu(client, '#touch-fullscreen');
   await client.waitForFunction(() => !document.fullscreenElement && !document.body.classList.contains('fake-fs'));
 
   assert.deepEqual(errors, []);

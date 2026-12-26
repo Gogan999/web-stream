@@ -1,18 +1,20 @@
-// Every control in the toolbar and its panels is at most three clicks from the closed state, in a
-// window and in fullscreen, and the settings panel fits small screens. Controls are taken from the DOM, so a new one is covered
+// Every control in the toolbar, its panels and the menu button's list is at most three clicks from
+// the closed state, in a window and in fullscreen, where choosing or confirming may be a fourth on a
+// touch screen; and the settings panel fits small screens. Controls are taken from the DOM, so a new one is covered
 // without being listed here.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { startDevServer } from '../lib/dev-server.js';
+import { closeWithMenu, fromMenu, openMenu } from '../lib/menu.js';
 
 const CONTROLS = 'button, select, input:not([type="hidden"]):not([type="file"]), textarea, summary, a[href], [role="button"]';
 // What opens each panel. A control anywhere else must be on screen without opening anything.
-const OPENERS = { more: '#more-toggle', files: '#files-toggle', keys: '#keys-toggle' };
+const OPENERS = { more: ['#more-toggle'], files: ['#files-toggle'], menu: ['#menu-button'], keys: ['#menu-button', '#keys-toggle'] };
 // Offered only in some states (a shared file, a finished auto-tune, ...): shown by the test.
-const STATE_DEPENDENT = ['pc-quick', 'clipboard', 'display-quick', 'sas', 'files-toggle', 'to-host', 'autotune-keep', 'diag-save', 'unpair', 'zoom-reset', 'zoom-pan', 'touch-paste', 'keys-sas', 'touch-settings'];
+const STATE_DEPENDENT = ['pc-quick', 'clipboard', 'display-quick', 'sas', 'files-toggle', 'to-host', 'autotune-keep', 'diag-save', 'unpair', 'zoom-reset', 'zoom-pan', 'touch-paste', 'keys-sas'];
 // Type on the host: not offered until connected.
-const NEEDS_SESSION = ['kbd-toggle', 'keys-toggle'];
+const NEEDS_SESSION = ['kbd-toggle', 'keys-toggle', 'touch-esc'];
 // Need a host: shown only when not connected. Connected, they must be on screen by themselves.
 const NEEDS_HOST = ['popout'];
 // Disabled when not connected, and why: enabled by the test then. Anything else that is disabled
@@ -29,7 +31,7 @@ const REPLACED_ON_PHONE = { fullscreen: 'touch-fullscreen', sas: 'keys-sas', 'mi
 
 const VIEWPORTS = [
   { name: 'desktop', roots: ['bar'], context: { viewport: { width: 1280, height: 720 } } },
-  { name: 'phone', roots: ['bar', 'touchbar', 'keys'], context: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } },
+  { name: 'phone', roots: ['bar', 'menu', 'keys'], context: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } },
 ];
 
 // A dev server, a mock host and a paired, connected client.
@@ -97,6 +99,7 @@ for (const { name, roots, context } of VIEWPORTS) {
       for (const id of ['more', 'files']) {
         if (document.body.classList.contains(`${id}-open`)) document.getElementById(`${id}-toggle`).click();
       }
+      if (document.body.classList.contains('menu-open')) document.getElementById('menu-button').click();
       if (!document.getElementById('keys').hidden) document.getElementById('keys-toggle').click();
       document.activeElement?.blur();
     });
@@ -111,7 +114,7 @@ for (const { name, roots, context } of VIEWPORTS) {
       at = `${connected ? 'connected' : 'not connected'}: before the first control`;
       await setConnected(connected).catch(named);
       const controls = await client.evaluate(([roots, selector]) => roots.flatMap((root) => [...document.getElementById(root).querySelectorAll(selector)]
-        .map((el, i) => ({ root, i, id: el.id, tag: el.tagName, panel: el.closest('#more, #files, #keys')?.id ?? null,
+        .map((el, i) => ({ root, i, id: el.id, tag: el.tagName, panel: el.closest('#more, #files, #menu, #keys')?.id ?? null,
           label: el.id || `${root} ${el.tagName} "${el.textContent.trim()}"` }))), [roots, CONTROLS]);
       assert.ok(controls.length > 30, `only ${controls.length} controls found`);
       const counts = {};
@@ -126,6 +129,7 @@ for (const { name, roots, context } of VIEWPORTS) {
         at = `${where}, closing panels`;
         await toClosedState().catch(named);
         if (!connected && (NEEDS_SESSION.includes(c.id) || c.panel === 'keys')) {
+          if (c.panel === 'menu') await openMenu(client);
           assert.equal(await client.isVisible(`#${c.root} ${c.id ? `#${c.id}` : 'button'} >> nth=0`), false, `${where} is offered`);
           continue;
         }
@@ -134,8 +138,10 @@ for (const { name, roots, context } of VIEWPORTS) {
         const target = client.locator(`#${c.root}`).locator(CONTROLS).nth(c.i);
         if (c.panel) {
           at = `${where}, opening ${c.panel}`;
-          await press(client.locator(OPENERS[c.panel])).catch(named);
-          await offerAll(connected);
+          for (const opener of OPENERS[c.panel]) {
+            await press(client.locator(opener)).catch(named);
+            await offerAll(connected);
+          }
         }
         assert.ok(await target.isVisible(), `${where} is folded away`);
         if (connected && c.id === 'popout') assert.equal(await client.inputValue('#display2'), 'off', 'Pop out is counted with the second monitor off');
@@ -174,7 +180,7 @@ async function leaveFullscreen(client) {
   await client.waitForFunction(() => !document.fullscreenElement && !document.body.classList.contains('immersive'));
 }
 async function enterFullscreen(client, touch) {
-  if (touch) await client.tap('#touch-fullscreen');
+  if (touch) await fromMenu(client, '#touch-fullscreen');
   else await client.click('#fullscreen');
   await client.waitForFunction(() => document.body.classList.contains('immersive'));
 }
@@ -216,6 +222,7 @@ for (const { name, context, fake } of FULLSCREEN) {
       assert.equal(await client.isVisible('#bar'), fake ? false : true, 'the toolbar is not the way in');
       clicks = 0;
       if (touch) {
+        await press(client.locator('#menu-button'));
         await press(client.locator('#touch-settings'));
       } else {
         await client.mouse.move(640, 300);
@@ -225,10 +232,12 @@ for (const { name, context, fake } of FULLSCREEN) {
       await enable();
       const target = client.locator(c.id ? `#${c.id}` : `[data-jump="${c.jump}"]`);
       assert.ok(await target.isVisible(), `${where} is folded away`);
+      assert.ok(clicks < 3, `${where} is reached with click ${clicks + 1}`);
       await press(target);
       if (c.tag === 'SELECT') clicks++;
       await client.evaluate(() => 0);
-      assert.ok(clicks <= 3, `${where} takes ${clicks} clicks`);
+      // The list is one level more than the desktop's button: choosing or confirming is a fourth.
+      assert.ok(clicks <= (touch ? 4 : 3), `${where} takes ${clicks} clicks`);
     }
     assert.deepEqual(errors, []);
   });

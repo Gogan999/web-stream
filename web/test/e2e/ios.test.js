@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { chromium, webkit, devices } from 'playwright';
+import { fromMenu } from '../lib/menu.js';
 
 const serverJs = fileURLToPath(new URL('../../dev/server.mjs', import.meta.url));
 const skip = process.env.E2E_WEBKIT !== '1' && 'set E2E_WEBKIT=1 to run in WebKit';
@@ -96,9 +97,9 @@ test('iPhone (WebKit): saved PCs, streaming, swapping and offline start', { skip
   await client.selectOption('#pc-quick', saved[0].id);
   await streaming(client);
 
-  // The touch overlay and the on-screen keyboard row work in WebKit.
-  assert.equal(await client.isVisible('#touchbar'), true);
-  await client.tap('#keys-toggle');
+  // The menu button and the on-screen keyboard row work in WebKit.
+  assert.equal(await client.isVisible('#menu-button'), true);
+  await fromMenu(client, '#keys-toggle');
   assert.equal(await client.isVisible('#keys'), true);
 
   // Offline start: the page's own PC goes away, the app opens from cache and reconnects to the other.

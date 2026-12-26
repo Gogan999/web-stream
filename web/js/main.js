@@ -21,6 +21,7 @@ import { ClientReporter } from './telemetry.js';
 import { detectDecoders } from './decoders.js';
 import { stageView, phaseOf, UNSURE } from './connection.js';
 import { GESTURES } from './touch.js';
+import { BUTTON_PX, ENTRIES, buttonPlace, buttonRoom, entryLook, listPlace, listSize } from './menu.js';
 
 const $ = (id) => document.getElementById(id);
 // First thing: the pairing link's secret leaves the address bar (and history) before anything else
@@ -49,7 +50,8 @@ const ui = {
   addPc: $('add-pc'), addAddress: $('add-address'), addDeviceName: $('add-device-name'), addStart: $('add-start'),
   addCode: $('add-code'), addConfirm: $('add-confirm'), addCancel: $('add-cancel'), addMsg: $('add-msg'),
   gestureList: $('gesture-list'), gestureHead: $('gesture-head'), gestureCard: $('gesture-card'), gestureTitle: $('gesture-title'), gestureRows: $('gesture-rows'), gestureOk: $('gesture-ok'),
-  scrim: $('scrim'), touchSettings: $('touch-settings'), fsSettings: $('fs-settings'), bar: $('bar'), touchbar: $('touchbar'),
+  scrim: $('scrim'), touchSettings: $('touch-settings'), fsSettings: $('fs-settings'), bar: $('bar'), touchEsc: $('touch-esc'),
+  menuButton: $('menu-button'), menu: $('menu'), safeArea: $('safe-area'),
   addTrust: $('add-trust'), addTrustHost: $('add-trust-host'), addTrustCa: $('add-trust-ca'), addTrustOpen: $('add-trust-open'),
 };
 
@@ -65,13 +67,13 @@ if (diag) {
 
 const zoom = new ZoomView({
   el: ui.view, stage: ui.stage,
-  onChange: (on) => { ui.zoomReset.hidden = ui.zoomPan.hidden = !on; },
+  onChange: () => showEntries(),
 });
 const pageZoomed = () => document.body.classList.contains('page-zoomed');
 // Safari pinch-zooms the page whatever touch-action says: not from the stream or its controls.
 for (const ev of ['gesturestart', 'gesturechange', 'gestureend']) {
   document.addEventListener(ev, (e) => {
-    if (!pageZoomed() && e.target.closest?.('#view, #touchbar, #keys, #gesture-card, #scrim')) e.preventDefault();
+    if (!pageZoomed() && e.target.closest?.('#view, #menu-button, #menu, #keys, #gesture-card, #scrim')) e.preventDefault();
   }, { passive: false });
 }
 ui.zoomReset.addEventListener('click', () => zoom.reset());
@@ -199,15 +201,21 @@ function showStage() {
   showTouchKeys();
   showGestureCard();
 }
-// Keyboard and Keys type on the host, so they are offered only while there is one.
-function showTouchKeys() {
-  const connected = connection.phase === 'connected';
-  const retrying = connection.phase === 'interrupted' || connection.phase === 'reconnecting';
-  for (const button of [ui.kbdToggle, ui.keysToggle]) {
-    button.hidden = !connected && !retrying;
-    button.disabled = retrying;
+const retrying = () => connection.phase === 'interrupted' || connection.phase === 'reconnecting';
+const hostThere = () => connection.phase === 'connected' || retrying();
+// The list's entries for the state the page is in (menu.js).
+function showEntries() {
+  const open = openPanel() === ui.menu;
+  const state = { live: hostThere(), retrying: retrying(), touch: isTouch(), zoomed: zoom.zoomed, clipboard: clip.usable };
+  for (const entry of ENTRIES) {
+    const button = $(entry.id);
+    Object.assign(button, entryLook(entry, state, { open, hidden: button.hidden }));
   }
-  if (connected || retrying) return;
+}
+// The keyboard and the extra keys type on the host, so they go when there is none.
+function showTouchKeys() {
+  showEntries();
+  if (hostThere()) return;
   ui.kbdInput.blur();
   if (ui.keys.hidden) return;
   ui.keys.hidden = true;
@@ -1024,17 +1032,15 @@ function setFakeFullscreen(on) {
 function showFullscreenState() {
   const on = !!fullscreenElement() || document.body.classList.contains('fake-fs');
   if (document.body.classList.contains('immersive') !== on) {
-    setSettingsOpen(false);
-    setFilesOpen(false);
+    closePanels();
     document.body.classList.toggle('immersive', on);
     // Only the stage's descendants show in fullscreen.
     (on ? ui.stage : ui.bar).append(ui.more);
     (on ? ui.stage : document.body).append(ui.announce);
-    ui.touchSettings.hidden = !on;
     ui.fsSettings.hidden = true;
   }
   ui.fullscreen.textContent = on ? 'Exit fullscreen' : 'Fullscreen';
-  ui.touchFullscreen.textContent = on ? 'Exit' : 'Fullscreen';
+  ui.touchFullscreen.textContent = on ? 'Exit fullscreen' : 'Fullscreen';
 }
 
 for (const ev of ['fullscreenchange', 'webkitfullscreenchange']) {
@@ -1149,6 +1155,22 @@ document.addEventListener('pointerlockchange', () => {
   setStatus('Esc frees the mouse in a window. Use Fullscreen to send Esc, or Ctrl+Alt+Shift+E', ui.status.dataset.state);
 });
 
+// Opens or closes a panel from the keyboard, and says which.
+function hotkeyPanel(panel, setOpen) {
+  const open = openPanel() !== panel;
+  // The panel needs the pointer, held by this window or the second monitor's.
+  const held = open && [document, popout?.window.document].find((d) => d?.pointerLockElement);
+  if (held) {
+    if (held === document) releasingMouse = true;
+    held.exitPointerLock();
+  }
+  // Pressed in the second monitor's window: the panel is in this one.
+  if (open && popout && (held !== document)) window.focus();
+  setOpen(open);
+  if (open) controlsOf(panel)[0]?.focus();
+  return open;
+}
+
 // Ctrl+Alt+Shift+<key>.
 function onHotkey(code) {
   const digit = /^Digit([1-9])$/.exec(code);
@@ -1166,20 +1188,10 @@ function onHotkey(code) {
       return true;
     }
     case 'KeyF': toggleFullscreen(); return true;
-    case 'KeyO': {
-      const open = !document.body.classList.contains('more-open');
-      // The panel needs the pointer, held by this window or the second monitor's.
-      const held = open && [document, popout?.window.document].find((d) => d?.pointerLockElement);
-      if (held) {
-        if (held === document) releasingMouse = true;
-        held.exitPointerLock();
-      }
-      // Pressed in the second monitor's window: the panel is in this one.
-      if (open && popout && (held !== document)) window.focus();
-      setSettingsOpen(open);
-      if (open) jumpRow.querySelector('button').focus();
+    case 'KeyO': hotkeyPanel(ui.more, setSettingsOpen); return true;
+    case 'KeyB':
+      if (!hotkeyPanel(ui.menu, setMenuOpen)) focusBack(panelOpener);
       return true;
-    }
     case 'KeyM': setMouseMode(ui.mouseMode.value === 'relative' ? 'absolute' : 'relative'); return true;
     case 'KeyQ': releasingMouse = !!document.pointerLockElement; document.exitPointerLock(); return true;
     case 'KeyE': input?.tapKey(hidUsage('Escape')); return true;
@@ -1225,11 +1237,14 @@ ui.updateHost.addEventListener('click', () => {
   session.sendControl({ type: 'updateHost' });
 });
 
-// Settings and Files dropdowns: a toggle opens one; a click or tap anywhere else, or Esc, closes
-// it. While one is open the keyboard and mouse belong to it.
-const settingsOpeners = [ui.moreToggle, ui.touchSettings, ui.fsSettings];
+// Settings, Files and the menu button's list: a toggle opens one; a click or tap anywhere else, or
+// Esc, closes it. While one is open the keyboard and mouse belong to it.
+const settingsOpeners = [ui.moreToggle, ui.fsSettings];
 const openPanel = () => (document.body.classList.contains('more-open') ? ui.more
-  : document.body.classList.contains('files-open') ? ui.files : null);
+  : document.body.classList.contains('files-open') ? ui.files
+    : document.body.classList.contains('menu-open') ? ui.menu : null);
+const controlsOf = (panel) => [...panel.querySelectorAll('button, select, input')]
+  .filter((el) => !el.disabled && el.getClientRects().length);
 // The button that opened the panel; null when a hotkey or a dropped file did.
 let panelOpener = null;
 function claimInput(opener) {
@@ -1239,21 +1254,48 @@ function claimInput(opener) {
 }
 function setSettingsOpen(open, opener = null) {
   if (open) {
+    setMenuOpen(false);
     setFilesOpen(false);
     claimInput(opener);
   }
   document.body.classList.toggle('more-open', open);
   for (const el of settingsOpeners) el.setAttribute('aria-expanded', String(open));
+  // In fullscreen on a touch screen nothing else closes it.
+  ui.menuButton.setAttribute('aria-label', open ? 'Close settings' : 'Menu');
 }
 function setFilesOpen(open, opener = null) {
   // Fullscreen shows only the stage, and the Files panel is not in it.
   open &&= !document.body.classList.contains('immersive');
   if (open) {
+    setMenuOpen(false);
     setSettingsOpen(false);
     claimInput(opener);
   }
   document.body.classList.toggle('files-open', open);
   ui.filesToggle.setAttribute('aria-expanded', String(open));
+}
+function setMenuOpen(open, opener = null) {
+  // Every press on the page asks for it to be closed.
+  if (!open && openPanel() !== ui.menu) return;
+  if (open) {
+    setSettingsOpen(false);
+    setFilesOpen(false);
+    claimInput(opener);
+  }
+  document.body.classList.toggle('menu-open', open);
+  ui.menuButton.setAttribute('aria-expanded', String(open));
+  if (open) {
+    ui.menu.scrollTop = 0;
+    placeMenu();
+  } else {
+    // What changed while it was open.
+    showEntries();
+  }
+}
+function closePanels() {
+  setSettingsOpen(false);
+  setFilesOpen(false);
+  setMenuOpen(false);
 }
 // After Esc or a panel's own button. A scrim tap moves no focus.
 function focusBack(opener) {
@@ -1270,9 +1312,7 @@ jumpRow.addEventListener('click', (e) => {
   section.focus({ preventScroll: true });
 });
 // The panels' height limit is what the toolbar leaves of the window.
-for (const [el, name] of [[ui.bar, '--bar-height'], [ui.touchbar, '--touchbar-height']]) {
-  new ResizeObserver(() => document.documentElement.style.setProperty(name, `${el.offsetHeight}px`)).observe(el);
-}
+new ResizeObserver(() => document.documentElement.style.setProperty('--bar-height', `${ui.bar.offsetHeight}px`)).observe(ui.bar);
 // Keeps a control focused by Shift+Tab out from under the sticky row, which may wrap.
 new ResizeObserver(() => ui.more.style.setProperty('--jump-height', `${jumpRow.offsetHeight}px`)).observe(jumpRow);
 for (const el of settingsOpeners) {
@@ -1282,6 +1322,92 @@ for (const el of settingsOpeners) {
     if (!open) focusBack(el);
   });
 }
+
+// The menu button and its list, placed again whenever the stage, the safe area or the list itself
+// changes size (menu.js).
+function placeMenu() {
+  const { clientWidth: width, clientHeight: height } = ui.stage;
+  // Under a pairing form there is no stage.
+  if (!width || !height) return;
+  const area = ui.safeArea;
+  const safe = {
+    top: area.offsetTop, left: area.offsetLeft,
+    right: width - area.offsetLeft - area.clientWidth, bottom: height - area.offsetTop - area.clientHeight,
+  };
+  const upright = matchMedia('(orientation: portrait)').matches;
+  const place = buttonPlace({
+    width, height, safe, upright, windowHeight: window.innerHeight, windowTop: ui.stage.getBoundingClientRect().top,
+  });
+  ui.menuButton.style.left = `${place.x - BUTTON_PX / 2}px`;
+  ui.menuButton.style.top = `${place.y - BUTTON_PX / 2}px`;
+  const room = buttonRoom({ button: place, width, height, upright });
+  ui.stage.style.setProperty('--button-right', `${room.right}px`);
+  ui.stage.style.setProperty('--button-bottom', `${room.bottom}px`);
+  if (openPanel() !== ui.menu) return;
+  const { menu } = ui;
+  const button = isTouch() ? place : null;
+  const size = listSize({ button, width, safe, upright });
+  menu.style.width = `${size.width}px`;
+  menu.style.setProperty('--columns', size.columns);
+  // Its whole height, also while it scrolls: the content and the borders.
+  const listHeight = menu.scrollHeight + menu.offsetHeight - menu.clientHeight;
+  const list = listPlace({ button, width, height, safe, upright, listWidth: size.width, listHeight });
+  menu.style.left = `${list.left}px`;
+  menu.style.top = `${list.top}px`;
+  menu.style.maxHeight = `${list.maxHeight}px`;
+}
+const menuSizes = new ResizeObserver(placeMenu);
+for (const el of [ui.stage, ui.safeArea, ui.menu]) menuSizes.observe(el);
+// The window's height, which counts too, can be known later than the stage's.
+window.addEventListener('resize', placeMenu);
+// The finger or mouse behind the next click on the button or an entry; null for a keyboard or a
+// screen reader. The click does not say: Chromium counts none for a tap whose pointerdown was
+// prevented, as it does for a keyboard's.
+let menuPointer = null;
+let menuPointerTimer = 0;
+// The click comes at once after the release, or not at all: the finger slid off, or was a second one.
+const CLICK_WAIT_MS = 500;
+for (const el of [ui.menuButton, ui.menu]) {
+  el.addEventListener('pointerdown', (e) => {
+    clearTimeout(menuPointerTimer);
+    menuPointer = e.pointerId;
+  });
+  el.addEventListener('keydown', () => { menuPointer = null; });
+}
+document.addEventListener('pointerup', (e) => {
+  if (e.pointerId !== menuPointer) return;
+  clearTimeout(menuPointerTimer);
+  menuPointerTimer = setTimeout(() => { menuPointer = null; }, CLICK_WAIT_MS);
+});
+document.addEventListener('pointercancel', (e) => { if (e.pointerId === menuPointer) menuPointer = null; });
+// A key held down presses once: its repeats would go on to what the press opened.
+for (const el of [ui.menuButton, ui.menu, ui.more]) {
+  el.addEventListener('keydown', (e) => { if (e.repeat && e.key === 'Enter') e.preventDefault(); });
+}
+ui.menuButton.addEventListener('click', () => {
+  if (openPanel()) {
+    closePanels();
+    focusBack(ui.menuButton);
+    return;
+  }
+  setMenuOpen(true, ui.menuButton);
+  // From a keyboard or a screen reader, on to the first entry.
+  if (menuPointer === null) controlsOf(ui.menu)[0]?.focus();
+});
+// A choice closes the list before the entry's own handler runs, still inside the tap: iOS opens the
+// keyboard and reads the clipboard only there.
+ui.menu.addEventListener('click', (e) => {
+  const entry = ENTRIES.find((x) => x.id === e.target.closest('button')?.id);
+  if (!entry || entry.stays) return;
+  setMenuOpen(false);
+  focusBack(panelOpener);
+}, { capture: true });
+// Whatever opened the list gets the focus back from Settings too.
+ui.touchSettings.addEventListener('click', () => {
+  setSettingsOpen(true, panelOpener);
+  if (menuPointer === null) controlsOf(ui.more)[0]?.focus();
+});
+ui.touchEsc.addEventListener('click', () => input?.tapKey(hidUsage('Escape')));
 
 // Desktop fullscreen has no toolbar: a Settings button shows while the mouse is near the top edge.
 const FS_EDGE_PX = 60;
@@ -1307,49 +1433,43 @@ ui.filesToggle.addEventListener('click', () => {
   setFilesOpen(open, ui.filesToggle);
   if (!open) focusBack(ui.filesToggle);
 });
-// The scrim and the bare touchbar, where a Paste that is off for an open panel lets a tap land.
-const covers = [ui.scrim, ui.touchbar];
-// Pointers that went down on one of them. A mouse drag that starts in a panel also comes up there.
+// Pointers that went down on the scrim. A mouse drag that starts in a panel also comes up there.
 const scrimPresses = new Set();
 document.addEventListener('pointerdown', (e) => {
-  // They close on release: gone any sooner, the rest of the press would land on what was under them.
-  if (covers.includes(e.target)) {
+  // It closes on release: gone any sooner, the rest of the press would land on what was under it.
+  if (e.target === ui.scrim) {
     scrimPresses.add(e.pointerId);
     return;
   }
   // A mouse released off the scrim left its entry behind.
   scrimPresses.delete(e.pointerId);
-  if (!ui.more.contains(e.target) && !settingsOpeners.some((el) => el.contains(e.target))) setSettingsOpen(false);
-  if (!ui.files.contains(e.target) && !ui.filesToggle.contains(e.target)) setFilesOpen(false);
+  const within = (...els) => els.some((el) => el.contains(e.target));
+  // The menu button closes on its click whatever is open.
+  if (!within(ui.more, ui.menuButton, ...settingsOpeners)) setSettingsOpen(false);
+  if (!within(ui.files, ui.filesToggle)) setFilesOpen(false);
+  if (!within(ui.menu, ui.menuButton)) setMenuOpen(false);
 }, { capture: true });
-for (const el of covers) {
-  for (const ev of ['pointerup', 'pointercancel']) {
-    el.addEventListener(ev, (e) => {
-      if (!scrimPresses.delete(e.pointerId)) return;
-      // On a zoomed page a cancel is the browser starting to pan or pinch.
-      if (e.type === 'pointercancel' && pageZoomed()) return;
-      setTimeout(() => {
-        setSettingsOpen(false);
-        setFilesOpen(false);
-      });
-    });
-  }
-  // No click or mouse events made up after a touch: they would land on what was underneath.
-  el.addEventListener('touchend', (e) => { if (e.target === el) e.preventDefault(); });
+for (const ev of ['pointerup', 'pointercancel']) {
+  ui.scrim.addEventListener(ev, (e) => {
+    if (!scrimPresses.delete(e.pointerId)) return;
+    // On a zoomed page a cancel is the browser starting to pan or pinch.
+    if (e.type === 'pointercancel' && pageZoomed()) return;
+    setTimeout(closePanels);
+  });
 }
+// No click or mouse events made up after a touch: they would land on what was underneath.
+ui.scrim.addEventListener('touchend', (e) => e.preventDefault());
 ui.scrim.addEventListener('contextmenu', (e) => e.preventDefault());
 document.addEventListener('keydown', (e) => {
   const panel = openPanel();
   if (!panel) return;
   if (e.key === 'Escape') {
     e.preventDefault();
-    setSettingsOpen(false);
-    setFilesOpen(false);
+    closePanels();
     focusBack(panelOpener);
   } else if (e.key === 'Tab') {
     // Round from one end of the panel to the other, and into it from wherever focus was left.
-    const controls = [...panel.querySelectorAll('button, select, input')]
-      .filter((el) => !el.disabled && el.getClientRects().length);
+    const controls = controlsOf(panel);
     const [end, next] = e.shiftKey ? [controls[0], controls.at(-1)] : [controls.at(-1), controls[0]];
     if (document.activeElement !== end && panel.contains(document.activeElement)) return;
     e.preventDefault();
@@ -1376,7 +1496,7 @@ const clip = new ClipboardSync({
   notify: (text) => setStatus(text, ui.status.dataset.state),
   onChange: () => {
     ui.clipboard.hidden = !clip.usable;
-    ui.touchPaste.hidden = !clip.usable;
+    showEntries();
     ui.clipboard.dataset.pending = String(clip.pending != null);
     ui.clipboard.textContent = clip.pending != null ? 'Copy from PC' : 'Clipboard';
     ui.clipEnabled.checked = clip.enabled;
@@ -1518,7 +1638,7 @@ ui.fileList.addEventListener('click', (e) => {
   else files.save(id);
 });
 
-// Touch screens: overlay buttons and on-screen keyboard.
+// Touch screens: the menu button's entries and the on-screen keyboard.
 const softKeys = new SoftKeyboard({
   textarea: ui.kbdInput,
   keys: ui.keys,
@@ -1536,6 +1656,7 @@ function showPageZoom() {
 }
 const markTouch = () => {
   document.body.classList.add('touch');
+  showEntries();
   showMouseLabel();
   showPageZoom();
   showGestureCard();
@@ -1544,19 +1665,11 @@ if (matchMedia('(pointer: coarse)').matches) markTouch();
 showPageZoom();
 document.addEventListener('pointerdown', (e) => { if (e.pointerType === 'touch') markTouch(); }, { capture: true });
 
-for (const el of [ui.touchbar, ui.keys, ui.gestureCard]) {
+for (const el of [ui.menuButton, ui.menu, ui.keys, ui.gestureCard]) {
   for (const ev of ['pointerdown', 'mousedown']) el.addEventListener(ev, (e) => e.preventDefault());
 }
 // Opens the keyboard on click, inside the tap's user activation.
-let kbdWasOpen = false;
-ui.kbdToggle.addEventListener('pointerdown', () => { kbdWasOpen = softKeys.open; });
-ui.kbdToggle.addEventListener('click', () => {
-  if (kbdWasOpen || softKeys.open) ui.kbdInput.blur();
-  else softKeys.show();
-  kbdWasOpen = false;
-});
-ui.kbdInput.addEventListener('focus', () => ui.kbdToggle.setAttribute('aria-pressed', 'true'));
-ui.kbdInput.addEventListener('blur', () => ui.kbdToggle.setAttribute('aria-pressed', 'false'));
+ui.kbdToggle.addEventListener('click', () => softKeys.show());
 ui.keysToggle.addEventListener('click', () => {
   ui.keys.hidden = !ui.keys.hidden;
   ui.keysToggle.setAttribute('aria-pressed', String(!ui.keys.hidden));
@@ -1792,14 +1905,9 @@ ui.pcQuick.addEventListener('change', () => {
 // Pairing this page's own host: the host sets an HttpOnly cookie once the code is confirmed.
 let pairingId = null;
 
-// A pairing form takes the keys, so no panel may stay open under it.
-function closePanels() {
-  setSettingsOpen(false);
-  setFilesOpen(false);
-}
-
 function setPairForm(on) {
   if (on) {
+    // The form takes the keys, so no panel may stay open under it.
     closePanels();
     hideAddPc();
   }

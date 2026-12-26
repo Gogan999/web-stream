@@ -27,9 +27,9 @@
   <select id="display-quick" aria-label="Display" title="Switch the host display (Ctrl+Alt+Shift+1-9)" hidden></select>
   <button id="mouse-toggle" type="button" title="Mouse mode (Ctrl+Alt+Shift+M)"><span class="lead">Mouse: </span><span id="mouse-label">Game</span></button>
   <button id="mic-toggle" type="button" aria-pressed="false" title="Send this browser's microphone to the host">Mic</button>
+  <button id="files-toggle" type="button" aria-expanded="false" aria-controls="files" aria-haspopup="true" hidden>Files</button>
   <button id="sas" type="button" hidden title="Sends Ctrl+Alt+Del to the host, for its sign-in and lock screen. Needs the host to run as the web-stream service.">Ctrl+Alt+Del</button>
   <button id="fullscreen" type="button">Fullscreen</button>
-  <button id="files-toggle" type="button" aria-expanded="false" aria-controls="files" aria-haspopup="true" hidden>Files</button>
   <button id="more-toggle" type="button" aria-label="Settings" aria-expanded="false" aria-controls="more" aria-haspopup="true"><span class="word">Settings ▾</span><span class="icon" aria-hidden="true">⚙&#xFE0E;</span></button>
 </header>
 <form id="pair" hidden>
@@ -108,6 +108,7 @@
   <div id="menu-help" hidden>Menu: keyboard, keys, settings. Drag it anywhere.</div>
   <button id="menu-button" type="button" aria-label="Menu" aria-expanded="false" aria-controls="menu"><svg viewBox="0 0 20 20" aria-hidden="true"><path class="lines" d="M3 5H17M3 10H17M3 15H17"></path><path class="cross" d="M4 4 16 16M16 4 4 16"></path></svg></button>
   <div id="menu" class="panel" role="group" aria-label="Menu">
+    <div id="menu-head" class="head" hidden><b id="menu-pc" class="title"></b></div>
     <div class="group">
       <button id="zoom-reset" type="button" title="Zoom back out to the whole screen" hidden>Zoom out</button>
       <button id="zoom-pan" type="button" aria-pressed="false" aria-label="Two fingers move the view" title="On: two-finger drag moves around the zoomed view. Off: it scrolls on the host. Moving a pinch pans either way." hidden>Move view</button>
@@ -118,6 +119,7 @@
       <button id="touch-esc" type="button" title="Press Esc on the host" hidden>Esc</button>
       <button id="touch-paste" type="button" title="Paste this device's clipboard on the host" hidden>Paste</button>
     </div>
+    <div class="group"></div>
     <div class="group">
       <button id="touch-fullscreen" type="button">Fullscreen</button>
       <button id="touch-settings" type="button">Settings</button>

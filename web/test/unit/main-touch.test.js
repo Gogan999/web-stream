@@ -15,7 +15,8 @@ const codes = ['ControlLeft', 'Tab', 'KeyV', 'KeyH', 'KeyI'];
 const keys = () => page.takeInput().filter((m) => m.type === 'key')
   .map((m) => (m.down ? '+' : '-') + codes.find((c) => hidUsage(c) === m.usage));
 // The list's entries on offer, and whether they can be pressed.
-const entries = () => page.$('menu').querySelectorAll('button').filter((b) => !b.hidden).map((b) => (b.disabled ? `(${b.textContent})` : b.textContent));
+const entries = () => page.$('menu').querySelectorAll('button, select').filter((b) => !b.hidden)
+  .map((b) => [b, b.tagName === 'SELECT' ? b.getAttribute('aria-label') : b.textContent]).map(([b, name]) => (b.disabled ? `(${name})` : name));
 // Picks an entry of the menu button's list, as a tap does.
 async function pick(id) {
   await page.click('menu-button');
@@ -49,8 +50,9 @@ test('the gestures are explained with the first picture, once per device', async
   assert.equal(page.storage.get('ws-gestures-seen'), '1');
   await page.click('gesture-ok');
   assert.equal(page.$('gesture-card').hidden, true);
-  await page.click('connect');
-  await page.click('connect');
+  await pick('connect');
+  assert.equal(page.has('menu-open'), false);
+  await page.click('connect-big');
   await page.goLive();
   assert.equal(page.$('gesture-card').hidden, true);
 });
@@ -78,16 +80,17 @@ test('the on-screen keyboard types on the host', async () => {
 });
 
 test('the list offers what the page can do now, and does not change while it is open', async () => {
-  const usual = ['Keyboard', 'Extra keys', 'Esc', 'Fullscreen', 'Settings'];
+  const usual = ['Disconnect', 'Keyboard', 'Extra keys', 'Esc', 'Display', 'Touch: Trackpad', 'Mic', 'Fullscreen', 'Settings'];
+  const sharing = (paste, send) => usual.toSpliced(4, 0, paste, send);
   assert.deepEqual(entries(), usual);
   await page.click('menu-button');
   await page.host({ type: 'capabilities', clipboard: true });
   assert.deepEqual(entries(), usual, 'Paste waits');
   await page.click('menu-button');
-  assert.deepEqual(entries(), ['Keyboard', 'Extra keys', 'Esc', 'Paste', 'Fullscreen', 'Settings']);
+  assert.deepEqual(entries(), sharing('Paste', 'Send clipboard'));
   await page.click('menu-button');
   await page.host({ type: 'capabilities', clipboard: false });
-  assert.deepEqual(entries(), ['Keyboard', 'Extra keys', 'Esc', '(Paste)', 'Fullscreen', 'Settings']);
+  assert.deepEqual(entries(), sharing('(Paste)', '(Send clipboard)'));
   await page.click('menu-button');
   assert.deepEqual(entries(), usual);
 });
@@ -97,14 +100,15 @@ test('the list is a panel: one at a time, no keys to the host, Esc and Ctrl+Alt+
   page.takeInput();
   await page.hotkey('KeyB');
   assert.deepEqual([page.has('menu-open'), page.has('more-open')], [true, false]);
-  assert.equal(page.document.activeElement.id, 'kbd-toggle', 'the first entry');
+  assert.equal(page.document.activeElement.id, 'kbd-toggle', 'the first entry, not Disconnect');
   page.window.fire('keydown', { code: 'KeyA', key: 'a' });
   page.window.fire('keyup', { code: 'KeyA', key: 'a' });
   assert.deepEqual(page.takeInput(), [{ type: 'release-all' }]);
+  page.$('connect').focus();
   page.document.activeElement.fire('keydown', { key: 'Tab', shiftKey: true });
   assert.equal(page.document.activeElement.id, 'touch-settings');
   page.document.activeElement.fire('keydown', { key: 'Tab' });
-  assert.equal(page.document.activeElement.id, 'kbd-toggle');
+  assert.equal(page.document.activeElement.id, 'connect');
   await page.hotkey('KeyB');
   assert.equal(page.has('menu-open'), false);
   assert.equal(page.document.activeElement.id, 'stage');
@@ -147,7 +151,8 @@ test('Paste shares the clipboard first, or types it when the host does not take 
   assert.equal(page.$('touch-paste').hidden, false);
   await pick('touch-paste');
   assert.equal(page.document.activeElement.id, 'menu-button');
-  assert.equal(page.text('status'), 'Allow clipboard access to paste');
+  assert.equal(page.text('message-line'), 'Allow clipboard access to paste');
+  assert.equal(page.text('status'), 'Connected', 'the head line is about the connection');
   page.clipboard = 'hello';
   await page.click('menu-button');
   page.takeInput();
@@ -198,6 +203,88 @@ test('a tap leaves the focus where it was; a keyboard or a screen reader gets th
   assert.equal(page.document.activeElement.dataset.jump, 'set-display', 'Settings without a pointer');
   page.document.activeElement.fire('keydown', { key: 'Escape' });
   assert.equal(page.document.activeElement.id, 'menu-button');
+  // A screen reader's click can count a press.
+  await page.click('menu-button');
+  page.$('touch-settings').fire('click', { detail: 1 });
+  await page.settle();
+  assert.equal(page.document.activeElement.dataset.jump, 'set-display', 'Settings from a screen reader');
+  page.document.activeElement.fire('keydown', { key: 'Escape' });
+});
+
+test('a second press where the button was closes the list, whatever is there by then', async () => {
+  FakeResizeObserver.resized(page.$('stage'));
+  // Where the button is on this stage.
+  const spot = { pointerId: 7, clientX: 1242, clientY: 493 };
+  const press = (id, { pointerType = 'touch', at = spot } = {}) => {
+    const el = page.$(id);
+    const down = el.fire('pointerdown', { ...at, pointerType });
+    el.fire('pointerup', { ...at, pointerType });
+    const end = el.fire('touchend');
+    return down.defaultPrevented && end.defaultPrevented;
+  };
+  // Without a click for the first, as after a finger that rests on the picture.
+  const open = async () => {
+    press('menu-button');
+    await page.click('menu-button');
+    assert.equal(page.has('menu-open'), true);
+  };
+  const live = () => assert.equal(page.text('status'), 'Connected');
+  for (const id of ['connect', 'touch-settings', 'display-quick']) {
+    await open();
+    assert.equal(press(id), true, `${id}: the browser does nothing of its own`);
+    assert.equal(page.has('menu-open'), false, id);
+    // Safari may send the click to what was under the finger, although it is gone.
+    await page.click(id);
+    assert.deepEqual([page.has('menu-open'), page.has('more-open')], [false, false], id);
+    live();
+  }
+  // A mouse does it with its click.
+  await open();
+  press('connect', { pointerType: 'mouse' });
+  assert.equal(page.has('menu-open'), true);
+  await page.click('connect');
+  assert.equal(page.has('menu-open'), false);
+  live();
+  // A finger that slides away chooses nothing.
+  await open();
+  page.$('connect').fire('pointerdown', { ...spot, pointerType: 'touch' });
+  page.$('connect').fire('pointerup', { ...spot, clientY: 480, pointerType: 'touch' });
+  await page.click('connect');
+  assert.equal(page.has('menu-open'), true);
+  live();
+  await page.click('menu-button');
+
+  // The second counts from the list's last move.
+  const stage = page.$('stage');
+  await open();
+  await page.clock.advance(900);
+  stage.clientHeight = 480;
+  FakeResizeObserver.resized(stage);
+  await page.clock.advance(900);
+  press('connect');
+  await page.click('connect');
+  assert.equal(page.has('menu-open'), false, '1.8 s after it was opened');
+  live();
+  stage.clientHeight = 720;
+  FakeResizeObserver.resized(stage);
+
+  // Pressed elsewhere it works at once, and from then on so does the spot.
+  await open();
+  press('mouse-toggle', { at: { ...spot, clientX: 1242 - 23 } });
+  await page.click('mouse-toggle');
+  assert.equal(page.text('mouse-toggle'), 'Touch: Direct');
+  press('mouse-toggle');
+  await page.click('mouse-toggle');
+  assert.equal(page.text('mouse-toggle'), 'Touch: Trackpad');
+  await page.click('menu-button');
+  // So it does in a list that has not moved for a second.
+  await open();
+  await page.clock.advance(1000);
+  press('touch-settings');
+  await page.click('touch-settings');
+  assert.equal(page.has('more-open'), true);
+  await page.click('more-close');
+  await page.clock.advance(1000);
 });
 
 test('a press on the button or an entry takes no focus, which would close the keyboard', () => {
@@ -208,26 +295,32 @@ test('a press on the button or an entry takes no focus, which would close the ke
 });
 
 test('with the list open, what types goes grey while the connection is away and when it ends', async () => {
-  const all = ['Keyboard', 'Extra keys', 'Esc', 'Paste', 'Fullscreen', 'Settings'];
-  const greyed = (n) => all.map((name, i) => (i < n ? `(${name})` : name));
+  const all = ['Disconnect', 'Keyboard', 'Extra keys', 'Esc', 'Paste', 'Send clipboard', 'Display', 'Touch: Trackpad', 'Mic', 'Fullscreen', 'Settings'];
+  const typing = all.map((name, i) => (i >= 1 && i <= 3 ? `(${name})` : name));
   await page.click('menu-button');
   assert.deepEqual(entries(), all);
   page.peer.setState('disconnected');
+  await page.settle();
+  // Nothing covers the picture for so short a drop, but the list says it.
+  assert.equal(page.$('stage-connect').hidden, true);
+  assert.deepEqual([page.$('menu-head').contains(page.$('status')), page.text('status')], [true, 'Connection interrupted…']);
+  assert.deepEqual(entries(), all);
   await page.clock.advance(2000);
-  assert.deepEqual(entries(), greyed(3), 'interrupted');
+  assert.deepEqual(entries(), typing, 'interrupted');
   page.peer.setState('connected');
   await page.settle();
   assert.deepEqual(entries(), all, 'back');
   page.peer.setState('failed');
   await page.settle();
   assert.match(page.text('stage-title'), /Trying again/);
-  assert.deepEqual(entries().slice(0, 3), greyed(3).slice(0, 3), 'reconnecting');
-  await page.click('connect');
-  assert.deepEqual(entries(), greyed(4), 'ended');
+  assert.deepEqual(entries().slice(0, 4), typing.slice(0, 4), 'reconnecting');
+  await page.click('connect-big');
+  assert.deepEqual(entries(), all.map((name) => (['Fullscreen', 'Settings'].includes(name) ? name : `(${name})`)), 'ended');
   assert.equal(page.has('menu-open'), true);
   await page.click('menu-button');
   assert.deepEqual(entries(), ['Fullscreen', 'Settings']);
-  await page.click('connect');
+  await page.click('connect-big');
+  assert.deepEqual(entries(), ['Disconnect', 'Fullscreen', 'Settings'], 'connecting');
   await page.goLive();
   await page.host({ type: 'capabilities', clipboard: true });
   assert.deepEqual(entries(), all);
@@ -437,9 +530,122 @@ test('the button is awake again when the picture goes and when it comes', async 
   assert.equal(button.classList.has('idle'), false, 'gone');
   await page.clock.advance(4000);
   assert.equal(button.classList.has('idle'), true);
-  await page.click('connect');
+  await page.click('connect-big');
   await page.goLive();
   assert.equal(button.classList.has('idle'), false, 'back');
+});
+
+test('Files is in the list with its count, and goes back to what opened the list', async () => {
+  await page.host({ type: 'fileOffer', id: 5, name: 'notes.txt', size: 3 });
+  await page.clock.advance(16);
+  await page.click('menu-button');
+  assert.ok(entries().includes('Files (1)'), entries().join());
+  await page.click('files-toggle');
+  assert.deepEqual([page.has('menu-open'), page.has('files-open')], [false, true]);
+  assert.equal(page.document.activeElement.id, 'files-close', 'without a pointer');
+  await page.click('files-close');
+  assert.equal(page.document.activeElement.id, 'menu-button');
+});
+
+test('Mic, the touch mode and the display leave the list open, to see the result', async () => {
+  await page.click('menu-button');
+  await page.click('mic-toggle');
+  assert.equal(page.$('mic-toggle').getAttribute('aria-pressed'), 'true');
+  await page.click('mic-toggle');
+  await page.click('mouse-toggle');
+  assert.equal(page.text('mouse-toggle'), 'Touch: Direct');
+  await page.click('mouse-toggle');
+  await page.choose('display-quick', '1');
+  assert.deepEqual(page.last('selectDisplay'), { type: 'selectDisplay', id: 1 });
+  assert.equal(page.has('menu-open'), true);
+  // Its own menu needs the press that is kept from everything else there.
+  assert.equal(page.$('display-quick').fire('pointerdown', { pointerType: 'touch', pointerId: 7 }).defaultPrevented, false);
+  page.$('display-quick').fire('pointercancel', { pointerType: 'touch', pointerId: 7 });
+  await page.click('menu-button');
+});
+
+test('text the PC copied waits in the list for the click, which says it was copied', async () => {
+  await page.host({ type: 'capabilities', clipboard: true });
+  const { clipboard } = navigator;
+  const { writeText } = clipboard;
+  clipboard.writeText = async () => { throw new Error('NotAllowedError'); };
+  await page.host({ type: 'clipboard', text: 'from the PC' });
+  await page.click('menu-button');
+  assert.ok(entries().includes('Copy from PC'), entries().join());
+  clipboard.writeText = writeText;
+  page.$('clipboard').fire('pointerdown', { pointerType: 'touch', pointerId: 7 });
+  await page.settle();
+  page.$('clipboard').fire('pointerup', { pointerType: 'touch', pointerId: 7 });
+  await page.click('clipboard');
+  assert.equal(page.clipboard, 'from the PC');
+  assert.equal(page.text('message-line'), "Copied the host's clipboard");
+  assert.equal(page.text('clipboard'), 'Send clipboard');
+  await page.clock.advance(1000);
+});
+
+test('a form has a toolbar over it for its status; the picture has none', async () => {
+  const where = () => page.$('status').parentNode.id;
+  assert.equal(where(), 'menu-head');
+  assert.equal(page.$('bar').querySelectorAll('button, select').map((b) => b.id).join(), 'fullscreen,more-toggle', 'both have an entry in the list');
+  await page.click('connect');
+  await page.click('pc-add');
+  assert.deepEqual([where(), page.text('status')], ['bar', 'Not connected']);
+  await page.click('add-cancel');
+  assert.equal(where(), 'menu-head');
+  await page.click('connect-big');
+  await page.goLive();
+});
+
+test('a tablet with a mouse gets its toolbar and loses it again, with the focus where it was', async () => {
+  const bar = () => page.$('bar').children.filter((el) => el.id).map((el) => el.id);
+  const change = async (finger) => {
+    page.pointer.matches = finger;
+    page.pointer.fire('change');
+    await page.settle();
+  };
+  await page.click('menu-button');
+  page.$('mic-toggle').focus();
+  await change(false);
+  assert.equal(page.has('menu-open'), false, 'nothing moves in an open list');
+  assert.deepEqual(bar(), ['connect', 'pc-quick', 'status', 'clipboard', 'display-quick', 'mouse-toggle', 'mic-toggle', 'files-toggle', 'sas', 'fullscreen', 'more-toggle']);
+  assert.equal(page.document.activeElement.id, 'mic-toggle');
+  assert.equal(page.$('menu-head').hidden, true);
+  assert.deepEqual([page.text('connect'), page.text('mouse-toggle')], ['Disconnect', 'Mouse: Trackpad']);
+  assert.deepEqual(entries(), ['Keyboard', 'Extra keys', 'Esc', 'Fullscreen', 'Settings']);
+  await page.click('connect');
+  assert.equal(page.text('connect'), 'Connect');
+  await page.click('connect');
+  await page.goLive();
+  await change(true);
+  // The files went with the connection, with the next frame.
+  await page.clock.advance(16);
+  assert.deepEqual(bar(), ['fullscreen', 'more-toggle']);
+  assert.deepEqual(entries(), ['Disconnect', 'Keyboard', 'Extra keys', 'Esc', 'Display', 'Touch: Trackpad', 'Mic', 'Fullscreen', 'Settings']);
+});
+
+test('with no picture, messages show over Settings, which cover the stage', async () => {
+  await pick('connect');
+  const line = () => (page.$('message-line').hidden ? null : page.text('message-line'));
+  await pick('touch-settings');
+  await page.click('reset-settings');
+  assert.equal(line(), 'Settings reset to defaults');
+  await page.click('more-close');
+  assert.equal(line(), null, 'the stage says it');
+  assert.equal(page.text('stage-raw'), 'Settings reset to defaults');
+  await pick('touch-settings');
+  assert.equal(line(), 'Settings reset to defaults', 'its time is not over');
+  await page.click('more-close');
+  await page.click('connect-big');
+  await page.goLive();
+});
+
+test('where there is no fullscreen, as on an iPhone, the list does not offer it', async () => {
+  page.document.fullscreenEnabled = false;
+  await page.click('menu-button');
+  await page.click('menu-button');
+  assert.equal(entries().at(-1), 'Settings');
+  assert.equal(entries().includes('Fullscreen'), false);
+  page.document.fullscreenEnabled = true;
 });
 
 test('a page zoomed by the browser lets go of the host; a keyboard over it shrinks it', () => {

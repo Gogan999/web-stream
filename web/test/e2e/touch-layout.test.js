@@ -1,10 +1,11 @@
-// The page on phones and tablets: finger-sized targets, no sideways overflow, a short toolbar, safe
-// areas, and page pinch zoom everywhere but the stream.
+// The page on phones and tablets: finger-sized targets, no sideways overflow, a list that shows all it
+// offers, safe areas, and page pinch zoom everywhere but the stream.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { startDevServer } from '../lib/dev-server.js';
-import { closeWithMenu, dropFiles, fromMenu, openMenu } from '../lib/menu.js';
+import { ENTRIES } from '../../js/menu.js';
+import { closePanel, closeWithMenu, dropFiles, fromMenu, openFiles, openMenu, openSettings } from '../lib/menu.js';
 
 const SIZES = [[320, 568], [390, 844], [844, 390], [667, 375], [1280, 720]];
 // A checkbox is tapped by its label. Links inside a sentence are exempt from a minimum size.
@@ -62,13 +63,7 @@ async function check(client, where, atLeast = 1) {
   assert.deepEqual(got, { small: [], outside: [], scroll: 0, panels: [] }, where);
 }
 
-const toolbar = (client) => client.evaluate(() => {
-  const middles = [...document.querySelectorAll('#bar > :not(.panel):not(.spacer)')].filter((el) => el.checkVisibility())
-    .map((el) => { const b = el.getBoundingClientRect(); return b.top + b.height / 2; }).sort((a, b) => a - b);
-  return { rows: middles.filter((y, i) => i === 0 || y - middles[i - 1] > 10).length, height: document.getElementById('bar').offsetHeight };
-});
-
-test('touch: target sizes, overflow and toolbar rows at phone and tablet sizes', { timeout: 120000 }, async (t) => {
+test('touch: target sizes and overflow at phone and tablet sizes', { timeout: 120000 }, async (t) => {
   const { host, client, errors } = await start(t);
   for (const [width, height] of SIZES) {
     await client.setViewportSize({ width, height });
@@ -81,24 +76,21 @@ test('touch: target sizes, overflow and toolbar rows at phone and tablet sizes',
   await client.setViewportSize({ width: 390, height: 844 });
   await pair(host, client);
   await host.evaluate(() => window.mockShareFile(1, 'a-rather-long-file-name-from-the-host.txt', 'hi'));
-  await client.waitForSelector('#files-toggle:not([hidden])');
-  await client.evaluate(() => { document.getElementById('files-toggle').hidden = true; });
+  await client.waitForSelector('#files-toggle:not([hidden])', { state: 'attached' });
 
   for (const [width, height] of SIZES) {
     const size = `${width}x${height}`;
     await client.setViewportSize({ width, height });
-    await check(client, `${size} connected`, 6);
-    const usual = await toolbar(client);
-    assert.equal(usual.rows, width >= 390 ? 1 : usual.rows, size);
-    assert.ok(usual.rows <= 2, `${size}: ${usual.rows} rows`);
+    await check(client, `${size} connected`);
+    assert.equal(await client.isVisible('#bar'), false, size);
 
-    await client.tap('#more-toggle');
+    await openSettings(client);
     await client.evaluate(() => { for (const id of ['unpair', 'autotune-keep', 'diag-save']) document.getElementById(id).hidden = false; });
     await check(client, `${size} settings`, 20);
-    await client.tap('#more-toggle');
+    await closePanel(client);
 
     await openMenu(client);
-    await check(client, `${size} menu`, 10);
+    await check(client, `${size} menu`, 13);
     await client.tap('#keys-toggle');
     await check(client, `${size} keys`, 20);
     if (height <= 500) {
@@ -107,16 +99,9 @@ test('touch: target sizes, overflow and toolbar rows at phone and tablet sizes',
     }
     await fromMenu(client, '#keys-toggle');
 
-    // Everything the toolbar can hold at once.
-    const offered = ['pc-quick', 'clipboard', 'display-quick', 'sas', 'files-toggle'];
-    await client.evaluate((ids) => { for (const id of ids) document.getElementById(id).hidden = false; }, offered);
-    await check(client, `${size} full toolbar`, 8);
-    const full = await toolbar(client);
-    assert.ok(full.rows <= 2, `${size}: full toolbar takes ${full.rows} rows`);
-    await client.tap('#files-toggle');
-    await check(client, `${size} files`, 8);
-    await client.tap('#files-toggle');
-    await client.evaluate((ids) => { for (const id of ids) document.getElementById(id).hidden = true; }, offered.filter((id) => id !== 'clipboard'));
+    await openFiles(client);
+    await check(client, `${size} files`, 2);
+    await closePanel(client, 'files');
 
     await fromMenu(client, '#touch-fullscreen');
     await client.waitForFunction(() => document.body.classList.contains('immersive'));
@@ -126,16 +111,83 @@ test('touch: target sizes, overflow and toolbar rows at phone and tablet sizes',
     await dropFiles(host, client);
     await check(client, `${size} fullscreen files`, 2);
     await client.tap('#files-close');
-    // The host takes files now, which put the button on the toolbar.
-    await client.evaluate(() => { document.getElementById('files-toggle').hidden = true; });
     await fromMenu(client, '#touch-fullscreen');
     await client.waitForFunction(() => !document.body.classList.contains('immersive'));
   }
   // Saved PCs, not connected.
-  await client.tap('#connect');
+  await fromMenu(client, '#connect');
   for (const [width, height] of SIZES) {
     await client.setViewportSize({ width, height });
     await check(client, `${width}x${height} connect screen`, 3);
+  }
+  assert.deepEqual(errors, []);
+});
+
+const NONE = { top: 0, right: 0, bottom: 0, left: 0 };
+const NOTCHED = [
+  { viewport: { width: 390, height: 844 }, insets: { top: 47, bottom: 34, left: 0, right: 0 } },
+  { viewport: { width: 844, height: 390 }, insets: { top: 0, bottom: 21, left: 47, right: 47 } },
+];
+
+test('touch: the list with all it can offer fits; on the smallest phone it scrolls, with its head line in sight', { timeout: 90000 }, async (t) => {
+  const { host, ctx, client, errors } = await start(t);
+  const cdp = await ctx.newCDPSession(client);
+  await pair(host, client);
+  // Two more PCs, Ctrl+Alt+Del, a file and a zoomed picture.
+  await client.evaluate(() => {
+    localStorage.setItem('ws-gestures-seen', '1');
+    localStorage.setItem('ws-hosts', JSON.stringify(['LIVING-ROOM', 'OFFICE'].map((name, i) => ({ id: `p${i}`, origin: `https://pc${i}.invalid:8443`, token: 't', name }))));
+  });
+  await client.reload();
+  await client.waitForFunction(() => document.getElementById('stage-connect').hidden && document.getElementById('video').videoWidth > 0
+    && document.getElementById('display').options.length === 2, null, { timeout: 20000 });
+  await host.evaluate(() => {
+    window.__control.send(JSON.stringify({ type: 'capabilities', clipboard: true, sas: true, hostName: 'MOCK-PC', version: '0.0.0' }));
+    window.mockShareFile(1, 'notes.txt', 'hi');
+  });
+  const touch = (type, spread) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: spread ? [{ x: 150 - spread, y: 400, id: 1 }, { x: 150 + spread, y: 400, id: 2 }] : [] });
+  await touch('touchStart', 30);
+  for (let i = 1; i <= 8; i++) await touch('touchMove', 30 + i * 6);
+  await touch('touchEnd');
+  await client.waitForFunction((n) => [...document.querySelectorAll('#menu :is(button, select)')].filter((el) => !el.hidden).length === n, ENTRIES.length, { timeout: 5000 });
+
+  for (const { viewport, insets } of [...NOTCHED, { viewport: { width: 320, height: 568 }, insets: NONE }]) {
+    const size = `${viewport.width}x${viewport.height}`;
+    await client.setViewportSize(viewport);
+    await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets });
+    await client.waitForTimeout(100);
+    await openMenu(client);
+    await check(client, `${size} full list`, ENTRIES.length + 1);
+    const look = () => client.evaluate((i) => {
+      const menu = document.getElementById('menu');
+      const box = menu.getBoundingClientRect();
+      const inSight = (el) => {
+        const b = el.getBoundingClientRect();
+        return b.left >= Math.max(box.left, i.left) && b.right <= Math.min(box.right, innerWidth - i.right)
+          && b.top >= Math.max(box.top, i.top) && b.bottom <= Math.min(box.bottom, innerHeight - i.bottom)
+          && el.contains(document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2));
+      };
+      const entries = [...menu.querySelectorAll('button, select')];
+      return {
+        order: entries.map((el) => el.id),
+        missing: entries.filter((el) => !inSight(el)).map((el) => el.id),
+        cut: entries.filter((el) => el.scrollWidth > el.clientWidth + 1).map((el) => el.id),
+        head: ['menu-pc', 'status', 'connect'].every((id) => inSight(document.getElementById(id))),
+        scrolls: menu.scrollHeight - menu.clientHeight,
+      };
+    }, insets);
+    const top = await look();
+    assert.deepEqual([top.order, top.cut, top.head], [ENTRIES.map((e) => e.id), [], true], size);
+    if (viewport.width > 320) {
+      assert.deepEqual([top.missing, top.scrolls], [[], 0], size);
+    } else {
+      assert.ok(top.scrolls > 0, `${size}: it needs no scrolling`);
+      await client.evaluate(() => { document.getElementById('menu').scrollTop = 1e4; });
+      const end = await look();
+      assert.equal(end.head, true, `${size}: the head line scrolled away`);
+      assert.deepEqual(top.missing.filter((id) => end.missing.includes(id)), [], `${size}: never in sight`);
+    }
+    await closeWithMenu(client);
   }
   assert.deepEqual(errors, []);
 });
@@ -145,10 +197,6 @@ test('touch: safe areas stay clear', { timeout: 90000 }, async (t) => {
   // Full screen on iPhone: the page's own fill-window mode.
   await client.evaluate(() => { Element.prototype.requestFullscreen = () => Promise.reject(new Error('iPhone')); });
   const cdp = await ctx.newCDPSession(client);
-  const layouts = [
-    { viewport: { width: 390, height: 844 }, insets: { top: 47, bottom: 34, left: 0, right: 0 } },
-    { viewport: { width: 844, height: 390 }, insets: { top: 0, bottom: 21, left: 47, right: 47 } },
-  ];
   const clear = async (selectors, insets, where) => {
     const bad = await client.evaluate(([selectors, i]) => [...document.querySelectorAll(selectors)]
       .filter((el) => el.checkVisibility() && !el.closest('.fkeys'))
@@ -167,9 +215,10 @@ test('touch: safe areas stay clear', { timeout: 90000 }, async (t) => {
       }).map((el) => el.id || el.textContent.trim().slice(0, 30)), [selectors, insets]);
     assert.deepEqual(bad, [], where);
   };
-  for (const { viewport, insets } of layouts) {
+  for (const { viewport, insets } of NOTCHED) {
     await client.setViewportSize(viewport);
     await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets });
+    await clear('#status', insets, 'the status over the form');
     // The form scrolls: its end must come clear of the home indicator.
     await client.evaluate(() => { document.getElementById('pair').scrollTop = 1e6; });
     await clear('#pair-other', insets, 'pair form');
@@ -188,32 +237,32 @@ test('touch: safe areas stay clear', { timeout: 90000 }, async (t) => {
     assert.ok(b.y + b.height <= height - insets.bottom - 7.5 && b.x + b.width <= width - 7.5, `${where}: ${JSON.stringify(b)}`);
     assert.ok(b.x + b.width <= width - insets.right + 0.5 || b.y >= height / 2 + 105 - 0.5, `${where}: ${JSON.stringify(b)}`);
   };
-  for (const { viewport, insets } of layouts) {
+  for (const { viewport, insets } of NOTCHED) {
     const size = `${viewport.width}x${viewport.height}`;
     await client.setViewportSize(viewport);
     await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets });
-    await clear('#bar > :not(.panel)', insets, `${size} toolbar`);
-    await client.tap('#more-toggle');
-    await clear('.panel#more', insets, `${size} settings`);
-    await client.tap('#more-toggle');
-    await buttonClear(insets, `${size} window`);
-    await openMenu(client);
-    await clear('#menu, #menu button', insets, `${size} menu`);
-    await client.tap('#touch-fullscreen');
-    await client.evaluate(() => document.getElementById('stats-toggle').click());
-    await fromMenu(client, '#keys-toggle');
-    await clear('#keys button, #stats', insets, `${size} fill-window`);
-    await buttonClear(insets, `${size} fill-window`);
-    await openMenu(client);
-    await clear('#menu, #menu button', insets, `${size} fill-window menu`);
-    await client.tap('#touch-settings');
-    await clear('#more, #more .head > *', insets, `${size} fill-window settings`);
-    await client.tap('#more-close');
-    await dropFiles(host, client);
-    await clear('#files, #files .head > *', insets, `${size} fill-window files`);
-    await client.tap('#files-close');
-    await fromMenu(client, '#keys-toggle');
-    await client.evaluate(() => document.getElementById('stats-toggle').click());
+    // As the page opens, without fullscreen, the picture has the whole window too.
+    for (const where of [size, `${size} fill-window`]) {
+      if (where !== size) await fromMenu(client, '#touch-fullscreen');
+      await host.evaluate(() => window.__control.send(JSON.stringify({ type: 'error', message: 'just so you know, in words enough to take the whole width of a phone held upright' })));
+      await client.waitForSelector('#message-line', { state: 'visible', timeout: 3000 });
+      await clear('#message-line', insets, `${where} message`);
+      await client.evaluate(() => document.getElementById('stats-toggle').click());
+      await fromMenu(client, '#keys-toggle');
+      assert.equal(await client.isVisible('#stats'), true);
+      await clear('#keys button, #stats', insets, where);
+      await buttonClear(insets, where);
+      await openMenu(client);
+      await clear('#menu, #menu button, #menu select, #menu-head > *', insets, `${where} menu`);
+      await client.tap('#touch-settings');
+      await clear('#more, #more .head > *', insets, `${where} settings`);
+      await client.tap('#more-close');
+      await dropFiles(host, client);
+      await clear('#files, #files .head > *', insets, `${where} files`);
+      await client.tap('#files-close');
+      await fromMenu(client, '#keys-toggle');
+      await client.evaluate(() => document.getElementById('stats-toggle').click());
+    }
     await fromMenu(client, '#touch-fullscreen');
   }
   assert.deepEqual(errors, []);
@@ -225,7 +274,6 @@ test('touch: one button over the stream, clear of the picture; its list leaves i
   const cdp = await ctx.newCDPSession(client);
   await pair(host, client);
   await client.tap('#gesture-ok');
-  const NONE = { top: 0, right: 0, bottom: 0, left: 0 };
   const over = (a, b) => client.evaluate(([a, b]) => {
     const [p, q] = [a, b].map((s) => document.querySelector(s).getBoundingClientRect());
     return Math.max(0, Math.min(p.right, q.right) - Math.max(p.left, q.left)) * Math.max(0, Math.min(p.bottom, q.bottom) - Math.max(p.top, q.top));
@@ -261,7 +309,7 @@ test('touch: one button over the stream, clear of the picture; its list leaves i
         assert.equal(await client.evaluate(() => { const m = document.getElementById('menu'); return m.scrollHeight - m.clientHeight; }), 0, `${where}: the list scrolls`);
         await client.tap('#touch-settings');
         assert.equal(await client.isVisible('#menu-button'), false, where);
-        // Nearly the whole height that the toolbar and the safe area leave.
+        // Nearly the whole height that the safe area leaves.
         const left = await client.evaluate((i) => {
           const s = document.getElementById('stage').getBoundingClientRect();
           return s.bottom - i.bottom - Math.max(s.top, i.top) - document.getElementById('more').offsetHeight;
@@ -352,11 +400,11 @@ test('touch: pinch zooms page UI, never the stream, and a zoomed page can be lef
   await pinch(...await middle('#video'), 2);
   assert.ok(await scale() < 1.01, 'the stream keeps its pinch');
 
-  await client.tap('#more-toggle');
+  await openSettings(client);
   await pinch(...await middle('#set-video-h'), 2);
   assert.ok(await scale() > 1.3, `settings zoomed to ${await scale()}`);
   await client.waitForFunction(() => document.body.classList.contains('page-zoomed'));
-  await client.evaluate(() => document.getElementById('more-toggle').click());
+  await client.evaluate(() => document.getElementById('more-close').click());
 
   // Zoomed, the stream pinches the page back and sends the host nothing.
   await host.evaluate(() => { window.mockLog.length = 0; });

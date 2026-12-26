@@ -1,33 +1,38 @@
 // Every control in the toolbar, its panels and the menu button's list is at most three clicks from
-// the closed state, in a window and in fullscreen, where choosing or confirming may be a fourth on a
-// touch screen; and the settings panel fits small screens. Controls are taken from the DOM, so a new one is covered
-// without being listed here.
+// the closed state, in a window and in fullscreen; on a touch screen, where the list is the way in,
+// choosing or confirming may be a fourth. And the settings panel fits small screens. Controls are
+// taken from the DOM, so a new one is covered without being listed here.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { startDevServer } from '../lib/dev-server.js';
-import { closeWithMenu, fromMenu, openMenu } from '../lib/menu.js';
+import { fromMenu, openMenu, openSettings } from '../lib/menu.js';
 
 const CONTROLS = 'button, select, input:not([type="hidden"]):not([type="file"]), textarea, summary, a[href], [role="button"]';
 // What opens each panel. A control anywhere else must be on screen without opening anything.
-const OPENERS = { more: ['#more-toggle'], files: ['#files-toggle'], menu: ['#menu-button'], keys: ['#menu-button', '#keys-toggle'] };
-// Offered only in some states (a shared file, a finished auto-tune, ...): shown by the test.
-const STATE_DEPENDENT = ['pc-quick', 'clipboard', 'display-quick', 'sas', 'files-toggle', 'to-host', 'autotune-keep', 'diag-save', 'unpair', 'zoom-reset', 'zoom-pan', 'touch-paste', 'keys-sas'];
-// Type on the host: not offered until connected.
-const NEEDS_SESSION = ['kbd-toggle', 'keys-toggle', 'touch-esc'];
+const OPENERS = {
+  mouse: { more: ['#more-toggle'], files: ['#files-toggle'] },
+  touch: { more: ['#menu-button', '#touch-settings'], files: ['#menu-button', '#files-toggle'], menu: ['#menu-button'], keys: ['#menu-button', '#keys-toggle'] },
+};
+// Offered only in some states (a finished auto-tune, ...): shown by the test.
+const STATE_DEPENDENT = ['autotune-keep', 'diag-save', 'unpair'];
+// The toolbar shows these only when connected.
+const NEEDS_SESSION = ['clipboard', 'display-quick', 'sas', 'files-toggle'];
+// All that a phone's list offers when not connected.
+const WITHOUT_SESSION = ['touch-fullscreen', 'touch-settings'];
 // Need a host: shown only when not connected. Connected, they must be on screen by themselves.
 const NEEDS_HOST = ['popout'];
 // Disabled when not connected, and why: enabled by the test then. Anything else that is disabled
 // needs another click first, and fails.
 const DISABLED_WITHOUT_HOST = {
   display: 'the host lists its displays on connect',
-  'display-quick': 'mirrors Display',
   display2: 'needs the host to have two displays',
   'clip-enabled': 'until the host says it shares its clipboard',
   'update-host': 'until the host says it allows updates',
 };
-// Not in a narrow touch toolbar; the control named here does the same and is counted itself.
-const REPLACED_ON_PHONE = { fullscreen: 'touch-fullscreen', sas: 'keys-sas', 'mic-toggle': 'mic' };
+// Left in the toolbar, which a phone does not show; the control named here does the same and is
+// counted itself.
+const REPLACED_ON_PHONE = { fullscreen: 'touch-fullscreen', 'more-toggle': 'touch-settings' };
 // About the menu button, which a mouse does not get: hidden there.
 const TOUCH_ONLY = ['menu-side'];
 
@@ -59,7 +64,7 @@ async function connectedClient(t, context, prepare = async () => {}) {
   await client.click('#pair-confirm');
   await client.waitForFunction(() => document.getElementById('status').dataset.state === 'connected'
     && document.getElementById('display').options.length === 2, null, { timeout: 20000 });
-  return { host, client, errors };
+  return { host, ctx, client, errors };
 }
 
 const noFullscreenApi = (page) => page.addInitScript(() => { Element.prototype.requestFullscreen = () => Promise.reject(new Error('not in this test')); });
@@ -74,8 +79,21 @@ for (const { name, roots, context } of VIEWPORTS) {
     let at = 'setup';
     const named = (e) => { e.message = `${at}: ${e.message}`; throw e; };
     // Fullscreen would cover the toolbar for the rest of the run.
-    const { host, client, errors } = await connectedClient(t, context, noFullscreenApi).catch(named);
+    const { host, ctx, client, errors } = await connectedClient(t, context, noFullscreenApi).catch(named);
+    // A second PC, which is off, to switch to.
+    await client.evaluate(() => localStorage.setItem('ws-hosts', JSON.stringify([{ id: 'other', origin: 'https://127.0.0.1:9', token: 'x', name: 'OTHER' }])));
+    await client.reload();
+    const cdp = await ctx.newCDPSession(client);
+    const zoomIn = async () => {
+      const touch = (type, spread) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: spread ? [{ x: 150 - spread, y: 300, id: 1 }, { x: 150 + spread, y: 300, id: 2 }] : [] });
+      await touch('touchStart', 30);
+      for (let i = 1; i <= 8; i++) await touch('touchMove', 30 + i * 6);
+      await touch('touchEnd');
+      await client.waitForSelector('#zoom-reset:not([hidden])', { state: 'attached', timeout: 3000 });
+    };
     let clicks = 0;
+    // The list is one level more than the desktop's toolbar.
+    const more = context.hasTouch ? 1 : 0;
     // A confirm is one more click to accept; dismissing keeps the pairing and settings.
     client.on('dialog', (d) => { clicks++; d.dismiss().catch(() => {}); });
     client.on('popup', (p) => p.close().catch(() => {}));
@@ -88,23 +106,36 @@ for (const { name, roots, context } of VIEWPORTS) {
         if (b.textContent === 'Stop auto-tune') { b.disabled = false; b.click(); }
       });
       await client.waitForFunction(() => document.getElementById('autotune').textContent !== 'Stop auto-tune', null, { timeout: 20000 });
-      if (await client.evaluate(() => document.body.classList.contains('connected')) !== on) await client.click('#connect');
+      if (await client.evaluate(() => document.body.classList.contains('connected')) !== on) {
+        if (context.hasTouch) await client.evaluate((id) => document.getElementById(id).click(), on ? 'connect-big' : 'connect');
+        else await client.click('#connect');
+      }
       if (!on) return;
       await client.waitForFunction(() => document.getElementById('status').dataset.state === 'connected'
         && document.getElementById('display').options.length === 2, null, { timeout: 20000 });
-      // So that Update host asks to confirm, as it does when the host allows it.
-      await host.evaluate(() => window.__control.send(JSON.stringify({ type: 'remoteUpdate', enabled: true })));
-      await client.waitForSelector('#update-host:not([disabled])', { state: 'attached' });
+      // So that Update host asks to confirm, as it does when the host allows it; Ctrl+Alt+Del, Files.
+      await host.evaluate(() => {
+        for (const m of [{ type: 'remoteUpdate', enabled: true }, { type: 'uploads', enabled: true, maxSize: 1 << 20 },
+          { type: 'capabilities', clipboard: true, sas: true, hostName: 'MOCK-PC', version: '0.0.0' }]) window.__control.send(JSON.stringify(m));
+      });
+      // Pressed before, it is off.
+      await client.evaluate(() => { const c = document.getElementById('clip-enabled'); if (!c.checked) c.click(); });
+      for (const s of ['#update-host:not([disabled])', '#files-toggle:not([hidden])', '#sas:not([hidden])', '#clipboard:not([hidden])']) await client.waitForSelector(s, { state: 'attached' });
     };
     const toClosedState = () => client.evaluate(() => {
       if (document.body.classList.contains('fake-fs')) document.getElementById('fullscreen').click();
       for (const id of ['more', 'files']) {
-        if (document.body.classList.contains(`${id}-open`)) document.getElementById(`${id}-toggle`).click();
+        if (document.body.classList.contains(`${id}-open`)) document.getElementById(`${id}-close`).click();
       }
       if (document.body.classList.contains('menu-open')) document.getElementById('menu-button').click();
       if (!document.getElementById('keys').hidden) document.getElementById('keys-toggle').click();
       document.activeElement?.blur();
     });
+    const setClosed = async (connected) => {
+      // First, as an open list takes nothing new.
+      await toClosedState();
+      await setConnected(connected);
+    };
     const offerAll = (connected) => (connected ? offer(client, STATE_DEPENDENT)
       : offer(client, [...STATE_DEPENDENT, ...NEEDS_HOST], Object.keys(DISABLED_WITHOUT_HOST)));
     const press = async (locator) => {
@@ -114,7 +145,7 @@ for (const { name, roots, context } of VIEWPORTS) {
 
     for (const connected of [false, true]) {
       at = `${connected ? 'connected' : 'not connected'}: before the first control`;
-      await setConnected(connected).catch(named);
+      await setClosed(connected).catch(named);
       const controls = await client.evaluate(([roots, selector]) => roots.flatMap((root) => [...document.getElementById(root).querySelectorAll(selector)]
         .map((el, i) => ({ root, i, id: el.id, tag: el.tagName, panel: el.closest('#more, #files, #menu, #keys')?.id ?? null,
           label: el.id || `${root} ${el.tagName} "${el.textContent.trim()}"` }))), [roots, CONTROLS]);
@@ -130,26 +161,31 @@ for (const { name, roots, context } of VIEWPORTS) {
           assert.equal(await client.evaluate((id) => getComputedStyle(document.getElementById(id).closest('.setting')).display, c.id), 'none', `${where} is offered`);
           continue;
         }
-        at = `${where}, restoring the connection after ${Object.keys(counts).at(-1)}`;
-        await setConnected(connected).catch(named);
-        at = `${where}, closing panels`;
-        await toClosedState().catch(named);
-        if (!connected && (NEEDS_SESSION.includes(c.id) || c.panel === 'keys')) {
-          if (c.panel === 'menu') await openMenu(client);
-          assert.equal(await client.isVisible(`#${c.root} ${c.id ? `#${c.id}` : 'button'} >> nth=0`), false, `${where} is offered`);
+        at = `${where}, closing panels and restoring the connection after ${Object.keys(counts).at(-1)}`;
+        await setClosed(connected).catch(named);
+        const target = client.locator(`#${c.root}`).locator(CONTROLS).nth(c.i);
+        if (context.hasTouch && !connected && c.panel !== 'more' && !WITHOUT_SESSION.includes(c.id)) {
+          await openMenu(client);
+          // The files themselves are gone, and so is the way to them.
+          assert.equal(await client.isVisible(c.panel === 'files' ? '#files-toggle' : `#${c.root} ${c.id ? `#${c.id}` : 'button'} >> nth=0`), false, `${where} is offered`);
           continue;
         }
+        if (!connected && (NEEDS_SESSION.includes(c.id) || c.panel === 'files')) {
+          assert.equal(await target.isVisible(), false, `${where} is offered`);
+          continue;
+        }
+        if (c.id.startsWith('zoom-') && await client.evaluate(() => document.getElementById('zoom-reset').hidden)) await zoomIn().catch(named);
         await offerAll(connected);
         clicks = 0;
-        const target = client.locator(`#${c.root}`).locator(CONTROLS).nth(c.i);
         if (c.panel) {
           at = `${where}, opening ${c.panel}`;
-          for (const opener of OPENERS[c.panel]) {
+          for (const opener of OPENERS[context.hasTouch ? 'touch' : 'mouse'][c.panel]) {
             await press(client.locator(opener)).catch(named);
             await offerAll(connected);
           }
         }
         assert.ok(await target.isVisible(), `${where} is folded away`);
+        assert.ok(clicks < 3, `${where} is reached with click ${clicks + 1}`);
         if (connected && c.id === 'popout') assert.equal(await client.inputValue('#display2'), 'off', 'Pop out is counted with the second monitor off');
         at = `${where}, pressing it`;
         await press(target).catch(named);
@@ -157,12 +193,12 @@ for (const { name, roots, context } of VIEWPORTS) {
         // A confirm arrives as an event: let it be counted.
         await client.evaluate(() => 0);
         counts[c.label] = clicks;
-        assert.ok(clicks <= 3, `${where} takes ${clicks} clicks`);
+        assert.ok(clicks <= 3 + more, `${where} takes ${clicks} clicks`);
       }
-      assert.equal(counts['reset-settings'], 3, 'the confirm is counted');
+      assert.equal(counts['reset-settings'], 3 + more, 'the confirm is counted');
       if (connected) {
-        assert.equal(counts['update-host'], 3, 'the confirm is counted');
-        assert.equal(counts.popout, 2);
+        assert.equal(counts['update-host'], 3 + more, 'the confirm is counted');
+        assert.equal(counts.popout, 2 + more);
       }
     }
     assert.deepEqual(errors, []);
@@ -226,7 +262,7 @@ for (const { name, context, fake } of FULLSCREEN) {
         && document.getElementById('display').options.length === 2, null, { timeout: 20000 });
       await leaveFullscreen(client);
       await enterFullscreen(client, touch);
-      assert.equal(await client.isVisible('#bar'), fake ? false : true, 'the toolbar is not the way in');
+      assert.equal(await client.isVisible('#bar'), !touch, 'the toolbar is not the way in');
       clicks = 0;
       if (touch) {
         await press(client.locator('#menu-button'));
@@ -319,9 +355,10 @@ test('settings panel: notes are linked and it fits small screens', { timeout: 60
     const page = await browser.newPage({ viewport: { width, height }, isMobile: small, hasTouch: small });
     await page.goto(`${base}/`);
     await page.waitForSelector('#pair:not([hidden])');
-    // Unpaired, the toolbar is hidden.
+    // Unpaired, the toolbar's buttons and the menu button are hidden.
     await page.evaluate(() => { document.body.classList.remove('unpaired'); document.getElementById('pair').hidden = true; });
-    await page.click('#more-toggle');
+    if (small) await openSettings(page);
+    else await page.click('#more-toggle');
     assert.deepEqual(await page.$$eval('#more [aria-describedby]', (els) => els.filter((el) => !document.getElementById(el.getAttribute('aria-describedby'))).map((el) => el.id)), [], size);
     const fit = await page.evaluate(() => {
       const more = document.getElementById('more');

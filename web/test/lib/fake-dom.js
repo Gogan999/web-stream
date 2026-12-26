@@ -33,6 +33,8 @@ export class FakeTarget {
     let stopped = false;
     Object.defineProperty(event, 'target', { configurable: true, value: this });
     Object.defineProperty(event, 'stopPropagation', { configurable: true, value: () => { stopped = true; } });
+    let ended = false;
+    Object.defineProperty(event, 'stopImmediatePropagation', { configurable: true, value: () => { stopped = ended = true; } });
     const path = [];
     for (let node = this; node; node = node.parentNode) path.push(node);
     const steps = [
@@ -41,13 +43,14 @@ export class FakeTarget {
     ];
     for (const [node, capture] of steps) {
       if (stopped) break;
-      node.hear(event, capture);
+      node.hear(event, capture, () => ended);
     }
     return !event.defaultPrevented;
   }
 
-  hear(event, capture) {
+  hear(event, capture, ended) {
     for (const l of [...this.listeners]) {
+      if (ended()) break;
       if (l.type !== event.type || l.capture !== capture || l.signal?.aborted) continue;
       if (l.once) this.listeners.splice(this.listeners.indexOf(l), 1);
       // A passive listener can't keep the browser from scrolling or zooming.
@@ -155,6 +158,13 @@ export class FakeElement extends FakeTarget {
     const siblings = this.parentNode?.childNodes;
     if (siblings) siblings.splice(siblings.indexOf(this), 1);
     this.parentNode = null;
+  }
+
+  after(node) {
+    node.remove();
+    const siblings = this.parentNode.childNodes;
+    siblings.splice(siblings.indexOf(this) + 1, 0, node);
+    node.parentNode = this.parentNode;
   }
 
   replaceChildren(...nodes) {
@@ -285,7 +295,7 @@ class FakeSelect extends FakeElement {
 export class FakeDocument extends FakeTarget {
   constructor(window, html) {
     super(window);
-    Object.assign(this, { title: '', hidden: false, focused: true, pointerLockElement: null, fullscreenElement: null, fullscreenRefused: false });
+    Object.assign(this, { title: '', hidden: false, focused: true, pointerLockElement: null, fullscreenElement: null, fullscreenEnabled: true, fullscreenRefused: false });
     this.downloads = []; // links clicked to save something
     this.byId = new Map();
     this.parse(html);

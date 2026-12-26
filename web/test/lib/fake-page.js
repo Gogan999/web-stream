@@ -9,7 +9,7 @@
 import { readFileSync } from 'node:fs';
 import { decode } from '../../js/protocol.js';
 import { FakeClock, replaceGlobals } from './fake-clock.js';
-import { FakeImageData, FakeResizeObserver, FakeWindow } from './fake-dom.js';
+import { FakeImageData, FakeResizeObserver, FakeTarget, FakeWindow } from './fake-dom.js';
 import { FakePeer, FakeSocket, FakeTrack, installRtc, offerSdp } from './fake-rtc.js';
 
 // Where the page is served from.
@@ -40,7 +40,8 @@ class Page {
     this.micRefused = false;
     this.wakeLocks = [];
     this.storage = new Map();
-    this.touch = touch;
+    // The main pointer: a finger, or a mouse.
+    this.pointer = Object.assign(new FakeTarget(), { matches: touch });
     this.clock = new FakeClock();
     this.window = new FakeWindow(readFileSync(new URL('../../index.html', import.meta.url), 'utf8'));
     this.document = this.window.document;
@@ -62,7 +63,7 @@ class Page {
         setItem: (key, value) => { this.storage.set(key, String(value)); },
         removeItem: (key) => { this.storage.delete(key); },
       },
-      matchMedia: () => ({ matches: this.touch }),
+      matchMedia: () => this.pointer,
       confirm: (question) => { this.questions.push(question); return this.answer; },
       fetch: (to, options) => this.fetch(to, options),
       ResizeObserver: FakeResizeObserver,

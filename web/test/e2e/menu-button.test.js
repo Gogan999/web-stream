@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { startDevServer } from '../lib/dev-server.js';
-import { closeWithMenu, fromMenu, openMenu } from '../lib/menu.js';
+import { closePanel, closeWithMenu, fromMenu, openMenu, openSettings } from '../lib/menu.js';
 
 const ARGS = ['--autoplay-policy=no-user-gesture-required', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'];
 const touchScreen = (width, height) => ({ viewport: { width, height }, isMobile: true, hasTouch: true });
@@ -126,9 +126,11 @@ test('9 px is a tap, 11 px a drag; it goes to the nearer side, sends the PC noth
   const upright = await middle(client);
   assert.deepEqual([upright.x, Math.round(upright.y)], [30, 420]);
   // The first tap after a drag is one like any other, on the button and elsewhere.
-  await client.tap('#more-toggle');
+  await client.waitForTimeout(600);
+  await client.evaluate(() => document.getElementById('menu-button').click());
+  await client.tap('#touch-settings');
   assert.equal(await isOpen(client, 'more'), true, 'the tap after a drag was lost');
-  await client.tap('#more-toggle');
+  await closePanel(client);
   await drag(page, 150, 420);
   await openMenu(client);
   await closeWithMenu(client);
@@ -148,9 +150,8 @@ test('9 px is a tap, 11 px a drag; it goes to the nearer side, sends the PC noth
   await client.setViewportSize(SIDEWAYS);
   near(await middle(client), sideways, 'sideways after a reload');
   assert.equal(await stored(client, 'ws-stream-settings'), settings);
-  // The toolbar does not move it.
   await fromMenu(client, '#touch-fullscreen');
-  near(await middle(client), sideways, 'without the toolbar');
+  near(await middle(client), sideways, 'in fullscreen');
   assert.deepEqual(errors, []);
 });
 
@@ -345,7 +346,7 @@ test('faint after 3 s over a live picture, but not with more contrast; no moveme
   await wait(500);
   assert.deepEqual(await look(), FULL, 'the keyboard has only just left it');
   await faint('left alone again');
-  await client.tap('#connect');
+  await fromMenu(client, '#connect');
   await wait(3500);
   assert.deepEqual(await look(), FULL, 'not connected');
   await client.tap('#connect-big');
@@ -392,7 +393,7 @@ test('after taps alone the button goes faint without a ring; a keyboard on it ke
   assert.equal((await look()).focused, true, 'the focus is given back after an entry');
   await faint('closed by an entry');
   await openMenu(client);
-  await client.touchscreen.tap(195, 420);
+  await client.touchscreen.tap(195, 150);
   await client.waitForSelector('#menu', { state: 'hidden' });
   await faint('closed on the picture');
   await openMenu(client);
@@ -408,9 +409,6 @@ test('after taps alone the button goes faint without a ring; a keyboard on it ke
   assert.deepEqual(await ring(), ['set-audio', 'none']);
   await client.tap('#more-close');
   await fromMenu(client, '#touch-fullscreen');
-  await client.tap('#more-toggle');
-  await client.tap('#more-toggle');
-  assert.deepEqual(await ring(), ['more-toggle', 'none']);
 
   // A key brings the ring back, and full strength with it.
   await openMenu(client);
@@ -458,11 +456,11 @@ test('the first-time help: after the card, beside the button, once, and gone wit
     await client.setViewportSize({ width, height });
     await beside(`${width}x${height}`);
   }
-  // Away with an open panel, and back after it.
+  // Away with an open panel, and back after it. The menu button would end it for good.
   await client.setViewportSize(UPRIGHT);
-  await client.tap('#more-toggle');
+  await client.keyboard.press('Control+Alt+Shift+KeyO');
   assert.equal(await shown(), false);
-  await client.tap('#more-toggle');
+  await closePanel(client);
   await beside('after Settings');
   await clear();
   await drag(page, 100, 600);
@@ -487,8 +485,8 @@ test('the first-time help: after the card, beside the button, once, and gone wit
   assert.deepEqual(await sent(), []);
   await again();
   await client.waitForFunction((w) => window.__said.includes(w), words, { timeout: 5000 });
-  await client.tap('#more-toggle');
-  await client.tap('#more-toggle');
+  await client.keyboard.press('Control+Alt+Shift+KeyO');
+  await closePanel(client);
   await client.waitForTimeout(1500);
   const heard = await said();
   assert.match(heard.at(-2), /^Connected to /, 'heard before it');
@@ -503,7 +501,7 @@ test('the first-time help: after the card, beside the button, once, and gone wit
   await closeWithMenu(client);
   assert.equal(await shown(), false, 'after a tap on the button');
   // Not again with the next connection.
-  await client.tap('#connect');
+  await fromMenu(client, '#connect');
   await client.tap('#connect-big');
   await live(client);
   await host.waitForTimeout(500);
@@ -540,8 +538,11 @@ test('wherever the button is, the card, the list and the PC list leave it free, 
   await fromMenu(client, '#touch-fullscreen');
   await everywhere(async (where) => {
     await openMenu(client);
-    const [menu, button, stage] = await boxes(client, '#menu', BUTTON, '#stage');
+    const [menu, button, stage, disconnect] = await boxes(client, '#menu', BUTTON, '#stage', '#connect');
     assert.ok(apart(menu, button) && inside(menu, stage), `${where}, list: ${JSON.stringify([menu, button])}`);
+    // A finger that misses the button does not end the session.
+    const gap = Math.max(button.left - disconnect.right, disconnect.left - button.right, button.top - disconnect.bottom, disconnect.top - button.bottom);
+    assert.ok(gap >= 22, `${where}: Disconnect is ${gap} px from the button`);
     await client.tap('#touch-settings');
     const [more, hidden] = await boxes(client, '#more', BUTTON);
     assert.equal(hidden, null, `${where}: over Settings`);
@@ -611,6 +612,66 @@ test('the phone keyboard moves it up only as far as needed, and it comes back', 
   assert.deepEqual(errors, []);
 });
 
+test('two taps on it while the phone keyboard is up open and close the list, whatever moves under them', { timeout: 180000 }, async (t) => {
+  const page = await start(t);
+  const { client, host, errors, clear, sent } = page;
+  // As on iOS: the page is fitted to what the keyboard leaves, and gets the rest back 250 ms after
+  // the text field has lost the focus.
+  let keyboard = 0;
+  await client.evaluate(() => {
+    const input = document.getElementById('kbd-input');
+    const height = (px) => document.documentElement.style.setProperty('--app-height', px);
+    input.addEventListener('focus', () => height(`${window.__left}px`));
+    input.addEventListener('blur', () => setTimeout(() => height(''), 250));
+  });
+  const typing = async () => {
+    await client.evaluate((px) => { window.__left = window.innerHeight - px; }, keyboard);
+    await fromMenu(client, '#kbd-toggle');
+    await client.waitForTimeout(400);
+    return middle(client);
+  };
+  const under = ({ x, y }) => client.evaluate(([x, y]) => document.elementFromPoint(x, y)?.closest('#menu button, #menu select')?.id ?? '', [x, y]);
+  // The keyboards that put the button where each entry in its column will be, 30 px above them.
+  await openMenu(client);
+  const entries = await client.evaluate((x) => [...document.querySelectorAll('#menu :is(button, select)')].map((el) => [el.id, el.getBoundingClientRect()])
+    .filter(([, b]) => b.left < x && b.right > x).map(([id, b]) => [id, window.innerHeight - 30 - Math.round((b.top + b.bottom) / 2)]), (await middle(client)).x);
+  await closeWithMenu(client);
+  assert.ok(entries.length > 3 && entries[0][0] === 'connect', JSON.stringify(entries));
+  await clear();
+  for (const [entry, px] of entries) {
+    keyboard = px;
+    for (const gap of [250, 350, 700]) {
+      const at = await typing();
+      await client.touchscreen.tap(at.x, at.y);
+      await client.waitForTimeout(gap);
+      if (gap > 300) assert.equal(await under(at), entry);
+      await client.touchscreen.tap(at.x, at.y);
+      const where = `${entry}, ${gap} ms`;
+      await client.waitForTimeout(400);
+      assert.deepEqual([await isOpen(client, 'menu'), await isOpen(client, 'more'), await client.textContent('#status')], [false, false, 'Connected'], where);
+      assert.equal(await client.evaluate(() => document.activeElement.id), 'menu-button', where);
+    }
+  }
+  assert.deepEqual(await sent(), []);
+
+  // An entry elsewhere works at once.
+  [[, keyboard]] = entries;
+  let at = await typing();
+  await client.touchscreen.tap(at.x, at.y);
+  await client.waitForTimeout(350);
+  await client.tap('#mouse-toggle');
+  assert.equal(await client.textContent('#mouse-toggle'), 'Touch: Direct');
+  await closeWithMenu(client);
+  // And the one there does once the list has been still for a second.
+  at = await typing();
+  await client.touchscreen.tap(at.x, at.y);
+  await client.waitForTimeout(1400);
+  assert.equal(await under(at), 'connect');
+  await client.touchscreen.tap(at.x, at.y);
+  await client.waitForFunction(() => document.getElementById('stage-title').textContent === 'Not connected');
+  assert.deepEqual(errors, []);
+});
+
 test('a keyboard that leaves the window wider than tall does not count as turning the phone', { timeout: 90000 }, async (t) => {
   const page = await start(t);
   const { client, errors } = page;
@@ -646,13 +707,13 @@ test('Settings moves it to the other side at its usual height, and Reset forgets
   assert.deepEqual([b.right, b.bottom], [382, 804], 'damaged storage gives the usual place');
   await drag(page, 300, 300);
   const settings = async (button) => {
-    await client.tap('#more-toggle');
+    await openSettings(client);
     await client.tap(button);
-    await client.tap('#more-toggle');
+    await closePanel(client);
     return middle(client);
   };
   near(await settings('#menu-side'), { x: 30, y: 782 }, 'to the left');
-  assert.equal(await client.textContent('#status'), 'Menu button moved to the left');
+  assert.equal(await client.textContent('#message-line'), 'Menu button moved to the left');
   near(await settings('#menu-side'), { x: 360, y: 782 }, 'to the right');
   await drag(page, 60, 300);
   await client.setViewportSize(SIDEWAYS);

@@ -11,6 +11,11 @@ export async function fromMenu(client, entry) {
   await client.tap(entry);
 }
 
+// Settings and Files, from the list and by their own button.
+export const openSettings = (client) => fromMenu(client, '#touch-settings');
+export const openFiles = (client) => fromMenu(client, '#files-toggle');
+export const closePanel = (client, panel = 'more') => client.tap(`#${panel}-close`);
+
 // Closes the list.
 export const closeWithMenu = (client) => client.tap('#menu-button');
 

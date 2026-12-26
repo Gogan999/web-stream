@@ -53,7 +53,12 @@ fn main() -> anyhow::Result<()> {
     }
     let split = args.iter().any(|a| a == "--split");
     args.retain(|a| a != "--split");
-    let opts = ServeOptions::parse(&args)?;
+    let mut opts = ServeOptions::parse(&args)?;
+    // A host whose media is for this PC alone keeps the page there too, so a test never listens on
+    // the network and Windows never asks about the firewall. The network half comes by here as well.
+    if !opts.ips.is_empty() && opts.ips.iter().all(|ip| ip.is_loopback()) {
+        opts.bind_ip = std::net::Ipv4Addr::LOCALHOST.into();
+    }
     let runtime = ws_host::footprint::multi_thread().build()?;
     if network_half {
         return runtime.block_on(split::network_half(opts));

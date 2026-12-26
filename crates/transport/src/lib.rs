@@ -16,7 +16,7 @@ mod remote;
 mod session;
 mod timer;
 
-pub use net::lan_ips;
+pub use net::{lan_ips, routed_lan_ips};
 pub use probe_log::listener as probe_listener;
 pub use remote::{Remote, RemoteCmd};
 

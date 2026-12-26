@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import { CODE, HOME, LINK, openPage } from '../lib/fake-page.js';
 
 const DEN = 'https://den.local:8443';
+const HOME_ID = '0123456789abcdef0123456789abcdef';
+const DEN_ID = 'fedcba9876543210fedcba9876543210';
 const page = await openPage({ pcs: { [HOME]: { paired: false } } });
 
 const lastRequest = () => page.requests.at(-1);
@@ -81,7 +83,7 @@ test('another PC is added by its address and a code, and gets the device token',
   assert.equal(page.text('add-trust-host'), 'den.local:8443');
   assert.equal(page.$('add-trust-ca').href, `${DEN}/ca.crt`);
 
-  page.pcs[DEN] = { paired: false };
+  page.pcs[DEN] = { paired: false, hostId: DEN_ID };
   await page.click('add-start');
   assert.equal(page.$('add-trust').hidden, true);
   assert.equal(page.text('add-msg'), 'Enter the code shown on den.local:8443 (valid 60 s).');
@@ -99,9 +101,12 @@ test('another PC is added by its address and a code, and gets the device token',
   await page.goLive();
   await page.host({ type: 'capabilities', hostName: 'DEN-PC' });
   assert.equal(savedPcs()[0].name, 'DEN-PC');
+  assert.equal(savedPcs()[0].hostId, DEN_ID);
+  assert.equal(page.saved('ws-host-local-id'), null, "it is not this page's own PC");
 });
 
 test('a pairing link of this PC pairs it without a code', async () => {
+  page.pcs[HOME].hostId = HOME_ID; // updated since the first connect, which found no id
   await page.click('pc-add');
   assert.equal(page.text('add-start'), 'Request code');
   await page.type('add-address', `${HOME}/#pair=${LINK}`);
@@ -111,6 +116,8 @@ test('a pairing link of this PC pairs it without a code', async () => {
   assert.equal(addForm(), false);
   assert.equal(page.socket.url, 'wss://pc.local:8443/ws');
   await page.goLive();
+  assert.equal(page.saved('ws-host-local-id'), HOME_ID);
+  assert.equal(savedPcs()[0].hostId, DEN_ID);
 });
 
 test('with two PCs the toolbar switches between them', async () => {
@@ -119,8 +126,16 @@ test('with two PCs the toolbar switches between them', async () => {
   assert.deepEqual(menu.options.map((o) => o.textContent), ['pc.local:8443', 'DEN-PC']);
   assert.equal(menu.value, 'local');
   const old = page.peer;
+  // Before the next socket opens, or the host would have both connections at once and send the old
+  // one, on a phone's data, what the new one asks for.
+  const sockets = page.sockets.length;
+  let closedAt = null;
+  const close = old.close.bind(old);
+  old.close = () => { closedAt ??= page.sockets.length; close(); };
   await page.choose('pc-quick', savedPcs()[0].id);
   assert.equal(old.connectionState, 'closed');
+  assert.equal(closedAt, sockets);
+  assert.equal(page.sockets.length, sockets + 1);
   assert.equal(page.socket.url, 'wss://den.local:8443/ws');
   assert.equal(page.text('stage-title'), 'Connecting to DEN-PC…');
 });
@@ -139,6 +154,7 @@ test('a PC that forgot this browser asks for a new code instead of failing again
   await submit('add-pc');
   assert.equal(savedPcs().length, 1);
   assert.equal(savedPcs()[0].token, 'token-1');
+  assert.equal(savedPcs()[0].hostId, DEN_ID, 'kept without a new welcome');
   await page.goLive();
 });
 

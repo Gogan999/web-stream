@@ -115,6 +115,10 @@ export class Session extends EventTarget {
     switch (msg.type) {
       case 'welcome':
         this.iceServers = Array.isArray(msg.ice_servers) ? msg.ice_servers : [];
+        // Hosts from before these fields leave them out.
+        this.dispatchEvent(new CustomEvent('welcome', {
+          detail: { hostId: msg.host_id ?? null, features: Array.isArray(msg.features) ? msg.features : [] },
+        }));
         break;
       case 'offer':
         await this.answer(msg.sdp);

@@ -1,9 +1,13 @@
 //! Pairing and signaling over a real socket.
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::TcpStream;
 use tokio_tungstenite::WebSocketStream;
@@ -11,7 +15,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use ws_proto::{ByeReason, ClientSignal, HostSignal};
-use ws_signaling::{Notice, SessionEvent, SignalingConfig, SignalingServer};
+use ws_signaling::{Notice, SessionEvent, SignalingConfig, SignalingServer, TlsSource};
 
 struct Http {
     status: u16,
@@ -95,6 +99,20 @@ async fn next_host_msg<
         if let Message::Text(t) = msg {
             return serde_json::from_str(&t).unwrap();
         }
+    }
+}
+
+/// The welcome of a host with this data folder, its id taken from the CA certificate there.
+fn welcome(data_dir: &Path) -> HostSignal {
+    let ca = CertificateDer::from_pem_file(data_dir.join("tls-ca-cert.pem")).unwrap();
+    let id = Sha256::digest(&ca)[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    HostSignal::Welcome {
+        ice_servers: vec![],
+        host_id: Some(id),
+        features: vec!["no-media".into()],
     }
 }
 
@@ -253,12 +271,7 @@ async fn pair_then_signal() {
 
     // Signaling.
     let mut ws = ws_connect(addr, &cookie).await.unwrap();
-    assert_eq!(
-        next_host_msg(&mut ws).await,
-        HostSignal::Welcome {
-            ice_servers: vec![]
-        }
-    );
+    assert_eq!(next_host_msg(&mut ws).await, welcome(dir.path()));
     let mut session = events.sessions.recv().await.unwrap();
     assert_eq!(session.device_name, "Test browser");
     assert_eq!(session.host.as_deref(), Some("127.0.0.1"));
@@ -291,12 +304,7 @@ async fn pair_then_signal() {
             reason: ByeReason::Replaced
         }
     );
-    assert_eq!(
-        next_host_msg(&mut ws2).await,
-        HostSignal::Welcome {
-            ice_servers: vec![]
-        }
-    );
+    assert_eq!(next_host_msg(&mut ws2).await, welcome(dir.path()));
     assert_eq!(session.recv().await, None);
     let mut session2 = events.sessions.recv().await.unwrap();
     assert!(session2.host.is_some());
@@ -321,12 +329,7 @@ async fn pair_then_signal() {
     let mut ws3 = ws_connect_with(addr, &cookie, &[("cf-connecting-ip", "198.51.100.9")])
         .await
         .unwrap();
-    assert_eq!(
-        next_host_msg(&mut ws3).await,
-        HostSignal::Welcome {
-            ice_servers: vec![]
-        }
-    );
+    assert_eq!(next_host_msg(&mut ws3).await, welcome(dir.path()));
     assert_eq!(
         session2.recv().await,
         Some(SessionEvent::Ended(ByeReason::Replaced))
@@ -464,6 +467,39 @@ async fn pairing_link_pairs_once() {
 }
 
 #[tokio::test]
+async fn a_host_with_a_certificate_from_elsewhere_sends_no_id() {
+    // Any certificate will do; this one another host made for itself.
+    let other = tempfile::tempdir().unwrap();
+    let any = "127.0.0.1:0".parse().unwrap();
+    SignalingServer::new(SignalingConfig::new(any, other.path().to_path_buf())).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = SignalingConfig::new(any, dir.path().to_path_buf());
+    config.tls = TlsSource::Files {
+        cert: other.path().join("tls-cert.pem"),
+        key: other.path().join("tls-key.pem"),
+    };
+    let (server, mut events) = SignalingServer::new(config).unwrap();
+    let router = server.router();
+    let handle = server.handle();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let origin = format!("https://{addr}");
+    let cookie = pair(addr, Some(&origin), &handle, &mut events).await;
+
+    let mut ws = ws_connect(addr, &cookie).await.unwrap();
+    assert_eq!(
+        next_host_msg(&mut ws).await,
+        HostSignal::Welcome {
+            ice_servers: vec![],
+            host_id: None,
+            features: vec!["no-media".into()],
+        }
+    );
+}
+
+#[tokio::test]
 async fn another_origin_pairs_for_a_token_and_signals_with_it() {
     let dir = tempfile::tempdir().unwrap();
     let config = SignalingConfig::new("127.0.0.1:0".parse().unwrap(), dir.path().to_path_buf());
@@ -542,6 +578,8 @@ async fn another_origin_pairs_for_a_token_and_signals_with_it() {
     session
         .send(HostSignal::Welcome {
             ice_servers: vec![],
+            host_id: None,
+            features: vec!["no-media".into()],
         })
         .await;
     assert!(matches!(
@@ -590,6 +628,33 @@ fn hear(
             }
             _ => {}
         }
+    }
+}
+
+#[tokio::test]
+async fn a_browser_can_ask_for_a_session_without_media() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = SignalingConfig::new("127.0.0.1:0".parse().unwrap(), dir.path().to_path_buf());
+    let (server, mut events) = SignalingServer::new(config).unwrap();
+    let router = server.router();
+    let handle = server.handle();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let origin = format!("https://{addr}");
+    let cookie = pair(addr, Some(&origin), &handle, &mut events).await;
+
+    for (query, no_media) in [("", false), ("?media=none", true), ("?media=all", false)] {
+        let mut req = format!("ws://{addr}/ws{query}")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert("Origin", origin.parse().unwrap());
+        req.headers_mut().insert("Cookie", cookie.parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        // The page learns that the host knows the query before it has to answer an offer.
+        assert_eq!(next_host_msg(&mut ws).await, welcome(dir.path()));
+        let session = events.sessions.recv().await.unwrap();
+        assert_eq!(session.no_media, no_media, "{query}");
     }
 }
 
@@ -832,9 +897,7 @@ async fn a_session_replaced_before_its_hand_over_never_reaches_the_host() {
     assert_eq!(
         heard,
         [
-            HostSignal::Welcome {
-                ice_servers: vec![]
-            },
+            welcome(dir.path()),
             HostSignal::Bye {
                 reason: ByeReason::Replaced
             }

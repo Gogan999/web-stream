@@ -268,13 +268,15 @@ test('where fullscreen is refused the page fills the window itself, with Setting
   page.$('scrim').fire('pointerup', { pointerType: 'touch', pointerId: 3 });
   await page.settle();
   assert.equal(page.has('more-open'), false);
-  // So does the menu button, which stays in sight.
+  // So does its own button, and Files has one too.
   await pick('touch-settings');
-  assert.equal(page.$('menu-button').getAttribute('aria-label'), 'Close settings');
-  await page.click('menu-button');
-  assert.deepEqual([page.has('more-open'), page.has('menu-open')], [false, false]);
-  assert.equal(page.$('menu-button').getAttribute('aria-label'), 'Menu');
-  assert.equal(page.document.activeElement.id, 'menu-button');
+  await page.click('more-close');
+  assert.equal(page.has('more-open'), false);
+  assert.equal(page.document.activeElement.id, 'menu-button', 'back to what opened it');
+  await page.click('files-toggle');
+  assert.equal(page.has('files-open'), true);
+  await page.click('files-close');
+  assert.equal(page.has('files-open'), false);
   await pick('touch-fullscreen');
   assert.equal(page.has('immersive'), false);
 });
@@ -348,6 +350,14 @@ test('the menu button counts as unused 3 s after its last use', async () => {
   assert.equal(button.classList.has('idle'), true);
   page.document.body.fire('keydown', { key: 'Escape' });
   assert.equal(button.classList.has('idle'), false);
+  // It comes back from behind Settings and Files at full strength.
+  for (const panel of ['more', 'files']) {
+    await page.click(`${panel}-toggle`);
+    await page.clock.advance(4000);
+    assert.equal(button.classList.has('idle'), true);
+    await page.click(`${panel}-close`);
+    assert.equal(button.classList.has('idle'), false, panel);
+  }
 });
 
 test('a drag opens nothing and is kept, apart from the stream settings; Reset forgets it', async () => {

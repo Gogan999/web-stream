@@ -256,14 +256,11 @@ test('with the button near the top the list goes below it; with no button, to th
   assert.deepEqual(listPlace({ ...desktop, listWidth: size.width, listHeight: 100 }), { left: 380, top: 8, maxHeight: 704 });
 });
 
-test('a panel over the stage leaves the button free, on the side where that costs less', () => {
-  const none = { top: 0, right: 0, bottom: 0, left: 0 };
-  const upright = { width: 390, height: 844, upright: true };
-  assert.deepEqual(buttonRoom({ button: { x: 360, y: 814 }, ...upright }), { ...none, bottom: 60 });
-  assert.deepEqual(buttonRoom({ button: { x: 30, y: 100 }, ...upright }), { ...none, top: 130 });
-  const sideways = { width: 844, height: 390, upright: false };
-  assert.deepEqual(buttonRoom({ button: { x: 806, y: 328 }, ...sideways }), { ...none, right: 68 });
-  assert.deepEqual(buttonRoom({ button: { x: 38, y: 42 }, ...sideways }), { ...none, left: 68 });
+test('upright the list of PCs leaves the button free, above or below it, where that costs less', () => {
+  const upright = { height: 844, upright: true };
+  assert.deepEqual(buttonRoom({ button: { x: 360, y: 814 }, ...upright }), { top: 0, bottom: 60 });
+  assert.deepEqual(buttonRoom({ button: { x: 30, y: 100 }, ...upright }), { top: 130, bottom: 0 });
+  assert.deepEqual(buttonRoom({ button: { x: 806, y: 328 }, height: 390, upright: false }), { top: 0, bottom: 0 });
 });
 
 const shown = (state) => ENTRIES.filter((e) => !entryLook(e, state, { open: false, hidden: false }).hidden).map((e) => e.id);
@@ -293,6 +290,6 @@ test('an open list keeps its entries: one that no longer applies goes grey, a ne
 
 test('the page has these entries, in this order', () => {
   const html = readFileSync(new URL('../../index.html', import.meta.url), 'utf8');
-  const list = html.slice(html.indexOf('<div id="menu"'), html.indexOf('<textarea id="kbd-input"'));
+  const list = html.slice(html.indexOf('<div id="menu"'), html.indexOf('<div id="files"'));
   assert.deepEqual([...list.matchAll(/<button id="([\w-]+)"/g)].map((m) => m[1]), ENTRIES.map((e) => e.id));
 });

@@ -680,7 +680,7 @@ const lineNow = (client) => client.evaluate(async () => {
   el.style.pointerEvents = '';
   return {
     ...line, text: el.textContent, onTop: top, stage: box('stage'),
-    others: Object.fromEntries(['menu-button', 'menu-help', 'gesture-card', 'keys'].map((id) => [id, box(id)])),
+    others: Object.fromEntries(['menu-button', 'menu-help', 'gesture-card', 'keys', 'set-head', 'more-close'].map((id) => [id, box(id)])),
   };
 });
 // In the middle at the top of the stage unless something is in the way, inside `safe`, touching nothing.
@@ -830,11 +830,20 @@ test('iPhone fill-window: a refused paste, a mic error and auto-tune show on the
   await fromMenu(client, '#touch-settings');
   await client.tap('label:has(> #mic)');
   await lineSays(client, '^Mic unavailable: Permission denied$');
-  checkLine(await lineNow(client), 'over Settings');
+  const over = await lineNow(client);
+  assert.ok(over.others['more-close'], 'Settings is not open');
+  checkLine(over, 'over Settings, clear of its Close button', { middle: false });
+  await client.tap('#more-close');
+  checkLine(await lineNow(client), 'back at the top with Settings closed');
+  // One that is already up makes way too.
+  await openMenu(client);
+  await share(host, LONG);
+  await client.tap('#touch-settings');
+  checkLine(await lineNow(client), 'there before Settings', { middle: false });
 
   await forget(client);
   await client.tap('#autotune');
-  await closeWithMenu(client);
+  await client.tap('#more-close');
   await lineSays(client, '^Auto-tune: trying ');
   const progress = await lineNow(client);
   checkLine(progress, 'progress');
@@ -844,7 +853,7 @@ test('iPhone fill-window: a refused paste, a mic error and auto-tune show on the
   await fromMenu(client, '#touch-settings');
   assert.equal((await lineNow(client)).onTop, false, 'progress does not cover Settings');
   await client.tap('#autotune');
-  await closeWithMenu(client);
+  await client.tap('#more-close');
   await lineSays(client, '^Auto-tune stopped, nothing kept$');
   assert.deepEqual(await said(client), ['Auto-tune stopped, nothing kept']);
 

@@ -42,7 +42,7 @@ const ui = {
   keyframeScale: $('keyframe-scale'), recoverDrops: $('recover-drops'), minScale: $('min-scale'),
   matchHost: $('match-host'), autoconnect: $('autoconnect'), autotune: $('autotune'), autotuneNote: $('autotune-note'), mic: $('mic'),
   audioKbps: $('audio-kbps'), audioFrame: $('audio-frame'),
-  moreToggle: $('more-toggle'), more: $('more'), kbdToggle: $('kbd-toggle'), keysToggle: $('keys-toggle'), keys: $('keys'),
+  moreToggle: $('more-toggle'), more: $('more'), moreClose: $('more-close'), filesClose: $('files-close'), kbdToggle: $('kbd-toggle'), keysToggle: $('keys-toggle'), keys: $('keys'),
   kbdInput: $('kbd-input'), touchFullscreen: $('touch-fullscreen'), view: $('view'), zoomReset: $('zoom-reset'), zoomPan: $('zoom-pan'),
   filesToggle: $('files-toggle'), files: $('files'), fileList: $('file-list'), fromHost: $('from-host'),
   toHost: $('to-host'), uploadPick: $('upload-pick'), uploadInput: $('upload-input'), uploadList: $('upload-list'),
@@ -1164,7 +1164,6 @@ function showFullscreenState() {
     closePanels();
     document.body.classList.toggle('immersive', on);
     // Only the stage's descendants show in fullscreen.
-    (on ? ui.stage : ui.bar).append(ui.more);
     (on ? ui.stage : document.body).append(ui.announce);
     ui.fsSettings.hidden = true;
     showStage();
@@ -1386,6 +1385,8 @@ function claimInput(opener) {
   ui.kbdInput.blur();
 }
 function setSettingsOpen(open, opener = null) {
+  // Every press on the page asks for it to be closed.
+  if (!open && openPanel() !== ui.more) return;
   if (open) {
     setMenuOpen(false);
     setFilesOpen(false);
@@ -1393,12 +1394,10 @@ function setSettingsOpen(open, opener = null) {
   }
   document.body.classList.toggle('more-open', open);
   for (const el of settingsOpeners) el.setAttribute('aria-expanded', String(open));
-  // In fullscreen on a touch screen nothing else closes it.
-  ui.menuButton.setAttribute('aria-label', open ? 'Close settings' : 'Menu');
+  panelMoved(open);
 }
 function setFilesOpen(open, opener = null) {
-  // Fullscreen shows only the stage, and the Files panel is not in it.
-  open &&= !document.body.classList.contains('immersive');
+  if (!open && openPanel() !== ui.files) return;
   if (open) {
     setMenuOpen(false);
     setSettingsOpen(false);
@@ -1406,9 +1405,14 @@ function setFilesOpen(open, opener = null) {
   }
   document.body.classList.toggle('files-open', open);
   ui.filesToggle.setAttribute('aria-expanded', String(open));
+  panelMoved(open);
+}
+// Settings or Files came or went, and the menu button with it.
+function panelMoved(open) {
+  placeLine();
+  if (!open) wakeMenuButton();
 }
 function setMenuOpen(open, opener = null) {
-  // Every press on the page asks for it to be closed.
   if (!open && openPanel() !== ui.menu) return;
   if (open) {
     setSettingsOpen(false);
@@ -1453,6 +1457,8 @@ function giveFocus(el) {
   el.focus({ preventScroll: true });
   markFocus(el);
 }
+// For whoever opened it without a pointer: a click from the keyboard or a screen reader counts no presses.
+const withoutPointer = (click) => !click.detail;
 function focusFirst(panel) {
   const [first] = controlsOf(panel);
   if (first) giveFocus(first);
@@ -1464,22 +1470,27 @@ function focusBack(opener) {
   giveFocus(opener?.getClientRects().length ? opener : ui.stage);
 }
 // The section shortcuts scroll the panel and move focus there, so Tab carries on from the section.
-const jumpRow = $('set-jump');
-jumpRow.addEventListener('click', (e) => {
+const settingsHead = $('set-head');
+$('set-jump').addEventListener('click', (e) => {
   const section = $(e.target.dataset.jump);
   if (!section) return;
-  ui.more.scrollTop = section.offsetTop - jumpRow.offsetHeight;
+  ui.more.scrollTop = section.offsetTop - settingsHead.offsetHeight;
   section.focus({ preventScroll: true });
 });
-// The panels' height limit is what the toolbar leaves of the window.
-new ResizeObserver(() => document.documentElement.style.setProperty('--bar-height', `${ui.bar.offsetHeight}px`)).observe(ui.bar);
-// Keeps a control focused by Shift+Tab out from under the sticky row, which may wrap.
-new ResizeObserver(() => ui.more.style.setProperty('--jump-height', `${jumpRow.offsetHeight}px`)).observe(jumpRow);
+// Keeps a control focused by Shift+Tab out from under the sticky head, whose row may wrap.
+new ResizeObserver(() => ui.more.style.setProperty('--head-height', `${settingsHead.offsetHeight}px`)).observe(settingsHead);
 for (const el of settingsOpeners) {
-  el.addEventListener('click', () => {
+  el.addEventListener('click', (e) => {
     const open = !document.body.classList.contains('more-open');
     setSettingsOpen(open, el);
     if (!open) focusBack(el);
+    else if (withoutPointer(e)) focusFirst(ui.more);
+  });
+}
+for (const el of [ui.moreClose, ui.filesClose]) {
+  el.addEventListener('click', () => {
+    closePanels();
+    focusBack(panelOpener);
   });
 }
 
@@ -1534,7 +1545,7 @@ function placeMenu(glide) {
   ui.menuButton.hidden = height < LEAST_PX;
   moveButton(press?.dragging ? dragPlace({ ...buttonAt, ...screen })
     : buttonPlace({ ...screen, place: uiState.button[heldNow(screen)] }));
-  const room = buttonRoom({ button: buttonAt, width, height, upright });
+  const room = buttonRoom({ button: buttonAt, height, upright });
   for (const [side, px] of Object.entries(room)) ui.stage.style.setProperty(`--button-${side}`, `${px}px`);
   ui.stage.dataset.buttonSide = buttonAt.x < width / 2 ? 'left' : 'right';
   if (!ui.menuHelp.hidden) {
@@ -1565,11 +1576,18 @@ function placeLine() {
   const blocks = [ui.gestureCard, ui.menuHelp, ui.keys].filter((el) => el.offsetWidth).map((el) => ({
     left: el.offsetLeft, top: el.offsetTop, right: el.offsetLeft + el.offsetWidth, bottom: el.offsetTop + el.offsetHeight,
   }));
-  if (isTouch() && !ui.menuButton.hidden) {
+  if (ui.menuButton.offsetWidth) {
     // Where it is going to: it may still be gliding there.
     const { x, y } = buttonAt;
     const r = BUTTON_PX / 2;
     blocks.push({ left: x - r, top: y - r, right: x + r, bottom: y + r });
+  }
+  // The name and the button at the top of Settings or Files.
+  const panel = openPanel();
+  const head = panel?.querySelector('.head');
+  if (head) {
+    const { offsetLeft: left, offsetTop: top } = panel;
+    blocks.push({ left, top, right: left + panel.offsetWidth, bottom: top + head.offsetHeight });
   }
   const at = linePlace({ ...onScreen, blocks, heightAt: (px) => {
     line.style.maxWidth = `${px}px`;
@@ -1690,7 +1708,7 @@ function wakeMenuButton() {
 }
 ui.menuButton.addEventListener('blur', wakeMenuButton);
 // A key held down presses once: its repeats would go on to what the press opened.
-for (const el of [ui.menuButton, ui.menu, ui.more]) {
+for (const el of [ui.menuButton, ui.menu, ui.more, ui.files, ui.filesToggle, ...settingsOpeners]) {
   el.addEventListener('keydown', (e) => { if (e.repeat && e.key === 'Enter') e.preventDefault(); });
 }
 function pressMenuButton() {
@@ -1754,10 +1772,11 @@ ui.stage.addEventListener('pointermove', (e) => {
   fsTimer = setTimeout(hideFsSettings, FS_LINGER_MS);
 });
 document.addEventListener('pointerlockchange', () => { if (document.pointerLockElement) ui.fsSettings.hidden = true; });
-ui.filesToggle.addEventListener('click', () => {
+ui.filesToggle.addEventListener('click', (e) => {
   const open = !document.body.classList.contains('files-open');
   setFilesOpen(open, ui.filesToggle);
   if (!open) focusBack(ui.filesToggle);
+  else if (withoutPointer(e)) focusFirst(ui.files);
 });
 // Pointers that went down on the scrim. A mouse drag that starts in a panel also comes up there.
 const scrimPresses = new Set();
@@ -1770,8 +1789,8 @@ document.addEventListener('pointerdown', (e) => {
   // A mouse released off the scrim left its entry behind.
   scrimPresses.delete(e.pointerId);
   const within = (...els) => els.some((el) => el.contains(e.target));
-  // The menu button closes on its click whatever is open.
-  if (!within(ui.more, ui.menuButton, ...settingsOpeners)) setSettingsOpen(false);
+  // What opens a panel also closes it, on its click.
+  if (!within(ui.more, ...settingsOpeners)) setSettingsOpen(false);
   if (!within(ui.files, ui.filesToggle)) setFilesOpen(false);
   if (!within(ui.menu, ui.menuButton)) setMenuOpen(false);
 }, { capture: true });
@@ -1794,10 +1813,12 @@ document.addEventListener('keydown', (e) => {
     closePanels();
     focusBack(panelOpener);
   } else if (e.key === 'Tab') {
-    // Round from one end of the panel to the other, and into it from wherever focus was left.
+    // Round from one end of the panel to the other, and into it from wherever focus was left. A click
+    // between the controls leaves it on the panel itself, from where Shift+Tab would go out.
     const controls = controlsOf(panel);
     const [end, next] = e.shiftKey ? [controls[0], controls.at(-1)] : [controls.at(-1), controls[0]];
-    if (document.activeElement !== end && panel.contains(document.activeElement)) return;
+    const at = document.activeElement;
+    if (at !== end && at !== panel && panel.contains(at)) return;
     e.preventDefault();
     next?.focus();
   }
@@ -1834,7 +1855,8 @@ ui.clipEnabled.disabled = true;
 ui.clipEnabled.addEventListener('change', () => clip.setEnabled(ui.clipEnabled.checked));
 ui.clipboard.addEventListener('click', () => clip.button());
 window.addEventListener('focus', () => clip.onFocus());
-ui.stage.addEventListener('focus', () => clip.onFocus());
+// A press beside an open panel focuses the stage too, before its release closes the panel.
+ui.stage.addEventListener('focus', () => { if (!openPanel()) clip.onFocus(); });
 ui.stage.addEventListener('pointerdown', () => clip.onGesture());
 // Type text on the host as Unicode, whatever its keyboard layout.
 function typeText(text) {
@@ -2290,11 +2312,14 @@ function showHostSilent() {
 // an answer there is neither a pairing form nor a connection. So the page's first question is asked
 // again after these waits, and then no more: the PC may well be off.
 const ASK_AGAIN_MS = [1000, 2000, 4000];
+// Requests can also take seconds to fail, so none starts this long after the first one did.
+const ASK_UNTIL_MS = 8000;
 
 async function askAtOpening() {
   const over = () => firstAsk.signal.aborted;
   // A connection to another PC doesn't wait for this one.
   let waits = target && settings.autoconnect && !pairingLink ? [] : ASK_AGAIN_MS;
+  const began = performance.now();
   for (let first = true; ; first = false) {
     try {
       const { paired } = await pairing.getSession();
@@ -2315,6 +2340,8 @@ async function askAtOpening() {
       if (/^(Timeout|Abort)Error$/.test(err.name) && !document.hidden) break;
     }
     if (over() || !waits.length) break;
+    // Not for a page out of sight: its one more try comes whenever it is back.
+    if (!document.hidden && performance.now() - began + waits[0] >= ASK_UNTIL_MS) break;
     if (first) {
       if (!target) setPhase('checking');
       renderPcs();

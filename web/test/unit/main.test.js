@@ -172,10 +172,10 @@ test('an open settings panel takes the keyboard from the host until Esc', async 
   assert.equal(page.document.activeElement.id, 'stage');
 });
 
-test('fullscreen takes the settings along and shows their button near the top edge', async () => {
+test('fullscreen has the settings and shows their button near the top edge', async () => {
   await page.click('fullscreen');
   assert.equal(page.text('fullscreen'), 'Exit fullscreen');
-  assert.equal(page.$('stage').contains(page.$('more')), true);
+  for (const panel of ['more', 'files']) assert.equal(page.$('stage').contains(page.$(panel)), true, `only the stage shows: ${panel}`);
   page.$('stage').fire('pointermove', { pointerType: 'mouse', clientY: 300 });
   assert.equal(page.$('fs-settings').hidden, true);
   page.$('stage').fire('pointermove', { pointerType: 'mouse', clientY: 10 });
@@ -184,7 +184,6 @@ test('fullscreen takes the settings along and shows their button near the top ed
   assert.equal(page.$('fs-settings').hidden, true);
   await page.click('fullscreen');
   assert.equal(page.text('fullscreen'), 'Fullscreen');
-  assert.equal(page.$('bar').contains(page.$('more')), true);
 });
 
 test('the toolbar shows a message for 8 s, then the connection again', async () => {
@@ -596,6 +595,35 @@ test('files dropped on the page are sent when the host takes them', async () => 
   assert.deepEqual(page.last('cancelUpload'), { type: 'cancelUpload', id: 1 });
   page.$('stage').fire('pointerdown', { pointerId: 1, pointerType: 'mouse' });
   assert.equal(page.has('files-open'), false, 'a click elsewhere closes the panel');
+  // In fullscreen too, where the host gets nothing while it is open.
+  await page.click('fullscreen');
+  page.takeInput();
+  page.$('stage').fire('drop', { dataTransfer: { types: ['Files'], files: [] } });
+  assert.equal(page.has('files-open'), true);
+  page.window.fire('keydown', { code: 'KeyA', key: 'a' });
+  page.window.fire('keyup', { code: 'KeyA', key: 'a' });
+  assert.deepEqual(page.takeInput(), [{ type: 'release-all' }]);
+  await page.click('files-close');
+  assert.equal(page.has('files-open'), false);
+  assert.equal(page.document.activeElement.id, 'stage', 'nothing on the page opened it');
+  await page.click('fullscreen');
+});
+
+test("a panel's Close button gives the focus back, and a key held on it presses nothing else", async () => {
+  for (const [panel, name] of [['more', 'Settings'], ['files', 'Files']]) {
+    const [toggle, close] = [`${panel}-toggle`, `${panel}-close`].map((id) => page.$(id));
+    assert.equal(close.getAttribute('aria-label'), `Close ${name}`);
+    toggle.focus();
+    await page.click(toggle.id);
+    assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+    close.focus();
+    assert.equal(close.fire('keydown', { key: 'Enter' }).defaultPrevented, false);
+    await page.click(close.id);
+    assert.equal(page.has(`${panel}-open`), false);
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(page.document.activeElement, toggle);
+    for (const el of [close, toggle]) assert.equal(el.fire('keydown', { key: 'Enter', repeat: true }).defaultPrevented, true, el.id);
+  }
 });
 
 test('the mic is sent while it is on; a refused one turns itself off', async () => {

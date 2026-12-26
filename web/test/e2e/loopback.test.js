@@ -192,7 +192,13 @@ test('client streams from mock host, sends input and switches display', { timeou
   const clipLog = (await hostLog()).slice(clipFrom);
   const setAt = clipLog.findIndex((e) => e.type === 'setClipboard');
   const vAt = clipLog.findIndex((e) => e.type === 'key' && e.usage === 0x19 && e.down);
-  assert.ok(setAt >= 0 && setAt < vAt, 'the clipboard is set before V goes down: ' + JSON.stringify(clipLog.map((e) => e.type)));
+  const setFirst = setAt >= 0 && setAt < vAt;
+  // Seen to fail once and not since, so it says what the browser allowed.
+  const clipState = setFirst ? null : await client.evaluate(async () => ({
+    readText: await navigator.clipboard.readText().catch(String),
+    permission: (await navigator.permissions.query({ name: 'clipboard-read' })).state,
+  }));
+  assert.ok(setFirst, 'the clipboard is set before V goes down: ' + JSON.stringify({ log: clipLog.map((e) => e.type), ...clipState }));
   assert.equal(await host.evaluate(() => window.mockClipboard), 'typed on the client \u4e16');
   // The setting turns it all off.
   await client.click('#more-toggle');

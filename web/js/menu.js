@@ -72,16 +72,15 @@ export function placeAt({ x, y, ...screen }) {
   return { side: x < screen.width / 2 ? 'left' : 'right', y: clamp((y + (screen.windowTop ?? 0) - from) / Math.max(1, to - from), 0, 1) };
 }
 
-// What a panel that spans the stage leaves free for the button: above or below it upright, where
-// the button has less, and beside it sideways.
-export function buttonRoom({ button, width, height, upright }) {
-  const { x, y } = button;
-  const room = { top: 0, right: 0, bottom: 0, left: 0 };
-  if (upright && y < height / 2) room.top = y + RADIUS + GAP;
-  else if (upright) room.bottom = height - y + RADIUS + GAP;
-  else if (x < width / 2) room.left = x + RADIUS + GAP;
-  else room.right = width - x + RADIUS + GAP;
-  return room;
+// What the list of PCs, which spans the stage, leaves free for the button upright: above or below it,
+// where the button has less.
+export function buttonRoom({ button, height, upright }) {
+  const { y } = button;
+  const above = y < height / 2;
+  return {
+    top: upright && above ? y + RADIUS + GAP : 0,
+    bottom: upright && !above ? height - y + RADIUS + GAP : 0,
+  };
 }
 
 // Where the first-time help goes, `helpWidth` by `helpHeight`: beside the button, towards the middle.

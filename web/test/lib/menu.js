@@ -11,5 +11,16 @@ export async function fromMenu(client, entry) {
   await client.tap(entry);
 }
 
-// Closes the list, or Settings in fullscreen.
+// Closes the list.
 export const closeWithMenu = (client) => client.tap('#menu-button');
+
+// Opens Files as something dropped on the page does, with the toolbar and its button out of sight. The
+// host has to take files for that.
+export async function dropFiles(host, client) {
+  await host.evaluate(() => window.__control.send(JSON.stringify({ type: 'uploads', enabled: true, maxSize: 1 << 20 })));
+  await client.waitForSelector('#to-host:not([hidden])', { state: 'attached' });
+  await client.evaluate(() => {
+    document.getElementById('stage').dispatchEvent(Object.assign(new Event('drop', { bubbles: true, cancelable: true }), { dataTransfer: { types: ['Files'], files: [] } }));
+  });
+  await client.waitForSelector('#files', { state: 'visible', timeout: 3000 });
+}

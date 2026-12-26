@@ -32,8 +32,8 @@ const REPLACED_ON_PHONE = { fullscreen: 'touch-fullscreen', sas: 'keys-sas', 'mi
 const TOUCH_ONLY = ['menu-side'];
 
 const VIEWPORTS = [
-  { name: 'desktop', roots: ['bar'], context: { viewport: { width: 1280, height: 720 } } },
-  { name: 'phone', roots: ['bar', 'menu', 'keys'], context: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } },
+  { name: 'desktop', roots: ['bar', 'more', 'files'], context: { viewport: { width: 1280, height: 720 } } },
+  { name: 'phone', roots: ['bar', 'more', 'files', 'menu', 'keys'], context: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } },
 ];
 
 // A dev server, a mock host and a paired, connected client.
@@ -305,10 +305,6 @@ test('fullscreen settings: the shortcut frees a captured mouse, and nothing reac
   await client.keyboard.press('KeyA');
   assert.ok((await sent()).some((e) => e.type === 'key'), 'input resumes once it is closed');
 
-  // Out of fullscreen the panel is the toolbar's again.
-  await client.keyboard.press('Control+Alt+Shift+KeyF');
-  await client.waitForFunction(() => !document.body.classList.contains('immersive'));
-  assert.equal(await client.evaluate(() => document.getElementById('more').parentElement.id), 'bar');
   assert.deepEqual(errors, []);
 });
 

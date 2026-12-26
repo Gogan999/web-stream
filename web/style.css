@@ -14,7 +14,6 @@ html, body { margin: 0; height: 100%; background: #000; color: #ddd; font: 13px 
 body { display: flex; flex-direction: column; height: 100vh; height: var(--app-height, 100dvh); overscroll-behavior: none; }
 
 #bar { position: relative; z-index: 2; display: flex; align-items: center; gap: 8px; padding: max(4px, var(--sat)) max(8px, var(--sar)) 4px max(8px, var(--sal)); background: #1b1b1b; border-bottom: 1px solid #333; }
-/* The panels leave the toolbar for the stage in fullscreen (main.js), and look the same there. */
 :is(#bar, .panel) button, :is(#bar, .panel) select, #fs-settings { font: inherit; color: #eee; background: #2b2b2b; border: 1px solid #444; padding: 2px 8px; }
 :is(#bar, .panel) select { max-width: 160px; text-overflow: ellipsis; }
 :is(#bar, .panel) button:hover:not(:disabled), #fs-settings:hover { background: #383838; }
@@ -30,20 +29,25 @@ button:disabled, select:disabled, input:disabled { opacity: .4; cursor: not-allo
 #more-toggle[aria-expanded="true"], #files-toggle[aria-expanded="true"] { background: #3d4f6b; }
 #clipboard[data-pending="true"] { background: #2f6f3e; }
 
-/* Settings and Files dropdowns: a panel under the bar, over the stream, grouped by topic.
-   --bar-height follows the toolbar, which wraps on narrow screens (main.js). */
-.panel { display: none; position: absolute; z-index: 3; top: 100%; right: max(8px, var(--sar)); width: 300px; max-width: calc(100vw - 16px - var(--sar) - var(--sal)); max-height: calc(var(--app-height, 100dvh) - var(--bar-height, 48px) - max(4px, var(--sab))); overscroll-behavior: contain; overflow-y: auto; padding: 4px 10px 10px; background: #1b1b1b; border: 1px solid #444; box-shadow: 0 4px 16px rgba(0, 0, 0, .6); }
+/* Settings and Files: a panel over the stream, at the top of the stage, grouped by topic. */
+.panel { --top: 0px; display: none; position: absolute; z-index: 3; top: var(--top); right: max(8px, var(--sar)); width: 300px; max-width: calc(100vw - 16px - var(--sar) - var(--sal)); max-height: calc(100% - var(--top) - max(4px, var(--sab))); overscroll-behavior: contain; overflow-y: auto; padding: 4px 10px 10px; background: #1b1b1b; border: 1px solid #444; box-shadow: 0 4px 16px rgba(0, 0, 0, .6); }
 body.more-open #more, body.files-open #files, body.menu-open #menu { display: block; }
-/* In fullscreen, Settings leaves its button in sight: the desktop's above it, on a touch screen the
-   menu button, which closes it, below or beside it (main.js). */
-#stage > #more { --top: calc(max(6px, var(--sat)) + 42px); top: var(--top); max-height: calc(100% - var(--top) - max(6px, var(--sab))); }
-body.touch #stage > #more { --top: max(6px, var(--sat), var(--button-top, 0px)); --left: max(8px, var(--sal), var(--button-left, 0px)); --right: max(8px, var(--sar), var(--button-right, 0px)); right: var(--right); max-width: calc(100% - var(--left) - var(--right)); max-height: calc(100% - var(--top) - max(6px, var(--sab), var(--button-bottom, 0px))); }
+/* In fullscreen they stay inside the safe area, and with a mouse below the Settings button. */
+body.immersive .panel { --top: calc(max(6px, var(--sat)) + 42px); }
+body.immersive.touch .panel { --top: max(6px, var(--sat)); }
+/* What stays in sight while they scroll: the name, the button that closes them and, in Settings, the
+   row of shortcuts to its sections. */
+.panel .head { position: sticky; top: 0; z-index: 1; display: grid; grid-template: "title close" / 1fr auto; align-items: center; margin: 0 -10px; padding: 0 10px; background: #1b1b1b; border-bottom: 1px solid #333; }
+.panel .head .title { grid-area: title; font-size: 15px; color: #eee; }
+.panel .head .close { grid-area: close; margin: 5px 0; padding: 4px 10px; }
 .panel section { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 8px 0; border-bottom: 1px solid #2c2c2c; }
 .panel section:last-child { border-bottom: 0; }
 .panel h2 { margin: 0; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: #a8a8a8; }
-/* Settings: one scrolling list, with a row of shortcuts to its sections stuck to the top. */
-#more { width: 320px; padding-top: 0; scroll-padding-top: calc(var(--jump-height, 40px) + 4px); }
-#set-jump { position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; gap: 3px; margin: 0 -10px; padding: 6px 10px; background: #1b1b1b; border-bottom: 1px solid #333; }
+#more, #files { padding-top: 0; }
+/* Settings: one scrolling list. */
+#more { width: 320px; scroll-padding-top: calc(var(--head-height, 70px) + 4px); }
+#set-head { grid-template: "title close" "jump jump" / 1fr auto; }
+#set-jump { grid-area: jump; display: flex; flex-wrap: wrap; gap: 3px; padding: 0 0 6px; }
 #more #set-jump button { flex: 1 0 auto; font-size: 12px; padding: 4px 3px; }
 #more section { align-items: stretch; gap: 10px; }
 #more .setting { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }
@@ -144,7 +148,7 @@ body.immersive { --stage-top: var(--sat); }
 #menu-button.drag::before { background: rgba(61, 79, 107, .95); }
 /* Not used for a while (main.js), over a live picture: 36 px and faint. */
 @media not all and (prefers-contrast: more) {
-  body:not(.staged, .menu-open, .more-open) #menu-button.idle:is(.quiet, :not(:focus-visible, .keyed:focus))::before { background: rgb(30, 30, 30); opacity: .5; transform: scale(.82); }
+  body:not(.staged, .menu-open) #menu-button.idle:is(.quiet, :not(:focus-visible, .keyed:focus))::before { background: rgb(30, 30, 30); opacity: .5; transform: scale(.82); }
 }
 @media (prefers-reduced-motion: no-preference) {
   #menu-button.glide { transition: transform .15s ease-out; }
@@ -152,10 +156,10 @@ body.immersive { --stage-top: var(--sat); }
 }
 #menu-button svg { position: relative; display: block; width: 20px; height: 20px; margin: auto; stroke: #fff; stroke-width: 2; stroke-linecap: round; fill: none; }
 body.touch #menu-button { display: block; }
-/* In a window, Settings and Files cover the place and close from the toolbar. */
-body:not(.immersive):is(.more-open, .files-open) #menu-button { display: none; }
-/* It closes what is open. */
-body:not(.menu-open, .more-open) #menu-button .cross, body:is(.menu-open, .more-open) #menu-button .lines { display: none; }
+/* Settings and Files may take its place, and have a button of their own to close them. */
+body:is(.more-open, .files-open) #menu-button { display: none; }
+/* It closes its list. */
+body:not(.menu-open) #menu-button .cross, body.menu-open #menu-button .lines { display: none; }
 /* The first-time help beside it. A tap on it puts it away. */
 #menu-help { position: absolute; z-index: 1; width: 184px; padding: 8px 10px; font-size: 14px; line-height: 1.35; color: #eee; background: #263045; border: 1px solid #5d7399; border-radius: 8px; cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 body:is(.menu-open, .more-open, .files-open) #menu-help { display: none; }
@@ -199,10 +203,9 @@ body.page-zoomed :is(#view, #video, #video2, #menu-button, #menu-help, #menu, #k
 #message-line { position: absolute; z-index: 4; transform: translateX(-50%); width: max-content; padding: 7px 12px; font-size: 14px; line-height: 1.35; text-align: center; overflow-wrap: anywhere; color: #eee; background: rgba(27, 27, 27, .94); border: 1px solid #555; border-radius: 8px; pointer-events: none; }
 #message-line.progress { z-index: 2; }
 
-/* Over the stream and its keys while a panel is open: a tap or click there closes the panel and goes no further.
-   In fullscreen the Files panel is not shown, so nothing to close. */
+/* Over the stream and its keys while a panel is open: a tap or click there closes the panel and goes no further. */
 #scrim { display: none; position: absolute; inset: 0; z-index: 1; touch-action: none; -webkit-touch-callout: none; user-select: none; -webkit-user-select: none; }
-body.connected:is(.menu-open, .more-open) #scrim, body.connected.files-open:not(.immersive) #scrim { display: block; }
+body.connected:is(.menu-open, .more-open, .files-open) #scrim { display: block; }
 
 /* Desktop fullscreen: shown near the top edge. Clear of a maximized host window's own buttons. */
 #fs-settings { position: absolute; z-index: 2; top: max(6px, var(--stage-top, 0px)); right: 160px; min-height: 36px; padding: 6px 14px; }
@@ -213,7 +216,6 @@ body.fake-fs #bar { display: none; }
 /* Touch screens: controls get finger-sized, the panel spans a narrow screen, no hotkey hint. */
 @media (max-width: 480px) {
   .panel:not(#menu) { left: max(8px, var(--sal)); width: auto !important; }
-  body.touch #stage > #more { left: var(--left); }
   /* A phone's toolbar: shorter buttons, and the status takes a line of its own if it must. */
   #bar { flex-wrap: wrap; gap: 4px; }
   #status { flex: 1 1 60px; }
@@ -252,6 +254,13 @@ body.fake-fs #bar { display: none; }
   #status { flex-basis: 40px; }
   /* Also Settings > Display. */
   body.touch #display-quick { display: none; }
+}
+/* No height to spare: the shortcuts and the button that closes Settings share a row. */
+@media (max-width: 360px), (pointer: coarse) and (max-height: 500px) {
+  #set-head { grid-template: "jump close" / 1fr auto; align-items: start; column-gap: 8px; }
+  #set-head .title { display: none; }
+  #set-head .close { margin: 6px 0; }
+  #set-jump { padding: 6px 0; }
 }
 /* A phone held sideways: keep the stream. */
 @media (pointer: coarse) and (max-height: 500px) {

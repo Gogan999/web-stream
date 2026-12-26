@@ -399,14 +399,14 @@ test('after taps alone the button goes faint without a ring; a keyboard on it ke
   await closeWithMenu(client);
   await faint('closed by the button');
   await fromMenu(client, '#touch-settings');
-  await closeWithMenu(client);
-  await faint('Settings closed by the button');
+  await client.tap('#more-close');
+  await faint('Settings closed by its button');
   // The same for the other places script gives the focus to.
   await fromMenu(client, '#touch-settings');
   await client.tap('[data-jump="set-audio"]');
   const ring = () => client.evaluate(() => [document.activeElement.id, getComputedStyle(document.activeElement).outlineStyle]);
   assert.deepEqual(await ring(), ['set-audio', 'none']);
-  await closeWithMenu(client);
+  await client.tap('#more-close');
   await fromMenu(client, '#touch-fullscreen');
   await client.tap('#more-toggle');
   await client.tap('#more-toggle');
@@ -511,12 +511,12 @@ test('the first-time help: after the card, beside the button, once, and gone wit
   assert.deepEqual(errors, []);
 });
 
-test('wherever the button is, the card, the list, Settings and the PC list leave it free', { timeout: 180000 }, async (t) => {
+test('wherever the button is, the card, the list and the PC list leave it free, and Settings has the whole stage', { timeout: 180000 }, async (t) => {
   const page = await start(t, PHONE, { card: true });
   const { client, errors } = page;
   await client.waitForSelector(CARD);
   const everywhere = async (check) => {
-    // The last one is so small that Settings spans it.
+    // The last one is so small that the card and the list have little room.
     for (const [width, height] of [...SIZES, [480, 320]]) {
       await client.setViewportSize({ width, height });
       for (const right of [false, true]) {
@@ -543,12 +543,12 @@ test('wherever the button is, the card, the list, Settings and the PC list leave
     const [menu, button, stage] = await boxes(client, '#menu', BUTTON, '#stage');
     assert.ok(apart(menu, button) && inside(menu, stage), `${where}, list: ${JSON.stringify([menu, button])}`);
     await client.tap('#touch-settings');
-    const [more, still] = await boxes(client, '#more', BUTTON);
-    assert.deepEqual(still, button, `${where}: the cross stays where the finger was`);
-    assert.ok(apart(more, still) && inside(more, stage), `${where}, Settings: ${JSON.stringify([more, still])}`);
-    assert.ok(more.right - more.left >= 300 && more.bottom - more.top >= 230, `${where}, Settings: ${JSON.stringify(more)}`);
-    await closeWithMenu(client);
+    const [more, hidden] = await boxes(client, '#more', BUTTON);
+    assert.equal(hidden, null, `${where}: over Settings`);
+    assert.ok(inside(more, stage) && more.right - more.left >= 300 && more.bottom - more.top >= stage.bottom - stage.top - 13, `${where}, Settings: ${JSON.stringify(more)}`);
+    await client.tap('#more-close');
     assert.equal(await isOpen(client, 'more'), false, where);
+    assert.deepEqual(await boxes(client, BUTTON), [button], `${where}: back where it was`);
   });
   await fromMenu(client, '#touch-fullscreen');
   // Not connected, with three PCs saved beside this one: everything there can be scrolled clear of it.

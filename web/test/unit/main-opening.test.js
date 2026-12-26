@@ -84,6 +84,25 @@ test('a PC that is off is asked four times in 7 s, then said to be unreachable, 
   assert.equal(page.form(), true);
 });
 
+test('no request starts 8 s after the first, however long each takes to fail', async () => {
+  // The first request is lost at once; the others take their time.
+  for (const [takes, times, end] of [[3000, [0, 1000, 6000], 9000], [4999, [0, 1000, 7999], 12_998], [5000, [0, 1000], 6000]]) {
+    const page = await open();
+    const asked = [0];
+    page.fetch = async () => {
+      asked.push(page.clock.now);
+      await new Promise((r) => { setTimeout(r, takes); });
+      throw new TypeError('Failed to fetch');
+    };
+    await page.clock.advance(end - 1);
+    assert.equal(page.text('stage-title'), 'Checking the PC…');
+    await page.clock.advance(1);
+    assert.equal(page.text('stage-title'), "Can't reach pc.local:8443");
+    await page.clock.advance(60_000);
+    assert.deepEqual(asked, times);
+  }
+});
+
 test('a PC that stays silent for a whole request is not asked again', async () => {
   // The first request is lost at once; the second gets no answer until its time is up.
   const page = await open();
@@ -241,6 +260,19 @@ test('a hidden page stops asking, and asks once more when it is back', async () 
     await page.clock.advance(600_000);
     assert.equal(page.asked(), 2, 'once');
   }
+});
+
+test('a request that fails late and out of sight still leaves one more for when the page is back', async () => {
+  const page = await open();
+  const release = page.hold();
+  await page.clock.advance(1000);
+  await page.show(false);
+  await page.clock.advance(10_000);
+  await release();
+  page.up(false);
+  await page.show(true);
+  assert.equal(page.asked(), 3);
+  assert.equal(page.form(), true);
 });
 
 test('a page that goes out of sight with a request on its way waits after it', async () => {

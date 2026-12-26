@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { chromium } from 'playwright';
 import { startDevServer } from '../lib/dev-server.js';
-import { closeWithMenu, fromMenu, openMenu } from '../lib/menu.js';
+import { closeWithMenu, dropFiles, fromMenu, openMenu } from '../lib/menu.js';
 
 const ARGS = ['--autoplay-policy=no-user-gesture-required', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'];
 const DESKTOP = { viewport: { width: 1280, height: 720 } };
@@ -158,7 +158,7 @@ test('desktop: Settings and Files hold the keys, close on Esc and give focus bac
   await restOnStage();
   await keyArrives(page);
 
-  // Fullscreen: Files is not part of it, so it closes and holds nothing.
+  // Going into fullscreen closes a panel, which then holds nothing.
   await client.click('#files-toggle');
   await client.keyboard.press('Control+Alt+Shift+KeyF');
   await client.waitForFunction(() => document.body.classList.contains('immersive'));
@@ -281,23 +281,25 @@ for (const { name, context, fake, fullscreen } of TOUCH) {
     await share(host, client);
     await press('#gesture-ok');
     if (fullscreen) await enterFullscreen(client, press, '#touch-fullscreen');
-    // Each panel, the button that closes it and, where that is not the one, how it opens.
+    // Each panel, what has the focus after it, the button that closes it and how it opens. A drop
+    // opened Files, so the stage has the focus after it.
     const panels = [
-      ['menu', 'menu-button'],
-      ...(fullscreen ? [['more', 'menu-button', () => fromMenu(client, '#touch-settings')]] : [['more', 'more-toggle'], ['files', 'files-toggle']]),
+      ['menu', 'menu-button', 'menu-button'],
+      ...(fullscreen ? [['more', 'menu-button', 'more-close', () => fromMenu(client, '#touch-settings')], ['files', 'stage', 'files-close', () => dropFiles(host, client)]]
+        : [['more', 'more-toggle', 'more-toggle'], ['files', 'files-toggle', 'files-toggle']]),
     ];
     const { width, height } = context.viewport;
-    for (const [panel, toggle, open = () => press(`#${toggle}`)] of panels) {
+    for (const [panel, back, close, open = () => press(`#${back}`)] of panels) {
       await client.touchscreen.tap(width / 2, height / 2);
       await fromMenu(client, '#kbd-toggle');
       assert.equal(await focused(client), 'kbd-input');
       await open();
       await panelKeys(page, panel, `${name} ${panel}`);
-      assert.equal(await focused(client), toggle);
+      assert.equal(await focused(client), back);
       await open();
-      await press(`#${toggle}`);
+      await press(`#${close}`);
       assert.equal(await isOpen(client, panel), false);
-      assert.equal(await focused(client), toggle);
+      assert.equal(await focused(client), back);
 
       // A tap on the stream beside the panel closes it and brings up no keyboard.
       await open();
@@ -308,6 +310,155 @@ for (const { name, context, fake, fullscreen } of TOUCH) {
     assert.deepEqual(errors, []);
   });
 }
+
+// The panels' own Close button: at the top at every size, however far they are scrolled.
+const CLOSING = [
+  { name: 'phone', context: PHONE, sizes: [[320, 568], [390, 844], [844, 390], [667, 375], [568, 320]] },
+  { name: 'iPhone fill-window', context: PHONE, fake: true, fullscreen: true, sizes: [[320, 568], [390, 844], [844, 390], [667, 375], [568, 320]] },
+  { name: 'desktop window', context: DESKTOP, sizes: [[1280, 720], [800, 400]] },
+  { name: 'desktop fullscreen', context: DESKTOP, fullscreen: true, sizes: [[1280, 720]] },
+];
+for (const { name, context, fake, fullscreen, sizes } of CLOSING) {
+  test(`${name}: Settings and Files keep their Close button in sight, and it closes them`, { timeout: 120000 }, async (t) => {
+    const { host, client, errors, press, clear, sent } = await start(t, context, { fake });
+    const touch = !!context.hasTouch;
+    // Enough of them to scroll.
+    await host.evaluate(() => { for (let i = 1; i <= 30; i++) window.mockShareFile(i, `file ${i}.txt`, 'hi'); });
+    await client.waitForFunction(() => document.getElementById('files-toggle').textContent === 'Files (30)');
+    if (touch) await press('#gesture-ok');
+    if (fullscreen) await enterFullscreen(client, press, touch ? '#touch-fullscreen' : '#fullscreen');
+    await client.waitForTimeout(300);
+    for (const [width, height] of sizes) {
+      if (!fullscreen || touch) await client.setViewportSize({ width, height });
+      const open = {
+        more: () => (!fullscreen ? press('#more-toggle') : touch ? fromMenu(client, '#touch-settings') : client.keyboard.press('Control+Alt+Shift+KeyO')),
+        files: () => (fullscreen ? dropFiles(host, client) : press('#files-toggle')),
+      };
+      for (const panel of ['more', 'files']) {
+        const where = `${name} ${width}x${height}, ${panel}`;
+        await clear();
+        await open[panel]();
+        await client.waitForSelector(`#${panel}`, { state: 'visible', timeout: 3000 });
+        assert.equal(await client.isVisible('#menu-button'), false, where);
+        for (const end of [false, true]) {
+          const seen = await client.evaluate(async ([panel, end]) => {
+            const el = document.getElementById(panel);
+            el.scrollTop = end ? el.scrollHeight : 0;
+            await new Promise((r) => { requestAnimationFrame(() => requestAnimationFrame(r)); });
+            const close = document.getElementById(`${panel}-close`);
+            const b = close.getBoundingClientRect();
+            return {
+              scrolled: el.scrollTop > 50,
+              onTop: [[0.1, 0.1], [0.5, 0.5], [0.9, 0.9]].every(([x, y]) => document.elementFromPoint(b.left + b.width * x, b.top + b.height * y) === close),
+              big: b.width >= 43.5 && b.height >= 43.5,
+              fits: el.scrollWidth <= el.clientWidth,
+              // One row on a phone held sideways.
+              low: !document.body.classList.contains('touch') || innerHeight > 500 || close.parentElement.offsetHeight <= 60,
+            };
+          }, [panel, end]);
+          assert.deepEqual(seen, { scrolled: end, onTop: true, big: touch, fits: true, low: true }, where);
+        }
+        await press(`#${panel}-close`);
+        assert.equal(await isOpen(client, panel), false, where);
+        assert.equal(await client.isVisible('#menu-button'), touch, where);
+        await client.waitForTimeout(200);
+        // Only there does a shortcut open Settings, and the keys it starts with go out.
+        const shortcut = fullscreen && !touch && panel === 'more';
+        assert.deepEqual((await sent()).filter((e) => !shortcut || e.type !== 'key'), [], where);
+      }
+    }
+    assert.deepEqual(errors, []);
+  });
+}
+
+test('desktop: a click between the controls of a panel does not share the clipboard, closing it does', { timeout: 90000 }, async (t) => {
+  const { host, client, errors, clear } = await start(t, DESKTOP);
+  await client.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await client.evaluate(() => { document.getElementById('mouse-mode').value = 'absolute'; document.getElementById('mouse-mode').dispatchEvent(new Event('change')); });
+  const shared = async () => {
+    await client.waitForTimeout(400);
+    return (await host.evaluate(() => window.mockLog)).filter((e) => e.type === 'setClipboard').map((e) => e.text);
+  };
+  await client.mouse.move(300, 400);
+  await client.keyboard.press('Control+Alt+Shift+KeyO');
+  await client.evaluate(() => navigator.clipboard.writeText('copied here'));
+  await clear();
+  await client.click('#set-head .title');
+  assert.equal(await focused(client), 'more');
+  assert.deepEqual(await shared(), []);
+  // Tab goes on into the panel from there.
+  await client.keyboard.press('Tab');
+  assert.equal(await client.evaluate(() => document.getElementById('more').contains(document.activeElement)), true);
+  // Opened with a shortcut, it gives the focus back to the stage.
+  await client.keyboard.press('Escape');
+  assert.equal(await focused(client), 'stage');
+  assert.deepEqual(await shared(), ['copied here']);
+  // A press beside the panel focuses the stage while it is still open.
+  await client.keyboard.press('Control+Alt+Shift+KeyO');
+  await client.click('#set-head .title');
+  await client.evaluate(() => navigator.clipboard.writeText('copied later'));
+  await client.mouse.move(300, 400);
+  await client.mouse.down();
+  assert.equal(await focused(client), 'stage');
+  assert.equal(await isOpen(client, 'more'), true);
+  assert.deepEqual(await shared(), ['copied here']);
+  await client.mouse.up();
+  await client.waitForSelector('#more', { state: 'hidden' });
+  assert.deepEqual(errors, []);
+});
+
+test('desktop: after a click between its controls a panel scrolls with the keys, and Tab stays in it', { timeout: 90000 }, async (t) => {
+  const { host, client, errors, clear, sent } = await start(t, DESKTOP);
+  await host.evaluate(() => { for (let i = 1; i <= 60; i++) window.mockShareFile(i, `file ${i}.txt`, 'hi'); });
+  await client.waitForFunction(() => document.getElementById('files-toggle').textContent === 'Files (60)');
+  await clear();
+  for (const panel of ['files', 'more']) {
+    await client.click(`#${panel}-toggle`);
+    for (const [key, into] of [['Tab', 0], ['Shift+Tab', -1]]) {
+      await client.click(`#${panel} .title`);
+      assert.equal(await focused(client), panel);
+      await client.keyboard.press(key);
+      assert.equal(await client.evaluate(([id, into]) => {
+        const controls = [...document.getElementById(id).querySelectorAll('button, select, input')].filter((el) => !el.disabled && el.getClientRects().length);
+        return document.activeElement === controls.at(into);
+      }, [panel, into]), true, `${panel}: ${key} is at ${await focused(client)}`);
+    }
+    await client.evaluate((id) => { document.getElementById(id).scrollTop = 0; }, panel);
+    await client.click(`#${panel} .title`);
+    await client.keyboard.press('PageDown');
+    await client.waitForFunction((id) => document.getElementById(id).scrollTop > 100, panel, { timeout: 3000 });
+    await client.keyboard.press('Escape');
+    assert.deepEqual(await sent(), [], panel);
+  }
+  assert.deepEqual(errors, []);
+});
+
+test('desktop: opened without a pointer, Settings and Files take the focus', { timeout: 90000 }, async (t) => {
+  const { host, client, errors, clear, sent } = await start(t, DESKTOP);
+  await share(host, client);
+  await clear();
+  for (const panel of ['more', 'files']) {
+    const toggle = `${panel}-toggle`;
+    for (const by of ['Enter', 'Space', 'screen reader']) {
+      const where = `${panel}, ${by}`;
+      await client.focus(`#${toggle}`);
+      // A screen reader sends a click and nothing else.
+      if (by === 'screen reader') await client.evaluate((id) => document.getElementById(id).click(), toggle);
+      else await client.keyboard.press(by);
+      assert.equal(await isOpen(client, panel), true, where);
+      assert.equal(await client.evaluate((id) => document.activeElement === document.querySelector(`#${id} button`), panel), true, `${where}: at ${await focused(client)}`);
+      await client.keyboard.press('Escape');
+      assert.equal(await focused(client), toggle, where);
+    }
+    // The mouse leaves it on the button.
+    await client.click(`#${toggle}`);
+    assert.equal(await isOpen(client, panel), true);
+    assert.equal(await focused(client), toggle);
+    await client.click(`#${toggle}`);
+  }
+  assert.deepEqual(await sent(), []);
+  assert.deepEqual(errors, []);
+});
 
 // The extra keys type on the host. Where a panel leaves them in sight, a tap only closes it.
 const TYPING = [
@@ -337,13 +488,14 @@ for (const { name, context, fake, fullscreen } of TYPING) {
     const tried = [];
     const panels = [
       ['menu', '#menu-button'],
-      ...(fullscreen ? [['more', '#menu-button', () => fromMenu(client, '#touch-settings')]] : [['more', '#more-toggle'], ['files', '#files-toggle']]),
+      ...(fullscreen ? [['more', '#more-close', () => fromMenu(client, '#touch-settings')], ['files', '#files-close', () => dropFiles(host, client)]]
+        : [['more', '#more-toggle'], ['files', '#files-toggle']]),
     ];
-    for (const [panel, toggle, open = () => press(toggle)] of panels) {
+    for (const [panel, close, open = () => press(close)] of panels) {
       await open();
       const [target] = await exposed();
       if (!target) {
-        await press(toggle);
+        await press(close);
         continue;
       }
       const where = `${name} ${panel}`;

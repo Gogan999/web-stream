@@ -4,17 +4,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { startDevServer } from '../lib/dev-server.js';
-import { fromMenu, openMenu } from '../lib/menu.js';
+import { dropFiles, fromMenu, openMenu } from '../lib/menu.js';
 
 const DESKTOP = { viewport: { width: 1280, height: 720 } };
 // Sideways, so the stream shows beside the panel.
 const PHONE = { viewport: { width: 844, height: 390 }, isMobile: true, hasTouch: true };
 const MODES = [
   { name: 'desktop window', context: DESKTOP, panels: ['more', 'files'] },
-  { name: 'desktop fullscreen', context: DESKTOP, fullscreen: true, panels: ['more'] },
+  { name: 'desktop fullscreen', context: DESKTOP, fullscreen: true, panels: ['more', 'files'] },
   { name: 'touch window', context: PHONE, panels: ['more', 'files', 'menu'] },
-  { name: 'Android fullscreen', context: PHONE, fullscreen: true, panels: ['more', 'menu'] },
-  { name: 'iPhone fill-window', context: PHONE, fullscreen: true, fake: true, panels: ['more', 'menu'] },
+  { name: 'Android fullscreen', context: PHONE, fullscreen: true, panels: ['more', 'files', 'menu'] },
+  { name: 'iPhone fill-window', context: PHONE, fullscreen: true, fake: true, panels: ['more', 'files', 'menu'] },
 ];
 
 for (const { name, context, fullscreen, fake, panels } of MODES) {
@@ -85,6 +85,7 @@ for (const { name, context, fullscreen, fake, panels } of MODES) {
     };
     const open = async (panel) => {
       if (panel === 'menu') await openMenu(client);
+      else if (panel === 'files' && fullscreen) await dropFiles(host, client);
       else if (panel === 'files') await (touch ? client.tap('#files-toggle') : client.click('#files-toggle'));
       else if (!fullscreen) await (touch ? client.tap('#more-toggle') : client.click('#more-toggle'));
       else if (touch) await fromMenu(client, '#touch-settings');

@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { startDevServer } from '../lib/dev-server.js';
-import { closeWithMenu, fromMenu, openMenu } from '../lib/menu.js';
+import { closeWithMenu, dropFiles, fromMenu, openMenu } from '../lib/menu.js';
 
 const SIZES = [[320, 568], [390, 844], [844, 390], [667, 375], [1280, 720]];
 // A checkbox is tapped by its label. Links inside a sentence are exempt from a minimum size.
@@ -122,7 +122,12 @@ test('touch: target sizes, overflow and toolbar rows at phone and tablet sizes',
     await client.waitForFunction(() => document.body.classList.contains('immersive'));
     await fromMenu(client, '#touch-settings');
     await check(client, `${size} fullscreen settings`, 20);
-    await closeWithMenu(client);
+    await client.tap('#more-close');
+    await dropFiles(host, client);
+    await check(client, `${size} fullscreen files`, 2);
+    await client.tap('#files-close');
+    // The host takes files now, which put the button on the toolbar.
+    await client.evaluate(() => { document.getElementById('files-toggle').hidden = true; });
     await fromMenu(client, '#touch-fullscreen');
     await client.waitForFunction(() => !document.body.classList.contains('immersive'));
   }
@@ -202,8 +207,11 @@ test('touch: safe areas stay clear', { timeout: 90000 }, async (t) => {
     await openMenu(client);
     await clear('#menu, #menu button', insets, `${size} fill-window menu`);
     await client.tap('#touch-settings');
-    await clear('#more', insets, `${size} fill-window settings`);
-    await closeWithMenu(client);
+    await clear('#more, #more .head > *', insets, `${size} fill-window settings`);
+    await client.tap('#more-close');
+    await dropFiles(host, client);
+    await clear('#files, #files .head > *', insets, `${size} fill-window files`);
+    await client.tap('#files-close');
     await fromMenu(client, '#keys-toggle');
     await client.evaluate(() => document.getElementById('stats-toggle').click());
     await fromMenu(client, '#touch-fullscreen');
@@ -211,7 +219,7 @@ test('touch: safe areas stay clear', { timeout: 90000 }, async (t) => {
   assert.deepEqual(errors, []);
 });
 
-test('touch: one button over the stream, clear of the picture; its list and Settings leave it free', { timeout: 90000 }, async (t) => {
+test('touch: one button over the stream, clear of the picture; its list leaves it free, and Settings takes its place', { timeout: 90000 }, async (t) => {
   const { host, ctx, client, errors } = await start(t);
   await client.evaluate(() => { Element.prototype.requestFullscreen = () => Promise.reject(new Error('iPhone')); });
   const cdp = await ctx.newCDPSession(client);
@@ -252,14 +260,16 @@ test('touch: one button over the stream, clear of the picture; its list and Sett
         assert.equal(out, false, `${where}: the list is outside the safe area`);
         assert.equal(await client.evaluate(() => { const m = document.getElementById('menu'); return m.scrollHeight - m.clientHeight; }), 0, `${where}: the list scrolls`);
         await client.tap('#touch-settings');
-        if (fill) {
-          assert.equal(await over('#more', '#menu-button'), 0, `${where}: Settings are over the button`);
-          await closeWithMenu(client);
-        } else {
-          assert.equal(await client.isVisible('#menu-button'), false, where);
-          await client.tap('#more-toggle');
-        }
+        assert.equal(await client.isVisible('#menu-button'), false, where);
+        // Nearly the whole height that the toolbar and the safe area leave.
+        const left = await client.evaluate((i) => {
+          const s = document.getElementById('stage').getBoundingClientRect();
+          return s.bottom - i.bottom - Math.max(s.top, i.top) - document.getElementById('more').offsetHeight;
+        }, insets);
+        assert.ok(left >= 0 && left <= 12.5, `${where}: Settings leave ${left} px of the height`);
+        await client.tap('#more-close');
         assert.equal(await client.isVisible('#more'), false, where);
+        assert.equal(await client.isVisible('#menu-button'), true, where);
       }
       await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: NONE });
     }

@@ -35,13 +35,12 @@ use ws_audio::{Result, convert, encode};
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
-        )
-        .with_ansi(false)
-        .with_writer(std::io::stderr)
-        .init();
+    // As the service logs, listener for the bandwidth probes included: what that costs is heard here.
+    ws_host::logging::init(
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(std::io::stderr),
+    );
     let args: Vec<String> = std::env::args().skip(1).collect();
     let runtime = ws_host::footprint::multi_thread().build()?;
     match args.as_slice() {

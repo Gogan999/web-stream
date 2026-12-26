@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { BUTTON_PX, ENTRIES, LEAST_PX, buttonPlace, buttonRoom, dragPlace, entryLook, helpPlace, linePlace, lineTime, listPlace, listSize, placeAt } from '../../js/menu.js';
+import { BUTTON_PX, ENTRIES, LEAST_PX, barLook, buttonPlace, buttonRoom, disconnectSide, dragPlace, entryLook, helpPlace, linePlace, lineTime, listPlace, listSize, placeAt } from '../../js/menu.js';
 
 const NONE = { top: 0, right: 0, bottom: 0, left: 0 };
 const NOTCH = { top: 0, right: 47, bottom: 21, left: 47 };
@@ -264,19 +264,59 @@ test('upright the list of PCs leaves the button free, above or below it, where t
 });
 
 const shown = (state) => ENTRIES.filter((e) => !entryLook(e, state, { open: false, hidden: false }).hidden).map((e) => e.id);
-const LIVE = { live: true, retrying: false, touch: true, zoomed: false, clipboard: true };
-const TYPING = ['kbd-toggle', 'keys-toggle', 'touch-esc', 'touch-paste'];
+const LIVE = { session: true, live: true, retrying: false, touch: true, zoomed: false, clipboard: true, fullscreen: true };
+const TYPING = ['kbd-toggle', 'keys-toggle', 'touch-esc', 'touch-paste', 'clipboard'];
+const PC = ['mouse-toggle', 'mic-toggle'];
 const ALWAYS = ['touch-fullscreen', 'touch-settings'];
 
 test('the entries for each state', () => {
-  assert.deepEqual(shown(LIVE), [...TYPING, ...ALWAYS]);
-  assert.deepEqual(shown({ ...LIVE, zoomed: true }), ['zoom-reset', 'zoom-pan', ...TYPING, ...ALWAYS]);
-  assert.deepEqual(shown({ ...LIVE, clipboard: false }), [...TYPING.slice(0, 3), ...ALWAYS]);
-  assert.deepEqual(shown({ ...LIVE, touch: false }), ALWAYS, 'a mouse has a keyboard with it');
-  assert.deepEqual(shown({ ...LIVE, live: false }), ALWAYS);
-  const retrying = { ...LIVE, retrying: true };
-  assert.deepEqual(shown(retrying), [...TYPING, ...ALWAYS]);
-  assert.deepEqual(ENTRIES.filter((e) => entryLook(e, retrying, { open: false, hidden: false }).disabled).map((e) => e.id), TYPING.slice(0, 3));
+  assert.deepEqual(shown(LIVE), ['connect', ...TYPING, ...PC, ...ALWAYS]);
+  const everything = { ...LIVE, zoomed: true, displays: true, files: true, sas: true, pcs: true };
+  assert.deepEqual(shown(everything), ENTRIES.map((e) => e.id));
+  assert.deepEqual(shown({ ...LIVE, clipboard: false }), ['connect', ...TYPING.slice(0, 3), ...PC, ...ALWAYS]);
+  assert.deepEqual(shown({ ...LIVE, touch: false }), ['connect', 'clipboard', ...PC, ...ALWAYS], 'a mouse has a keyboard with it');
+  assert.deepEqual(shown({ ...everything, live: false }), ['connect', ...ALWAYS], 'connecting');
+  assert.deepEqual(shown({ ...everything, live: false, session: false }), ALWAYS, 'not connected');
+  assert.deepEqual(shown({ ...LIVE, live: false, session: false, fullscreen: false }), ['touch-settings'], 'an iPhone');
+  const retrying = { ...everything, retrying: true };
+  assert.deepEqual(shown(retrying), ENTRIES.map((e) => e.id));
+  const greyed = (s) => ENTRIES.filter((e) => entryLook(e, s, { open: false, hidden: false }).disabled).map((e) => e.id);
+  assert.deepEqual(greyed(retrying), TYPING.slice(0, 3));
+  assert.deepEqual(greyed({ ...everything, displayFixed: true }), ['display-quick']);
+});
+
+test('the toolbar shows its own controls whether connected or not, once they are of use', () => {
+  const bar = ENTRIES.filter((e) => e.bar);
+  const there = (s) => bar.filter((e) => !barLook(e, s).hidden).map((e) => e.id);
+  assert.deepEqual(there({}), ['connect', 'mouse-toggle', 'mic-toggle']);
+  assert.deepEqual(there({ clipboard: true, displays: true, files: true, sas: true, pcs: true }), bar.map((e) => e.id));
+  assert.equal(barLook(ENTRIES.find((e) => e.id === 'display-quick'), { displays: true, displayFixed: true }).disabled, true);
+});
+
+test('Disconnect is never beside the menu button', () => {
+  const at = (x, y, top) => disconnectSide({ button: { x, y }, width: 390, top });
+  assert.equal(at(360, 782, 260), 'right', 'the list above it');
+  assert.equal(at(360, 80, 110), 'left', 'the list below it');
+  assert.equal(at(30, 80, 110), 'right', 'the button on the left');
+  assert.equal(disconnectSide({ button: null, width: 1280, top: 8 }), 'right');
+  // Sideways the list is beside the button, as high as its middle allows.
+  for (const screen of SCREENS) {
+    for (const x of [30, screen.width - 30]) {
+      for (let y = 30; y <= screen.height - 30; y += 10) {
+        const button = { x, y };
+        const upright = screen.height > screen.width;
+        const { width: listWidth } = listSize({ ...screen, button, upright });
+        for (const listHeight of [110, 280, 480]) {
+          const list = listPlace({ ...screen, button, upright, listWidth, listHeight });
+          const side = disconnectSide({ button, width: screen.width, top: list.top });
+          // Its middle, being 100 by 44 in a head line 56 high.
+          const middle = { x: side === 'left' ? list.left + 58 : list.left + listWidth - 58, y: list.top + 28 };
+          const clear = Math.max(Math.abs(middle.x - x) - 50 - BUTTON_PX / 2, Math.abs(middle.y - y) - 22 - BUTTON_PX / 2);
+          assert.ok(clear >= BUTTON_PX / 2, `${JSON.stringify({ screen, button, listHeight })}: ${clear} px`);
+        }
+      }
+    }
+  }
 });
 
 test('an open list keeps its entries: one that no longer applies goes grey, a new one waits', () => {
@@ -288,8 +328,12 @@ test('an open list keeps its entries: one that no longer applies goes grey, a ne
   assert.deepEqual(entryLook(paste, LIVE, { open: false, hidden: true }), { hidden: false, disabled: false });
 });
 
-test('the page has these entries, in this order', () => {
+test('the page has these entries, in this order, the toolbar\'s own in the toolbar', () => {
   const html = readFileSync(new URL('../../index.html', import.meta.url), 'utf8');
-  const list = html.slice(html.indexOf('<div id="menu"'), html.indexOf('<div id="files"'));
-  assert.deepEqual([...list.matchAll(/<button id="([\w-]+)"/g)].map((m) => m[1]), ENTRIES.map((e) => e.id));
+  const ids = (from, to) => [...html.slice(html.indexOf(from), html.indexOf(to)).matchAll(/<(?:button|select) id="([\w-]+)"/g)].map((m) => m[1]);
+  const inList = ids('<div id="menu"', '<div id="files"');
+  assert.deepEqual(inList, ENTRIES.filter((e) => !e.bar).map((e) => e.id));
+  // The list has buttons of its own for the last two, and the PCs are at the other end.
+  const inBar = ids('<header id="bar"', '</header>').filter((id) => !['fullscreen', 'more-toggle', 'pc-quick'].includes(id));
+  assert.deepEqual(inBar, ENTRIES.filter((e) => e.bar && e.id !== 'pc-quick').map((e) => e.id));
 });

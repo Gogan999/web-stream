@@ -21,7 +21,7 @@ import { ClientReporter } from './telemetry.js';
 import { detectDecoders } from './decoders.js';
 import { stageView, phaseOf, UNSURE } from './connection.js';
 import { GESTURES, SLOP_PX } from './touch.js';
-import { BUTTON_PX, ENTRIES, LEAST_PX, buttonPlace, buttonRoom, dragPlace, entryLook, helpPlace, linePlace, lineTime, listPlace, listSize, placeAt } from './menu.js';
+import { BUTTON_PX, ENTRIES, LEAST_PX, barLook, buttonPlace, buttonRoom, disconnectSide, dragPlace, entryLook, helpPlace, linePlace, lineTime, listPlace, listSize, placeAt } from './menu.js';
 import { loadUi, saveUi } from './uistate.js';
 
 const $ = (id) => document.getElementById(id);
@@ -52,11 +52,14 @@ const ui = {
   addCode: $('add-code'), addConfirm: $('add-confirm'), addCancel: $('add-cancel'), addMsg: $('add-msg'),
   gestureList: $('gesture-list'), gestureHead: $('gesture-head'), gestureCard: $('gesture-card'), gestureTitle: $('gesture-title'), gestureRows: $('gesture-rows'), gestureOk: $('gesture-ok'),
   scrim: $('scrim'), touchSettings: $('touch-settings'), fsSettings: $('fs-settings'), bar: $('bar'), touchEsc: $('touch-esc'),
-  menuButton: $('menu-button'), menuHelp: $('menu-help'), menuSide: $('menu-side'), menu: $('menu'), safeArea: $('safe-area'), messageLine: $('message-line'),
+  menuButton: $('menu-button'), menuHelp: $('menu-help'), menuSide: $('menu-side'), menu: $('menu'), menuHead: $('menu-head'), menuPc: $('menu-pc'), safeArea: $('safe-area'), messageLine: $('message-line'),
   addTrust: $('add-trust'), addTrustHost: $('add-trust-host'), addTrustCa: $('add-trust-ca'), addTrustOpen: $('add-trust-open'),
 };
 
 const params = new URLSearchParams(location.search);
+// A phone or a tablet: it has no toolbar (style.css), and the toolbar's controls are in the menu
+// button's list.
+const coarse = matchMedia('(pointer: coarse)');
 const signalUrl = defaultSignalUrl();
 const diag = diagEnabled(params, settingsStore.pageStorage()) ? new DiagLog() : null;
 // Told what the pointer overlays draw, when the diag log is on.
@@ -122,12 +125,16 @@ let tuneWindow = null;
 let micTrack = null;
 let remoteUpdate = false;
 
-// Whether the toolbar can be seen. Without it, messages show on a line over the picture.
-const toolbarShown = () => !document.body.classList.contains('immersive');
+// A pairing form or Add a PC is up, in place of the stage.
+const formUp = () => ['unpaired', 'adding'].some((c) => document.body.classList.contains(c));
+// Whether the toolbar can be seen. Without it, messages show on a line over the picture. Phones have
+// one with a form only, for its status.
+const toolbarShown = () => !document.body.classList.contains('immersive') && (!coarse.matches || formUp());
 
 // The connection's state: the toolbar's words when there is nothing newer to say. `echo`: the stage
-// says it too, so a narrow screen drops it from the toolbar (style.css).
-let status = { text: ui.status.textContent, state: ui.status.dataset.state, echo: true };
+// says it too, so a narrow screen drops it from the toolbar (style.css). `aside`: not about the PC on
+// the stage.
+let status = { text: ui.status.textContent, state: ui.status.dataset.state, echo: true, aside: false };
 // The last message: { text, state, line, bar }, the last two being whether its time on the line and
 // in the toolbar is still running. `state` colours it, null for the connection's own colour.
 let message = null;
@@ -140,9 +147,9 @@ let progress = '';
 // toolbar, and the line would lie over the stage's own.
 let notice = '';
 
-// `aside`: not about the PC on the stage, so the stage leaves it out.
+// `aside`: the stage leaves it out.
 function setStatus(text, state, echo = false, aside = false) {
-  status = { text, state, echo };
+  status = { text, state, echo, aside };
   // "Connected" can wait until a message has been read; trouble can't.
   if (message && state !== 'connected') message.bar = false;
   showWords();
@@ -189,12 +196,20 @@ function showProgress(text) {
 // Puts the newest words in the toolbar, and those that are not the connection's state on the line.
 function showWords() {
   let words = status;
-  if (message?.bar) words = { text: message.text, state: message.state ?? status.state };
-  else if (progress && status.state === 'connected') words = { text: progress, state: 'connecting' };
+  if (ui.menuHead.contains(ui.status)) {
+    // Beside the PC's name it is only about the connection to that one. Another PC that does not
+    // answer is said to be so in the list of PCs.
+    if (status.aside) words = { text: 'Not connected', state: 'idle' };
+  } else if (message?.bar) {
+    words = { text: message.text, state: message.state ?? status.state };
+  } else if (progress && status.state === 'connected') {
+    words = { text: progress, state: 'connecting' };
+  }
   ui.status.textContent = words.text;
   ui.status.dataset.state = words.state;
   ui.status.toggleAttribute('data-echo', !!words.echo);
-  const staged = document.body.classList.contains('staged');
+  // Settings and Files cover the stage's words.
+  const staged = document.body.classList.contains('staged') && ![ui.more, ui.files].includes(openPanel());
   const line = toolbarShown() || staged ? '' : (message?.line ? message.text : progress);
   ui.messageLine.textContent = line;
   ui.messageLine.hidden = !line;
@@ -210,11 +225,21 @@ let announced = '';
 // A poor route, until it has been read out with the "Connected" it belongs to: right after it, or
 // right before, it would replace that or be replaced.
 let route = '';
+// Another PC was chosen in the list, and the connection to it has yet to come up or fail.
+let switching = false;
 function setPhase(phase, code = null, raw = '') {
   // What was said before is about the old state, but a message keeps its time.
   if (phase !== connection.phase || code !== connection.code) notice = message?.line ? message.text : '';
   connection = { phase, code, raw };
   showStage();
+  if (!switching || ['connecting', 'checking'].includes(phase)) return;
+  switching = false;
+  // The list has stayed open to show how it goes. Now the way on is under it, on the stage.
+  if (phase !== 'connected' && openPanel() === ui.menu) {
+    const inList = ui.menu.contains(document.activeElement);
+    setMenuOpen(false);
+    if (inList) focusBack(panelOpener);
+  }
 }
 // The gesture card comes up with the first picture on a touch screen, once per device: it counts
 // as seen as soon as it shows.
@@ -276,6 +301,7 @@ function showStage() {
     picture: hasPicture, name: pcName(), remote: isRemote(target), several: targets().length > 1,
   });
   ui.stageConnect.hidden = !view;
+  ui.menuPc.textContent = pcName();
   if (view) {
     ui.stageTitle.textContent = view.title;
     ui.stageDetail.textContent = view.detail;
@@ -313,14 +339,45 @@ function showStage() {
 }
 const retrying = () => connection.phase === 'interrupted' || connection.phase === 'reconnecting';
 const hostThere = () => connection.phase === 'connected' || retrying();
-// The list's entries for the state the page is in (menu.js).
+// What the PC offers, by its messages.
+let sasOffered = false;
+let filesOffered = false;
+// The list's entries and the toolbar's controls for the state the page is in (menu.js).
 function showEntries() {
   const open = openPanel() === ui.menu;
-  const state = { live: hostThere(), retrying: retrying(), touch: isTouch(), zoomed: zoom.zoomed, clipboard: clip.usable };
+  const state = {
+    session: document.body.classList.contains('connected'), live: hostThere(), retrying: retrying(), touch: isTouch(),
+    zoomed: zoom.zoomed, clipboard: clip.usable, files: filesOffered, sas: sasOffered, pcs: targets().length > 1,
+    displays: ui.display.options.length > 1, displayFixed: ui.display.disabled,
+    // iPhones have none, and need none: the picture has the whole window.
+    fullscreen: !!(document.fullscreenEnabled ?? document.webkitFullscreenEnabled) || document.body.classList.contains('immersive'),
+  };
   for (const entry of ENTRIES) {
-    const button = $(entry.id);
-    Object.assign(button, entryLook(entry, state, { open, hidden: button.hidden }));
+    const el = $(entry.id);
+    Object.assign(el, ui.bar.contains(el) ? barLook(entry, state) : entryLook(entry, state, { open, hidden: el.hidden }));
   }
+}
+// Each control there is once: where there is no toolbar its own are moved to the list, which keeps
+// their handlers. Only as the page opens or gets another kind of pointer, so nothing moves in use.
+const barControls = [...ui.bar.children];
+const menuGroups = [...ui.menu.children];
+function placeControls() {
+  if (coarse.matches) for (const { id, group } of ENTRIES) menuGroups[group].append($(id));
+  else ui.bar.append(...barControls);
+  ui.menuHead.hidden = !coarse.matches;
+  placeStatus();
+}
+// The status is all that a form leaves of the toolbar.
+function placeStatus() {
+  if (!coarse.matches) return;
+  if (formUp()) ui.bar.append(ui.status);
+  else ui.menuPc.after(ui.status);
+}
+// A form came or went, and with it a phone's toolbar.
+function formChanged() {
+  placeStatus();
+  showStage();
+  showWords();
 }
 // The keyboard and the extra keys type on the host, so they go when there is none.
 function showTouchKeys() {
@@ -341,14 +398,17 @@ for (const ev of ['playing', 'resize', 'emptied']) {
 
 // Connected (or connecting): the toolbar button disconnects.
 function showConnected(on) {
-  ui.connect.textContent = on ? 'Disconnect' : 'Connect';
+  // In the list it only ever disconnects: the stage has the button that connects.
+  ui.connect.textContent = on || coarse.matches ? 'Disconnect' : 'Connect';
   document.body.classList.toggle('connected', on);
+  showEntries();
 }
 
 // Hooks for the host's capabilities message (see capabilities.js).
 function setSasVisible(visible) {
-  ui.sas.hidden = !visible;
+  sasOffered = visible;
   $('keys-sas').hidden = !visible;
+  showEntries();
 }
 // Shown on the not-connected screen and in the title.
 function setHostName(name) {
@@ -764,9 +824,11 @@ function showMic() {
   ui.micToggle.setAttribute('aria-pressed', String(!!settings.mic));
 }
 // Mouse button: Game / Desktop, or Trackpad / Direct on a touch screen.
+const mouseLead = ui.mouseToggle.querySelector('.lead');
 function showMouseLabel() {
   const touch = document.body.classList.contains('touch');
   const relative = settings.mouseMode === 'relative';
+  mouseLead.textContent = coarse.matches ? 'Touch: ' : 'Mouse: ';
   ui.mouseLabel.textContent = touch ? (relative ? 'Trackpad' : 'Direct') : (relative ? 'Game' : 'Desktop');
   ui.mouseToggle.title = touch
     ? 'Trackpad: drag moves the pointer. Direct: the pointer goes where you touch.'
@@ -791,8 +853,7 @@ function showGestures(mode) {
 function syncQuickDisplay() {
   ui.displayQuick.replaceChildren(...[...ui.display.options].map((o) => o.cloneNode(true)));
   ui.displayQuick.value = ui.display.value;
-  ui.displayQuick.disabled = ui.display.disabled;
-  ui.displayQuick.hidden = ui.display.options.length < 2;
+  showEntries();
 }
 showSettings();
 
@@ -1409,7 +1470,7 @@ function setFilesOpen(open, opener = null) {
 }
 // Settings or Files came or went, and the menu button with it.
 function panelMoved(open) {
-  placeLine();
+  showWords();
   if (!open) wakeMenuButton();
 }
 function setMenuOpen(open, opener = null) {
@@ -1425,6 +1486,7 @@ function setMenuOpen(open, opener = null) {
     ui.menu.scrollTop = 0;
     placeMenu();
   } else {
+    opened = null;
     // What changed while it was open.
     showEntries();
     wakeMenuButton();
@@ -1457,10 +1519,13 @@ function giveFocus(el) {
   el.focus({ preventScroll: true });
   markFocus(el);
 }
-// For whoever opened it without a pointer: a click from the keyboard or a screen reader counts no presses.
-const withoutPointer = (click) => !click.detail;
+// For whoever opened it without a pointer: a click from the keyboard or a screen reader counts no
+// presses. In the list `press` says it better: VoiceOver's may count one, and a finger's counts none.
+const withoutPointer = (click) => press === null && (!click.detail || ui.menu.contains(click.target));
 function focusFirst(panel) {
-  const [first] = controlsOf(panel);
+  const controls = controlsOf(panel);
+  // Not Disconnect: a second Enter must not end the session.
+  const first = controls.find((el) => el !== ui.connect) ?? controls[0];
   if (first) giveFocus(first);
 }
 // After Esc or a panel's own button. A scrim tap moves no focus.
@@ -1564,9 +1629,11 @@ function placeMenu(glide) {
   // Its whole height, also while it scrolls: the content and the borders.
   const listHeight = menu.scrollHeight + menu.offsetHeight - menu.clientHeight;
   const list = listPlace({ button, width, height, safe, upright, listWidth: size.width, listHeight });
+  if (opened && (list.left !== opened.left || list.top !== opened.top)) Object.assign(opened, list, { moved: performance.now() });
   menu.style.left = `${list.left}px`;
   menu.style.top = `${list.top}px`;
   menu.style.maxHeight = `${list.maxHeight}px`;
+  ui.menuHead.dataset.disconnect = disconnectSide({ button, width, top: list.top });
 }
 // The message line, clear of what else is at the top of the stage.
 function placeLine() {
@@ -1582,7 +1649,7 @@ function placeLine() {
     const r = BUTTON_PX / 2;
     blocks.push({ left: x - r, top: y - r, right: x + r, bottom: y + r });
   }
-  // The name and the button at the top of Settings or Files.
+  // The name and the button at the top of the open panel.
   const panel = openPanel();
   const head = panel?.querySelector('.head');
   if (head) {
@@ -1607,7 +1674,8 @@ window.addEventListener('resize', placeMenu);
 // keyboard or a screen reader. The click does not say: Chromium counts none for a tap whose
 // pointerdown was prevented, as it does for a keyboard's.
 // `down`: not lifted yet. `moved`: too far for a tap. `dragging`: the button goes with it.
-// `done`: the button did its work as the finger lifted, so the click has none left.
+// `done`: the button did its work as the finger lifted, so the click has none left. `missed`: it is
+// the button's, but came down on the list (see `opened`).
 let press = null;
 let pressTimer = 0;
 // The click comes at once after the release, or not at all: the finger slid off, or was a second one.
@@ -1617,19 +1685,33 @@ function forgetPress() {
   clearTimeout(pressTimer);
   press = null;
 }
+// Where in the window the button was when a press on it opened the list, and when and where the list
+// was last placed. The phone keyboard goes as the list opens, and both move down: a second tap on the
+// same spot would press what is there now, which can be Disconnect. It is still meant for the button.
+let opened = null;
+const LIST_SETTLED_MS = 1000;
+const onOldSpot = (e) => !!opened && openPanel() === ui.menu && performance.now() - opened.moved < LIST_SETTLED_MS
+  && Math.hypot(e.clientX - opened.x, e.clientY - opened.y) <= BUTTON_PX / 2;
+document.addEventListener('pointerdown', (e) => {
+  // The click of the last one is not coming any more.
+  if (press && !press.down) forgetPress();
+  // The finger has gone on to something else.
+  if (!onOldSpot(e)) opened = null;
+}, { capture: true });
 for (const el of [ui.menuButton, ui.menu]) {
   el.addEventListener('pointerdown', (e) => {
     // The other mouse buttons press nothing.
     if (e.button) return;
-    const button = el === ui.menuButton;
+    const missed = el === ui.menu && onOldSpot(e);
+    const button = el === ui.menuButton || missed;
     // The first finger has the button, dragging or not.
     if (button && press?.button && press.down) return;
     forgetPress();
     press = {
-      id: e.pointerId, button, touch: e.pointerType !== 'mouse', down: true, moved: false, dragging: false, done: false,
+      id: e.pointerId, button, touch: e.pointerType !== 'mouse', down: true, moved: false, dragging: false, done: false, missed,
       x: e.clientX, y: e.clientY, from: buttonAt,
     };
-    if (!button) return;
+    if (!button || missed) return;
     ui.menuButton.setPointerCapture?.(e.pointerId);
     // Focused from a keyboard before, and now under a finger.
     if (document.activeElement === ui.menuButton) markFocus(ui.menuButton);
@@ -1675,6 +1757,7 @@ function finishDrag() {
 function endPress(e) {
   if (!press?.down || e.pointerId !== press.id) return;
   press.down = false;
+  if (press.missed && Math.hypot(e.clientX - press.x, e.clientY - press.y) >= SLOP_PX) press.moved = true;
   if (press.button) wakeMenuButton();
   finishDrag();
   if (e.type !== 'pointerup') {
@@ -1692,6 +1775,16 @@ document.addEventListener('pointerup', endPress);
 document.addEventListener('pointercancel', endPress);
 // Follows either; by itself where the browser took the pointer away.
 ui.menuButton.addEventListener('lostpointercapture', endPress);
+// A press that missed the button gives neither a click nor the browser's own menu to what it hit.
+document.addEventListener('click', (e) => {
+  if (!press?.missed || press.down) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  const { done, moved } = press;
+  forgetPress();
+  if (!done && !moved) pressMenuButton();
+}, { capture: true });
+ui.menu.addEventListener('touchend', (e) => { if (press?.missed) e.preventDefault(); });
 // A long press is a tap that took its time.
 ui.menuButton.addEventListener('contextmenu', (e) => e.preventDefault());
 
@@ -1718,6 +1811,7 @@ function pressMenuButton() {
     focusBack(ui.menuButton);
     return;
   }
+  if (press && onScreen) opened = { x: buttonAt.x, y: buttonAt.y + onScreen.windowTop, moved: performance.now() };
   setMenuOpen(true, ui.menuButton);
   // From a keyboard or a screen reader, on to the first entry.
   if (press === null) focusFirst(ui.menu);
@@ -1747,9 +1841,9 @@ ui.menu.addEventListener('click', (e) => {
   focusBack(panelOpener);
 }, { capture: true });
 // Whatever opened the list gets the focus back from Settings too.
-ui.touchSettings.addEventListener('click', () => {
+ui.touchSettings.addEventListener('click', (e) => {
   setSettingsOpen(true, panelOpener);
-  if (press === null) focusFirst(ui.more);
+  if (withoutPointer(e)) focusFirst(ui.more);
 });
 ui.touchEsc.addEventListener('click', () => input?.tapKey(hidUsage('Escape')));
 
@@ -1774,8 +1868,10 @@ ui.stage.addEventListener('pointermove', (e) => {
 document.addEventListener('pointerlockchange', () => { if (document.pointerLockElement) ui.fsSettings.hidden = true; });
 ui.filesToggle.addEventListener('click', (e) => {
   const open = !document.body.classList.contains('files-open');
-  setFilesOpen(open, ui.filesToggle);
-  if (!open) focusBack(ui.filesToggle);
+  // From the list, back to what opened that.
+  const opener = ui.menu.contains(ui.filesToggle) ? panelOpener : ui.filesToggle;
+  setFilesOpen(open, opener);
+  if (!open) focusBack(opener);
   else if (withoutPointer(e)) focusFirst(ui.files);
 });
 // Pointers that went down on the scrim. A mouse drag that starts in a panel also comes up there.
@@ -1842,14 +1938,17 @@ const clip = new ClipboardSync({
   sendControl: (msg) => session?.sendControl(msg),
   notify: (text) => say(text),
   onChange: () => {
-    ui.clipboard.hidden = !clip.usable;
     showEntries();
-    ui.clipboard.dataset.pending = String(clip.pending != null);
-    ui.clipboard.textContent = clip.pending != null ? 'Copy from PC' : 'Clipboard';
+    showClipboardLabel();
     ui.clipEnabled.checked = clip.enabled;
     ui.clipEnabled.disabled = !clip.available;
   },
 });
+function showClipboardLabel() {
+  ui.clipboard.dataset.pending = String(clip.pending != null);
+  // In the list it is next to Paste.
+  ui.clipboard.textContent = clip.pending != null ? 'Copy from PC' : coarse.matches ? 'Send clipboard' : 'Clipboard';
+}
 ui.clipEnabled.checked = clip.enabled;
 ui.clipEnabled.disabled = true;
 ui.clipEnabled.addEventListener('change', () => clip.setEnabled(ui.clipEnabled.checked));
@@ -1857,7 +1956,8 @@ ui.clipboard.addEventListener('click', () => clip.button());
 window.addEventListener('focus', () => clip.onFocus());
 // A press beside an open panel focuses the stage too, before its release closes the panel.
 ui.stage.addEventListener('focus', () => { if (!openPanel()) clip.onFocus(); });
-ui.stage.addEventListener('pointerdown', () => clip.onGesture());
+// Its own button does this on the click, and says so.
+ui.stage.addEventListener('pointerdown', (e) => { if (!ui.clipboard.contains(e.target)) clip.onGesture(); });
 // Type text on the host as Unicode, whatever its keyboard layout.
 function typeText(text) {
   for (const buf of P.text(text)) input?.rel(buf);
@@ -1889,9 +1989,10 @@ const fileRows = new Map();
 const uploadRows = new Map();
 function showFiles() {
   const list = files.list();
-  ui.filesToggle.hidden = list.length === 0 && !uploads.enabled;
+  filesOffered = list.length > 0 || uploads.enabled;
   ui.filesToggle.textContent = list.length ? `Files (${list.length})` : 'Files';
-  if (ui.filesToggle.hidden) setFilesOpen(false);
+  if (!filesOffered) setFilesOpen(false);
+  showEntries();
   ui.fromHost.hidden = list.length === 0;
   ui.toHost.hidden = !uploads.enabled;
   showRows(ui.fileList, fileRows, list, (f) => ({
@@ -2009,12 +2110,45 @@ const markTouch = () => {
   showPageZoom();
   showGestureCard();
 };
-if (matchMedia('(pointer: coarse)').matches) markTouch();
+if (coarse.matches) {
+  placeControls();
+  showConnected(false);
+  showClipboardLabel();
+  markTouch();
+}
 showPageZoom();
-document.addEventListener('pointerdown', (e) => { if (e.pointerType === 'touch') markTouch(); }, { capture: true });
+document.addEventListener('pointerdown', (e) => {
+  if (e.pointerType !== 'touch') return;
+  const first = !isTouch();
+  markTouch();
+  if (!first) return;
+  // The menu button is there now.
+  showStage();
+  showWords();
+}, { capture: true });
+// A tablet that gets a mouse or loses it.
+coarse.addEventListener('change', () => {
+  const focused = document.activeElement;
+  closePanels();
+  placeControls();
+  showConnected(document.body.classList.contains('connected'));
+  showClipboardLabel();
+  if (coarse.matches) markTouch();
+  else showMouseLabel();
+  showStage();
+  showWords();
+  // Moved, or gone with its toolbar or its panel.
+  if (focused?.getClientRects().length) focused.focus({ preventScroll: true });
+  else focusBack(ui.menuButton);
+});
 
 for (const el of [ui.menuButton, ui.menuHelp, ui.menu, ui.keys, ui.gestureCard]) {
-  for (const ev of ['pointerdown', 'mousedown']) el.addEventListener(ev, (e) => e.preventDefault());
+  for (const ev of ['pointerdown', 'mousedown']) {
+    el.addEventListener(ev, (e) => {
+      // A menu of the browser's own needs its press.
+      if (!e.target.closest('select') || press?.missed) e.preventDefault();
+    });
+  }
 }
 // Opens the keyboard on click, inside the tap's user activation.
 ui.kbdToggle.addEventListener('click', () => softKeys.show());
@@ -2140,7 +2274,6 @@ function renderPcs() {
     o.textContent = t.name;
     return o;
   }));
-  ui.pcQuick.hidden = list.length < 2;
   if (target) ui.pcQuick.value = target.id;
   ui.unpair.hidden = !target;
   showStage();
@@ -2248,7 +2381,9 @@ async function retryHost() {
 
 ui.pcQuick.addEventListener('change', () => {
   const t = pickTarget(ui.pcQuick.value);
-  if (t && t.id !== target?.id) connect(t);
+  if (!t || t.id === target?.id) return;
+  switching = ui.menu.contains(ui.pcQuick);
+  connect(t);
 });
 
 // Pairing this page's own host: the host sets an HttpOnly cookie once the code is confirmed.
@@ -2262,6 +2397,7 @@ function setPairForm(on) {
   }
   document.body.classList.toggle('unpaired', on);
   ui.pair.hidden = !on;
+  formChanged();
   if (!on && connection.phase === 'unpaired') setPhase('idle');
   if (on) {
     leaveFullscreen();
@@ -2477,6 +2613,7 @@ function showAddPc(address = '', message = '') {
   closePanels();
   document.body.classList.add('adding');
   ui.addPc.hidden = false;
+  formChanged();
   ui.addAddress.value = address ? hosts.hostLabel(address) : ui.addAddress.value;
   if (!ui.addDeviceName.value) ui.addDeviceName.value = pairing.defaultDeviceName();
   formMessage(ui.addMsg, message, true);
@@ -2489,6 +2626,7 @@ function hideAddPc() {
   document.body.classList.remove('adding');
   ui.addPc.hidden = true;
   adding = null;
+  formChanged();
 }
 
 function resetAddCode() {

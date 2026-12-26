@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { chromium, webkit, devices } from 'playwright';
-import { fromMenu } from '../lib/menu.js';
+import { closeWithMenu, fromMenu, openMenu } from '../lib/menu.js';
 
 const serverJs = fileURLToPath(new URL('../../dev/server.mjs', import.meta.url));
 const skip = process.env.E2E_WEBKIT !== '1' && 'set E2E_WEBKIT=1 to run in WebKit';
@@ -79,7 +79,7 @@ test('iPhone (WebKit): saved PCs, streaming, swapping and offline start', { skip
   await streaming(client);
 
   // A second PC, saved with its token.
-  await client.tap('#connect');
+  await fromMenu(client, '#connect');
   await client.tap('#pc-add');
   await client.fill('#add-address', baseB);
   await client.tap('#add-start');
@@ -91,11 +91,13 @@ test('iPhone (WebKit): saved PCs, streaming, swapping and offline start', { skip
   assert.equal(saved.length, 1);
   assert.ok(saved[0].token);
 
-  // Swap back and forth with the toolbar switcher.
+  // Swap back and forth in the list, which stays open for it.
+  await openMenu(client);
   await client.selectOption('#pc-quick', 'local');
   await streaming(client);
   await client.selectOption('#pc-quick', saved[0].id);
   await streaming(client);
+  await closeWithMenu(client);
 
   // The menu button and the on-screen keyboard row work in WebKit.
   assert.equal(await client.isVisible('#menu-button'), true);

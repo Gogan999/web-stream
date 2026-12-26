@@ -131,6 +131,13 @@ export function listPlace({ button, width, height, safe, upright, listWidth, lis
 // How long the message line shows `text`: as long as it takes to read, within limits.
 export const lineTime = (text) => clamp(text.length * 60, 5000, 12_000);
 
+// Which end of the list's head line Disconnect is at: the right, unless the button is beside that. The
+// tap that closes the list must not end the session when it misses. `top` is the list's.
+export function disconnectSide({ button, width, top }) {
+  const beside = button && button.x >= width / 2 && Math.abs(button.y - top - BUTTON_PX / 2) < 2 * BUTTON_PX;
+  return beside ? 'left' : 'right';
+}
+
 // The message line's widest, and the least it should have.
 const LINE_PX = 420;
 const LEAST_LINE_PX = 200;
@@ -169,18 +176,31 @@ export function linePlace({ width, height, safe, blocks, heightAt }) {
   return { x, top, maxWidth };
 }
 
-// The list's entries, by the id of their button in index.html and in its order. `live`: connected,
-// or trying to be again. `greyed`: shown but off. `stays`: the list stays open, to see the result.
+// The list's entries in its order, by the id of their control in index.html. `group`: which part of
+// the list it goes in, 0 being the head line. `live`: connected, or trying to be again. `greyed`:
+// shown but off. `stays`: the list stays open, to see the result. Those with `bar` are the toolbar's,
+// in the list only where there is no toolbar; it says when the toolbar shows them.
 const typing = (s) => s.live && s.touch;
+const always = () => true;
+const fromBar = (id, group, bar, more) => ({ id, group, bar, shows: (s) => s.live && bar(s), ...more });
 export const ENTRIES = [
-  { id: 'zoom-reset', shows: (s) => s.live && s.zoomed },
-  { id: 'zoom-pan', shows: (s) => s.live && s.zoomed, stays: true },
-  { id: 'kbd-toggle', shows: typing, greyed: (s) => s.retrying },
-  { id: 'keys-toggle', shows: typing, greyed: (s) => s.retrying },
-  { id: 'touch-esc', shows: typing, greyed: (s) => s.retrying },
-  { id: 'touch-paste', shows: (s) => typing(s) && s.clipboard },
-  { id: 'touch-fullscreen', shows: () => true },
-  { id: 'touch-settings', shows: () => true },
+  // Connecting counts too.
+  { id: 'connect', group: 0, bar: always, shows: (s) => s.session },
+  { id: 'zoom-reset', group: 1, shows: (s) => s.live && s.zoomed },
+  { id: 'zoom-pan', group: 1, shows: (s) => s.live && s.zoomed, stays: true },
+  { id: 'kbd-toggle', group: 2, shows: typing, greyed: (s) => s.retrying },
+  { id: 'keys-toggle', group: 2, shows: typing, greyed: (s) => s.retrying },
+  { id: 'touch-esc', group: 2, shows: typing, greyed: (s) => s.retrying },
+  { id: 'touch-paste', group: 2, shows: (s) => typing(s) && s.clipboard },
+  fromBar('clipboard', 2, (s) => s.clipboard),
+  fromBar('display-quick', 3, (s) => s.displays, { greyed: (s) => s.displayFixed, stays: true }),
+  fromBar('mouse-toggle', 3, always, { stays: true }),
+  fromBar('mic-toggle', 3, always, { stays: true }),
+  fromBar('files-toggle', 3, (s) => s.files),
+  fromBar('sas', 4, (s) => s.sas),
+  { id: 'touch-fullscreen', group: 4, shows: (s) => s.fullscreen },
+  { id: 'touch-settings', group: 4, shows: always },
+  fromBar('pc-quick', 4, (s) => s.pcs, { stays: true }),
 ];
 
 // How an entry looks in state `s`. While the list is open nothing moves under the finger: an entry
@@ -190,3 +210,6 @@ export function entryLook(entry, s, { open, hidden }) {
   const shows = entry.shows(s);
   return { hidden: open ? hidden : !shows, disabled: !!entry.greyed?.(s) || (open && !shows) };
 }
+
+// And one of the toolbar's own while it is there.
+export const barLook = (entry, s) => ({ hidden: !entry.bar(s), disabled: !!entry.greyed?.(s) });

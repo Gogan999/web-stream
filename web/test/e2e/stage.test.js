@@ -141,7 +141,8 @@ for (const { name, context, fake, fullscreen } of MODES) {
     }
     if (touch) assert.deepEqual(await keysOffered(), ['on', 'on']);
     const disconnect = async () => {
-      if (!fake && !fullscreen) await press('#connect');
+      if (touch) await fromMenu(client, '#connect');
+      else if (!fullscreen) await press('#connect');
       else await client.evaluate(() => document.getElementById('connect').click());
     };
 
@@ -212,9 +213,11 @@ for (const { name, context, fake, fullscreen } of MODES) {
     await host.waitForFunction(() => window.__control?.readyState === 'open');
     await forget(client);
     await host.evaluate(() => window.__control.send(JSON.stringify({ type: 'error', message: 'just so you know' })));
-    await client.waitForFunction(() => /just so you know/.test(document.getElementById('status').textContent));
-    assert.deepEqual(await said(client), fake || fullscreen ? ['Host: just so you know'] : []);
-    assert.equal(await client.isVisible('#message-line'), !!(fake || fullscreen));
+    const toolbar = !touch && !fullscreen;
+    await client.waitForFunction((id) => /just so you know/.test(document.getElementById(id).textContent), toolbar ? 'status' : 'message-line');
+    assert.deepEqual(await said(client), toolbar ? [] : ['Host: just so you know']);
+    assert.equal(await client.isVisible('#message-line'), !toolbar);
+    if (touch) assert.equal(await client.isVisible('#bar'), false);
     assert.equal(await client.isVisible('#stage-connect'), false);
 
     // Live, a press on the stream reaches the host as before.
@@ -423,15 +426,23 @@ for (const [what, answer] of [['answers', (route) => route.continue()], ['fails'
   });
 }
 
-test('phone: the toolbar leaves the state to the stage, and the PC is named once', { timeout: 90000 }, async (t) => {
+test('phone: only a form has the toolbar, for its status, and the PC is named once', { timeout: 90000 }, async (t) => {
   const { host, client, errors } = await start(t, PHONE);
-  assert.equal(await client.isVisible('#status'), true, 'the pairing form has only the toolbar');
+  const bar = async () => (await client.isVisible('#bar') ? client.$eval('#bar', (el) => [...el.children].filter((c) => c.checkVisibility()).map((c) => c.textContent).join()) : null);
+  assert.equal(await bar(), 'Not paired');
   await pair(host, client);
   await live(client);
-  assert.equal(await client.isVisible('#status'), true);
+  assert.equal(await bar(), null);
+  assert.deepEqual(await client.$eval('#video', (v) => { const b = v.getBoundingClientRect(); return [b.top, b.width, b.height]; }), [0, 390, 844], 'the picture has the whole window');
+  await openMenu(client);
+  assert.deepEqual(await client.$$eval('#menu-head > *', (els) => els.map((el) => el.innerText)), ['MOCK-PC', 'Connected', 'Disconnect']);
   await client.tap('#connect');
   await titled(client, '^Not connected$');
-  assert.equal(await client.isVisible('#status'), false);
+  assert.equal(await bar(), null);
+  await client.tap('#pc-add');
+  assert.equal(await bar(), 'Not connected');
+  await client.tap('#add-cancel');
+  assert.equal(await bar(), null);
   assert.equal(await client.isVisible('#pc-list'), true);
   assert.equal(await client.isVisible('#stage-host'), false);
   assert.deepEqual(errors, []);
@@ -444,7 +455,6 @@ test('phone: a host error sent while waiting for the picture is shown, and read 
   await pair(host, client);
   await titled(client, 'Waiting for the picture');
   await client.waitForFunction(() => document.getElementById('status').textContent === 'Connected');
-  assert.equal(await client.isVisible('#status'), false, 'the stage says it');
   await forget(client);
   const message = 'video is not available: no encoder for H.265 on this GPU, and H.264 failed to start (NV_ENC_ERR_UNSUPPORTED_PARAM)';
   const send = () => host.evaluate((message) => window.__control.send(JSON.stringify({ type: 'error', message })), message);
@@ -453,7 +463,7 @@ test('phone: a host error sent while waiting for the picture is shown, and read 
   await client.waitForSelector('#stage-raw', { state: 'visible' });
   await client.waitForTimeout(500);
   assert.equal(await client.textContent('#stage-raw'), `Host: ${message}`);
-  assert.equal(await client.isVisible('#status'), true);
+  assert.equal(await client.isVisible('#message-line'), false, 'the stage says it');
   const cut = await client.evaluate(() => {
     const el = document.getElementById('stage-raw');
     const box = el.getBoundingClientRect();
@@ -463,10 +473,9 @@ test('phone: a host error sent while waiting for the picture is shown, and read 
   assert.deepEqual(await said(client), [`Host: ${message}`]);
   if (SHOTS) await client.screenshot({ path: `${SHOTS}/phone-host-error.png` });
   // The next state starts clean.
-  await client.tap('#connect');
+  await fromMenu(client, '#connect');
   await titled(client, '^Not connected$');
   assert.equal(await client.isVisible('#stage-raw'), false);
-  assert.equal(await client.isVisible('#status'), false);
   assert.deepEqual(errors, []);
 });
 
@@ -513,7 +522,7 @@ test('pair form: the next step is marked, and disabled buttons look it', { timeo
   assert.deepEqual(errors, []);
 });
 
-test('phone: with a saved PC to show, "Host unreachable" stays on the toolbar', { timeout: 90000 }, async (t) => {
+test('phone: with a saved PC to show, only the list of PCs says that the page\'s own does not answer', { timeout: 90000 }, async (t) => {
   const { client, errors } = await start(t, PHONE);
   await client.addInitScript(() => {
     localStorage.setItem('ws-hosts', JSON.stringify([{ id: 'other', origin: 'https://10.0.0.2:8443', token: 'x', name: 'OTHER' }]));
@@ -521,11 +530,12 @@ test('phone: with a saved PC to show, "Host unreachable" stays on the toolbar', 
   });
   await client.route('**/api/session', (route) => route.abort());
   await client.reload();
-  await client.waitForFunction(() => document.getElementById('status').textContent === 'Host unreachable');
-  assert.equal(await client.isVisible('#status'), true);
-  // It is about the page's own PC, not the one on the stage.
-  assert.equal(await client.isVisible('#stage-title'), true);
+  await client.locator('#pc-list li', { hasText: 'Not reachable. Try again' }).waitFor();
+  // The stage and the list's head line are about the other one.
+  assert.equal(await client.textContent('#stage-title'), 'Not connected');
   assert.doesNotMatch(await client.textContent('#stage-connect'), /Host unreachable/);
+  await openMenu(client);
+  assert.deepEqual(await client.$$eval('#menu-head > *', (els) => els.filter((el) => el.checkVisibility()).map((el) => el.textContent)), ['OTHER', 'Not connected']);
   assert.deepEqual(errors, []);
 });
 
@@ -637,7 +647,7 @@ test('phone: a PC that has not answered yet is being checked, not offered for pa
   });
   await client.reload();
   // Connecting and cancelling draws the list while the page's own PC is still silent.
-  await client.locator('#connect').tap();
+  await client.locator('#connect-big').tap();
   const row = client.locator('#pc-list li', { hasText: 'Checking…' });
   await row.waitFor();
   assert.equal(await client.locator('#pc-list button', { hasText: /^Pair / }).count(), 0);
@@ -703,15 +713,15 @@ const lineSays = (client, words) => client.waitForFunction((w) => {
 const lineGone = (client) => client.waitForSelector('#message-line', { state: 'hidden', timeout: 10000 });
 let shared = 100;
 const share = (host, name) => host.evaluate(([id, name]) => window.mockShareFile(id, name, 'x'), [shared++, name]);
-const immersive = (client) => client.waitForFunction(() => document.body.classList.contains('immersive'));
 const LONG = 'a long name that needs more than one row on a phone held upright.txt';
 
-test('iPhone fill-window: the message line is clear of everything else at every size', { timeout: 90000 }, async (t) => {
-  const { host, ctx, client, errors } = await start(t, PHONE, true);
+test('phone: the message line is clear of everything else at every size', { timeout: 90000 }, async (t) => {
+  const { host, ctx, client, errors } = await start(t, PHONE);
   await pair(host, client);
   await live(client);
-  await fromMenu(client, '#touch-fullscreen');
-  await immersive(client);
+  // The first-time help goes with the button's first use.
+  await openMenu(client);
+  await closeWithMenu(client);
   const cdp = await ctx.newCDPSession(client);
   const everySize = async (where) => {
     for (const [width, height, safe] of [
@@ -749,9 +759,6 @@ test('iPhone fill-window: the message line is clear of everything else at every 
     await client.evaluate((side) => localStorage.setItem('ws-ui', JSON.stringify({ v: 1, button: { upright: { side, y: 0 }, sideways: { side, y: 0 } }, seen: { button: false } })), side);
     await client.reload();
     await live(client);
-    // Not from the list: the help goes with the button's first use.
-    await client.evaluate(() => document.getElementById('touch-fullscreen').click());
-    await immersive(client);
     for (const [width, height] of [[320, 568], [390, 844], [844, 390], [667, 375]]) {
       await client.setViewportSize({ width, height });
       await share(host, LONG);
@@ -774,8 +781,8 @@ test('iPhone fill-window: the message line is clear of everything else at every 
   assert.deepEqual(errors, []);
 });
 
-test('iPhone fill-window: a message shows 5 s, is read once, and a tap on it reaches the PC as if it were not there', { timeout: 90000 }, async (t) => {
-  const { host, client, errors } = await start(t, { ...PHONE, viewport: { width: 844, height: 390 } }, true);
+test('phone: a message shows 5 s, is read once, and a tap on it reaches the PC as if it were not there', { timeout: 90000 }, async (t) => {
+  const { host, client, errors } = await start(t, { ...PHONE, viewport: { width: 844, height: 390 } });
   await client.addInitScript(() => {
     localStorage.setItem('ws-gestures-seen', '1');
     localStorage.setItem('ws-stream-settings', JSON.stringify({ mouseMode: 'absolute' }));
@@ -784,9 +791,10 @@ test('iPhone fill-window: a message shows 5 s, is read once, and a tap on it rea
   await client.waitForSelector('#pair:not([hidden])');
   await pair(host, client);
   await live(client);
+  // The first-time help goes with the button's first use.
+  await openMenu(client);
+  await closeWithMenu(client);
   assert.equal(await client.isVisible('#message-line'), false);
-  await fromMenu(client, '#touch-fullscreen');
-  await immersive(client);
   const tapAt = async (x, y) => {
     await host.evaluate(() => { window.mockLog.length = 0; });
     await client.touchscreen.tap(x, y);
@@ -809,8 +817,8 @@ test('iPhone fill-window: a message shows 5 s, is read once, and a tap on it rea
   assert.deepEqual(errors, []);
 });
 
-test('iPhone fill-window: a refused paste, a mic error and auto-tune show on the line; the stage has its own words', { timeout: 90000 }, async (t) => {
-  const { host, client, errors } = await start(t, PHONE, true);
+test('phone: a refused paste, a mic error and auto-tune show on the line; the stage has its own words', { timeout: 90000 }, async (t) => {
+  const { host, client, errors } = await start(t, PHONE);
   await client.addInitScript(() => {
     localStorage.setItem('ws-gestures-seen', '1');
     navigator.clipboard.readText = () => Promise.reject(new Error('no'));
@@ -820,8 +828,6 @@ test('iPhone fill-window: a refused paste, a mic error and auto-tune show on the
   await client.waitForSelector('#pair:not([hidden])');
   await pair(host, client);
   await live(client);
-  await fromMenu(client, '#touch-fullscreen');
-  await immersive(client);
   await fromMenu(client, '#touch-paste');
   await lineSays(client, '^Allow clipboard access to paste$');
   checkLine(await lineNow(client), 'paste');

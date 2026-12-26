@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { chromium } from 'playwright';
 import { startDevServer } from '../lib/dev-server.js';
-import { closeWithMenu, dropFiles, fromMenu, openMenu } from '../lib/menu.js';
+import { closeWithMenu, dropFiles, fromMenu, openFiles, openMenu, openSettings } from '../lib/menu.js';
 
 const ARGS = ['--autoplay-policy=no-user-gesture-required', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'];
 const DESKTOP = { viewport: { width: 1280, height: 720 } };
@@ -281,25 +281,25 @@ for (const { name, context, fake, fullscreen } of TOUCH) {
     await share(host, client);
     await press('#gesture-ok');
     if (fullscreen) await enterFullscreen(client, press, '#touch-fullscreen');
-    // Each panel, what has the focus after it, the button that closes it and how it opens. A drop
-    // opened Files, so the stage has the focus after it.
+    // Each panel, the button that closes it and how it opens: all from the menu button, which has the
+    // focus after them.
     const panels = [
-      ['menu', 'menu-button', 'menu-button'],
-      ...(fullscreen ? [['more', 'menu-button', 'more-close', () => fromMenu(client, '#touch-settings')], ['files', 'stage', 'files-close', () => dropFiles(host, client)]]
-        : [['more', 'more-toggle', 'more-toggle'], ['files', 'files-toggle', 'files-toggle']]),
+      ['menu', 'menu-button', () => openMenu(client)],
+      ['more', 'more-close', () => openSettings(client)],
+      ['files', 'files-close', () => openFiles(client)],
     ];
     const { width, height } = context.viewport;
-    for (const [panel, back, close, open = () => press(`#${back}`)] of panels) {
+    for (const [panel, close, open] of panels) {
       await client.touchscreen.tap(width / 2, height / 2);
       await fromMenu(client, '#kbd-toggle');
       assert.equal(await focused(client), 'kbd-input');
       await open();
       await panelKeys(page, panel, `${name} ${panel}`);
-      assert.equal(await focused(client), back);
+      assert.equal(await focused(client), 'menu-button');
       await open();
       await press(`#${close}`);
       assert.equal(await isOpen(client, panel), false);
-      assert.equal(await focused(client), back);
+      assert.equal(await focused(client), 'menu-button');
 
       // A tap on the stream beside the panel closes it and brings up no keyboard.
       await open();
@@ -331,8 +331,8 @@ for (const { name, context, fake, fullscreen, sizes } of CLOSING) {
     for (const [width, height] of sizes) {
       if (!fullscreen || touch) await client.setViewportSize({ width, height });
       const open = {
-        more: () => (!fullscreen ? press('#more-toggle') : touch ? fromMenu(client, '#touch-settings') : client.keyboard.press('Control+Alt+Shift+KeyO')),
-        files: () => (fullscreen ? dropFiles(host, client) : press('#files-toggle')),
+        more: () => (touch ? openSettings(client) : fullscreen ? client.keyboard.press('Control+Alt+Shift+KeyO') : press('#more-toggle')),
+        files: () => (touch ? openFiles(client) : fullscreen ? dropFiles(host, client) : press('#files-toggle')),
       };
       for (const panel of ['more', 'files']) {
         const where = `${name} ${width}x${height}, ${panel}`;
@@ -487,11 +487,11 @@ for (const { name, context, fake, fullscreen } of TYPING) {
       .filter((p) => !p.covered));
     const tried = [];
     const panels = [
-      ['menu', '#menu-button'],
-      ...(fullscreen ? [['more', '#more-close', () => fromMenu(client, '#touch-settings')], ['files', '#files-close', () => dropFiles(host, client)]]
-        : [['more', '#more-toggle'], ['files', '#files-toggle']]),
+      ['menu', '#menu-button', () => openMenu(client)],
+      ['more', '#more-close', () => openSettings(client)],
+      ['files', '#files-close', () => openFiles(client)],
     ];
-    for (const [panel, close, open = () => press(close)] of panels) {
+    for (const [panel, close, open] of panels) {
       await open();
       const [target] = await exposed();
       if (!target) {
@@ -598,13 +598,13 @@ test('phone: every function is in the list, and only what it is for reaches the 
   await fromMenu(client, '#touch-settings');
   assert.equal(await isOpen(client, 'more'), true);
   assert.equal(await isOpen(client, 'menu'), false);
-  await press('#more-toggle');
+  await press('#more-close');
   await fromMenu(client, '#touch-fullscreen');
-  assert.equal(await client.isVisible('#bar'), false);
+  assert.equal(await client.evaluate(() => document.body.classList.contains('immersive')), true);
   await openMenu(client);
   assert.equal(await client.textContent('#touch-fullscreen'), 'Exit fullscreen');
   await press('#touch-fullscreen');
-  assert.equal(await client.isVisible('#bar'), true);
+  assert.equal(await client.evaluate(() => document.body.classList.contains('immersive')), false);
   await onlyLetGo('Extra keys off, Settings, Fullscreen');
 
   await client.evaluate(() => document.activeElement.blur());
@@ -627,16 +627,140 @@ test('phone: every function is in the list, and only what it is for reaches the 
   assert.deepEqual(errors, []);
 });
 
+for (const [name, context] of [['upright', PHONE], ['sideways', LANDSCAPE]]) {
+  test(`phone ${name}: what a desktop has on its toolbar works from the list`, { timeout: 90000 }, async (t) => {
+    const init = () => {
+      localStorage.setItem('ws-gestures-seen', '1');
+      navigator.mediaDevices.getUserMedia = async () => new AudioContext().createMediaStreamDestination().stream;
+      // iOS lets the page read the clipboard only while the tap is being handled.
+      let inTap = false;
+      window.addEventListener('click', () => { inTap = true; }, { capture: true });
+      window.addEventListener('click', () => { inTap = false; });
+      window.__reads = [];
+      const read = navigator.clipboard.readText.bind(navigator.clipboard);
+      navigator.clipboard.readText = () => { window.__reads.push(inTap); return read(); };
+    };
+    const { host, client, errors, clear } = await start(t, context, { init });
+    await client.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    // A second PC, whose connection comes to nothing once the test says so.
+    let fail;
+    await client.routeWebSocket(/127\.0\.0\.1:9\//, (ws) => { fail = () => ws.close(); });
+    await client.evaluate(() => localStorage.setItem('ws-hosts', JSON.stringify([{ id: 'other', origin: 'https://127.0.0.1:9', token: 'x', name: 'OTHER' }])));
+    await client.reload();
+    await live(client);
+    await client.waitForSelector('#display-quick:not([hidden])', { state: 'attached' });
+    await host.evaluate(() => window.__control.send(JSON.stringify({ type: 'capabilities', clipboard: true, sas: true, hostName: 'MOCK-PC', version: '0.0.0' })));
+    await share(host, client);
+    await client.waitForSelector('#sas:not([hidden])', { state: 'attached' });
+    assert.equal(await client.isVisible('#bar'), false);
+    const told = async (type) => (await host.waitForFunction((type) => window.mockLog.find((e) => e.ev === 'control' && e.type === type), type, { timeout: 5000 })).jsonValue();
+    const offered = () => client.$$eval('#menu :is(button, select)', (els) => els.filter((el) => el.checkVisibility()).map((el) => (el.tagName === 'SELECT' ? el.id : el.textContent)));
+
+    // These stay in the list, to see what came of it.
+    await clear();
+    await openMenu(client);
+    assert.deepEqual(await offered(), ['Disconnect', 'Keyboard', 'Extra keys', 'Esc', 'Paste', 'Send clipboard', 'display-quick', 'Touch: Trackpad', 'Mic', 'Files (1)', 'Ctrl+Alt+Del', 'Fullscreen', 'Settings', 'pc-quick']);
+    await client.selectOption('#display-quick', '1');
+    assert.equal((await told('selectDisplay')).id, 1);
+    await client.tap('#mouse-toggle');
+    assert.equal(await client.textContent('#mouse-toggle'), 'Touch: Direct');
+    await client.tap('#mic-toggle');
+    assert.equal((await told('setMicEnabled')).enabled, true);
+    assert.equal(await client.getAttribute('#mic-toggle', 'aria-pressed'), 'true');
+    assert.equal(await isOpen(client, 'menu'), true);
+
+    // These close it.
+    await client.tap('#sas');
+    await told('secureAttention');
+    assert.equal(await isOpen(client, 'menu'), false);
+    await client.evaluate(() => navigator.clipboard.writeText('from the phone'));
+    await client.evaluate(() => { window.__reads.length = 0; });
+    await fromMenu(client, '#clipboard');
+    assert.equal((await told('setClipboard')).text, 'from the phone');
+    assert.equal(await isOpen(client, 'menu'), false);
+    await fromMenu(client, '#touch-paste');
+    await host.waitForFunction(() => window.mockLog.some((e) => e.type === 'key' && e.usage === 0x19), null, { timeout: 5000 });
+    assert.deepEqual(await client.evaluate(() => window.__reads), [true, true]);
+    await openFiles(client);
+    assert.deepEqual([await isOpen(client, 'menu'), await client.locator('#files').getByText('note.txt').isVisible()], [false, true]);
+    await client.tap('#files-close');
+
+    await openMenu(client);
+    await client.selectOption('#pc-quick', 'other');
+    await client.waitForFunction(() => /OTHER/.test(document.getElementById('stage-title').textContent), null, { timeout: 5000 });
+    assert.deepEqual([await isOpen(client, 'menu'), await client.textContent('#menu-pc')], [true, 'OTHER'], 'open while it connects');
+    // Out of the way of the stage's button and its PCs once that has failed.
+    await client.waitForTimeout(300);
+    assert.equal(await isOpen(client, 'menu'), true);
+    await fail();
+    await client.waitForSelector('#menu', { state: 'hidden', timeout: 20000 });
+    assert.equal(await client.evaluate(() => document.getElementById('connect-big').dataset.act !== 'cancel' && document.getElementById('pcs').checkVisibility()), true);
+    await client.locator('#pc-list button', { hasText: 'MOCK-PC' }).first().tap();
+    await live(client);
+    await fromMenu(client, '#connect');
+    await client.waitForFunction(() => document.getElementById('stage-title').textContent === 'Not connected');
+    await openMenu(client);
+    assert.deepEqual(await offered(), ['Fullscreen', 'Settings']);
+    assert.deepEqual(errors, []);
+  });
+}
+
 test('a first touch on a connected hybrid device brings up the card', { timeout: 90000 }, async (t) => {
-  // A touch screen whose main pointer is a mouse.
-  const init = () => {
-    const match = window.matchMedia.bind(window);
-    window.matchMedia = (q) => (q === '(pointer: coarse)' ? { matches: false } : match(q));
-  };
-  const { client, errors } = await start(t, { viewport: { width: 1280, height: 720 }, hasTouch: true }, { init });
+  // Its main pointer is a mouse, so it keeps its toolbar.
+  const { host, client, errors } = await start(t, DESKTOP);
   assert.equal(await client.isVisible(card), false);
-  await client.touchscreen.tap(400, 300);
+  assert.equal(await client.isVisible('#menu-button'), false);
+  const cdp = await client.context().newCDPSession(client);
+  const tap = async (x, y) => {
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  };
+  await tap(400, 300);
   await client.waitForSelector(card, { timeout: 3000 });
+  assert.deepEqual([await client.isVisible('#menu-button'), await client.isVisible('#bar')], [true, true]);
+  assert.equal(await client.evaluate(() => document.getElementById('connect').closest('#bar') !== null), true);
+  await client.click('#gesture-ok');
+  // The list has what the toolbar lacks.
+  await client.click('#menu-button');
+  assert.deepEqual(await client.$$eval('#menu :is(button, select)', (els) => els.filter((el) => el.checkVisibility()).map((el) => el.textContent)),
+    ['Keyboard', 'Extra keys', 'Esc', 'Paste', 'Fullscreen', 'Settings']);
+  assert.equal(await client.evaluate(() => document.getElementById('kbd-toggle').getBoundingClientRect().top - document.getElementById('menu').getBoundingClientRect().top), 9, 'the border and the space above the first entry');
+  await client.click('#menu-button');
+  // A message is still the toolbar's.
+  await share(host, client);
+  await client.waitForFunction(() => /^Host shared /.test(document.getElementById('status').textContent));
+  assert.equal(await client.isVisible('#message-line'), false);
+  assert.deepEqual(errors, []);
+});
+
+test('a tablet whose mouse goes keeps the focus on the menu button, or on the stage without one', { timeout: 90000 }, async (t) => {
+  const { client, errors } = await start(t, DESKTOP);
+  const cdp = await client.context().newCDPSession(client);
+  // The main pointer: a finger or a mouse.
+  const finger = async (enabled) => {
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled });
+    await client.waitForFunction((on) => matchMedia('(pointer: coarse)').matches === on, enabled);
+    await client.waitForTimeout(100);
+  };
+  await client.focus('#mic-toggle');
+  await finger(true);
+  assert.equal(await client.isVisible('#bar'), false);
+  assert.equal(await focused(client), 'menu-button', 'from the toolbar');
+  await client.focus('#stage');
+  await finger(false);
+  assert.equal(await client.isVisible('#bar'), true);
+  assert.equal(await focused(client), 'stage', 'nothing took it away');
+  await client.click('#more-toggle');
+  await client.focus('#mic');
+  await finger(true);
+  assert.equal(await isOpen(client, 'more'), false);
+  assert.equal(await focused(client), 'menu-button', 'from Settings');
+  await finger(false);
+  await client.click('#connect');
+  await client.click('#pc-add');
+  await client.focus('#add-address');
+  await finger(true);
+  assert.equal(await focused(client), 'add-address', 'a form keeps it');
   assert.deepEqual(errors, []);
 });
 
@@ -702,8 +826,7 @@ for (const { name, context, fake, fullscreen } of [...TOUCH, { name: 'tablet', c
     assert.deepEqual(await sent(), []);
 
     // Settings, then Controls.
-    if (fullscreen) await openMenu(client);
-    await press(fullscreen ? '#touch-settings' : '#more-toggle');
+    await openSettings(client);
     await press('#set-jump [data-jump="set-controls"]');
     const whole = () => client.evaluate(() => {
       const panel = document.getElementById('more').getBoundingClientRect();
@@ -735,7 +858,7 @@ test('phone: with storage blocked the gesture card still comes up, and can be di
   await press('#gesture-ok');
   await client.waitForSelector(card, { state: 'hidden' });
   // Not again in this page, reconnecting included.
-  await press('#connect');
+  await fromMenu(client, '#connect');
   await press('#connect-big');
   await live(client);
   await client.waitForTimeout(500);
@@ -752,7 +875,7 @@ test('phone: with all storage blocked the page still loads and connects', { time
   // What was saved holds until the page goes.
   await client.waitForSelector(card);
   await press('#gesture-ok');
-  await press('#connect');
+  await fromMenu(client, '#connect');
   await press('#connect-big');
   await live(client);
   await client.waitForTimeout(500);
@@ -768,6 +891,7 @@ test('small phone: the scroll cue follows the list when the mouse mode changes',
     below: el.scrollHeight - el.scrollTop - el.clientHeight > 1,
   }));
   // To the shorter list, to its end, and back to the longer one: the card's box stays as it is.
+  await openMenu(client);
   await client.tap('#mouse-toggle');
   await client.$eval(card, (el) => { el.scrollTop = el.scrollHeight; });
   await client.waitForFunction(() => !document.getElementById('gesture-card').classList.contains('more'));

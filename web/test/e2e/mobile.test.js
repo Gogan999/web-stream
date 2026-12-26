@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { startDevServer } from '../lib/dev-server.js';
-import { closeWithMenu, fromMenu, openMenu } from '../lib/menu.js';
+import { closePanel, closeWithMenu, fromMenu, openMenu, openSettings } from '../lib/menu.js';
 
 test('phone: touch input, on-screen keyboard and small-screen toolbar', { timeout: 60000 }, async (t) => {
   const base = await startDevServer(t);
@@ -32,18 +32,18 @@ test('phone: touch input, on-screen keyboard and small-screen toolbar', { timeou
 
   assert.equal(await client.isVisible('#priority'), false);
   assert.equal(await client.isVisible('#menu-button'), true);
-  await client.tap('#more-toggle');
+  await openSettings(client);
   assert.equal(await client.isVisible('#priority'), true);
   assert.equal(await client.isVisible('#bitrate'), true);
-  await client.tap('#more-toggle');
+  await closePanel(client);
 
   assert.equal(await client.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
-  assert.equal(await client.evaluate(() => [...document.querySelectorAll('#bar > button, #bar > select')].every((b) => b.hidden || b.getBoundingClientRect().right <= window.innerWidth)), true);
+  assert.equal(await client.isVisible('#bar'), false);
   assert.equal(await client.textContent('#mouse-label'), 'Trackpad');
 
   await client.setViewportSize({ width: 360, height: 740 });
   assert.equal(await client.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
-  assert.equal(await client.evaluate(() => [...document.querySelectorAll('#bar > button, #bar > select')].every((b) => b.hidden || b.getBoundingClientRect().right <= window.innerWidth)), true);
+  assert.equal(await client.isVisible('#bar'), false);
   await client.setViewportSize({ width: 915, height: 412 });
 
   const inputs = async () => (await host.evaluate(() => window.mockLog)).filter((e) => e.ev === 'input');
@@ -142,9 +142,9 @@ test('phone: touch input, on-screen keyboard and small-screen toolbar', { timeou
   await closeWithMenu(client);
 
   // Direct (absolute mode): a tap clicks where the finger is.
-  await client.tap('#more-toggle');
+  await openSettings(client);
   await client.selectOption('#mouse-mode', 'absolute');
-  await client.tap('#more-toggle');
+  await closePanel(client);
   await clearLog();
   await client.touchscreen.tap(cx, cy);
   await host.waitForFunction(() => window.mockLog.some((e) => e.type === 'mouse-button' && !e.down));

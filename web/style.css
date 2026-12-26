@@ -137,7 +137,7 @@ body.unpaired #stage, body.unpaired #bar > :not(#status), body.adding #stage, bo
 #stage-connect { overflow-y: auto; }
 
 /* Touch: the menu button and its list, the extra keys row and the hidden textarea the phone keyboard types into. */
-/* In a window the toolbar already covers the top safe area. */
+/* Where there is a toolbar it already covers the top safe area. */
 body.immersive { --stage-top: var(--sat); }
 /* What the notch and the home indicator leave of the stage, for main.js to measure. */
 #safe-area { position: absolute; top: var(--stage-top, 0px); right: var(--sar); bottom: var(--sab); left: var(--sal); visibility: hidden; pointer-events: none; }
@@ -163,12 +163,22 @@ body:not(.menu-open) #menu-button .cross, body.menu-open #menu-button .lines { d
 /* The first-time help beside it. A tap on it puts it away. */
 #menu-help { position: absolute; z-index: 1; width: 184px; padding: 8px 10px; font-size: 14px; line-height: 1.35; color: #eee; background: #263045; border: 1px solid #5d7399; border-radius: 8px; cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 body:is(.menu-open, .more-open, .files-open) #menu-help { display: none; }
-#menu { right: auto; padding: 8px; border-radius: 8px; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
+#menu { right: auto; padding: 0 8px 8px; border-radius: 8px; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
+/* The PC, its connection and the button that ends it, in sight however far the list is scrolled. The
+   button is away from the menu button (main.js). */
+#menu #menu-head { grid-template: "title close" "status close" / minmax(0, 1fr) auto; column-gap: 8px; margin: 0 -8px 6px; padding: 6px 8px; }
+#menu #menu-head[data-disconnect="left"] { grid-template: "close title" "close status" / auto minmax(0, 1fr); }
+#menu-pc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#menu #status { grid-area: status; }
+#menu #connect { grid-area: close; border-color: #b04a4a; }
+/* No head line where the toolbar is. */
+#menu:has(> #menu-head[hidden]) { padding-top: 8px; }
 #menu .group { display: grid; grid-template-columns: repeat(var(--columns, 2), 1fr); gap: 5px; }
 /* A group with nothing to offer takes no room. */
-#menu .group:not(:has(> button:not([hidden]))) { display: none; }
-#menu .group:has(> button:not([hidden])) ~ .group { margin-top: 6px; padding-top: 6px; border-top: 1px solid #333; }
-#menu button { min-width: 0; min-height: 44px; padding: 4px 6px; font-size: 14px; border-radius: 6px; }
+#menu .group:not(:has(> :is(button, select):not([hidden]))) { display: none; }
+#menu .group:has(> :is(button, select):not([hidden])) ~ .group { margin-top: 6px; padding-top: 6px; border-top: 1px solid #333; }
+#menu :is(button, select) { min-width: 0; min-height: 44px; max-width: none; padding: 4px 6px; font-size: 14px; border-radius: 6px; }
+#menu #connect { padding: 4px 12px; }
 #keys { --top: max(6px, var(--stage-top, 0px)); position: absolute; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; z-index: 1; top: var(--top); right: max(6px, var(--sar)); left: max(6px, var(--sal)); max-height: calc(100% - var(--top) - max(6px, var(--sab))); overflow-y: auto; touch-action: pan-y; }
 #keys button { font: 14px system-ui, sans-serif; color: #eee; background: rgba(30, 30, 30, .78); border: 1px solid rgba(255, 255, 255, .35); border-radius: 6px; min-width: 40px; min-height: 36px; padding: 4px 10px; }
 #keys button[aria-pressed="true"] { background: rgba(61, 79, 107, .92); }
@@ -216,29 +226,28 @@ body.fake-fs #bar { display: none; }
 /* Touch screens: controls get finger-sized, the panel spans a narrow screen, no hotkey hint. */
 @media (max-width: 480px) {
   .panel:not(#menu) { left: max(8px, var(--sal)); width: auto !important; }
-  /* A phone's toolbar: shorter buttons, and the status takes a line of its own if it must. */
+  /* A narrow toolbar: shorter buttons, and the status takes a line of its own if it must. */
   #bar { flex-wrap: wrap; gap: 4px; }
   #status { flex: 1 1 60px; }
   /* What the stage already says. Unpaired or adding, there is no stage. */
-  body.staged:not(.unpaired):not(.adding) #status[data-echo] { visibility: hidden; }
+  body.staged:not(.unpaired):not(.adding) #bar #status[data-echo] { visibility: hidden; }
   #bar .spacer { display: none; }
-  #mouse-toggle .lead, #more-toggle .word { display: none; }
+  #bar #mouse-toggle .lead, #more-toggle .word { display: none; }
   #more-toggle .icon { display: inline; }
   #bar select { max-width: 100px; }
-  /* Also in Settings (Mic) and under Keys (Ctrl+Alt+Del). A live mic stays in sight. */
-  body.touch #mic-toggle[aria-pressed="false"], body.touch #sas { display: none; }
 }
+/* A phone or a tablet has no toolbar: what it had is in the menu button's list (main.js). Only over a
+   pairing form it shows its status. */
 @media (pointer: coarse) {
+  body:not(.unpaired, .adding) #bar { display: none; }
+  body { --stage-top: var(--sat); }
+  body .panel { --top: max(6px, var(--sat)); }
   .shortcuts { display: none; }
-  /* A long message gives up width, not a row. */
-  #status { flex: 1 1 60px; }
-  #bar .spacer { display: none; }
-  #bar { flex-wrap: wrap; gap: 4px; padding: max(6px, var(--sat)) max(8px, var(--sar)) 6px max(8px, var(--sal)); }
+  #bar { padding: max(6px, var(--sat)) max(8px, var(--sar)) 6px max(8px, var(--sal)); }
   :is(#bar, .panel) button, :is(#bar, .panel) select, #keys button { min-width: 44px; min-height: 44px; }
   :is(#bar, .panel) button, #keys button { font-size: 14px; }
   /* Under 16px iOS zooms the page to a focused field. */
   :is(#bar, .panel) select { font-size: 16px; }
-  #bar button, #bar select { padding: 4px 8px; }
   #more { width: 420px; }
   #more #set-jump button { padding: 4px 2px; }
   #set-jump { gap: 2px; }
@@ -248,12 +257,10 @@ body.fake-fs #bar { display: none; }
   #pair, #add-pc { margin-top: max(16px, var(--sat)); }
   #pair input, #pair button, #add-pc input, #add-pc button { font-size: 16px; min-height: 44px; }
 }
-/* The smallest phones: everything the toolbar can hold still takes two rows. */
+/* A desktop page zoomed in to a phone's width. */
 @media (max-width: 360px) {
   #bar select { max-width: 80px; }
   #status { flex-basis: 40px; }
-  /* Also Settings > Display. */
-  body.touch #display-quick { display: none; }
 }
 /* No height to spare: the shortcuts and the button that closes Settings share a row. */
 @media (max-width: 360px), (pointer: coarse) and (max-height: 500px) {
@@ -264,6 +271,5 @@ body.fake-fs #bar { display: none; }
 }
 /* A phone held sideways: keep the stream. */
 @media (pointer: coarse) and (max-height: 500px) {
-  #bar { padding-top: max(2px, var(--sat)); padding-bottom: 2px; }
   #keys button { padding: 4px 6px; }
 }

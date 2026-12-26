@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { startDevServer } from '../lib/dev-server.js';
-import { dropFiles, fromMenu, openMenu } from '../lib/menu.js';
+import { dropFiles, fromMenu, openFiles, openMenu, openSettings } from '../lib/menu.js';
 
 const DESKTOP = { viewport: { width: 1280, height: 720 } };
 // Sideways, so the stream shows beside the panel.
@@ -44,7 +44,7 @@ for (const { name, context, fullscreen, fake, panels } of MODES) {
     const touch = !!context.hasTouch;
     if (panels.includes('files')) {
       await host.evaluate(() => window.mockShareFile(1, 'note.txt', 'hi'));
-      await client.waitForSelector('#files-toggle:not([hidden])');
+      await client.waitForSelector('#files-toggle:not([hidden])', { state: 'attached' });
     }
     if (fullscreen) {
       await (touch ? fromMenu(client, '#touch-fullscreen') : client.click('#fullscreen'));
@@ -85,10 +85,9 @@ for (const { name, context, fullscreen, fake, panels } of MODES) {
     };
     const open = async (panel) => {
       if (panel === 'menu') await openMenu(client);
-      else if (panel === 'files' && fullscreen) await dropFiles(host, client);
-      else if (panel === 'files') await (touch ? client.tap('#files-toggle') : client.click('#files-toggle'));
-      else if (!fullscreen) await (touch ? client.tap('#more-toggle') : client.click('#more-toggle'));
-      else if (touch) await fromMenu(client, '#touch-settings');
+      else if (touch) await (panel === 'files' ? openFiles(client) : openSettings(client));
+      else if (!fullscreen) await client.click(`#${panel}-toggle`);
+      else if (panel === 'files') await dropFiles(host, client);
       else await client.keyboard.press('Control+Alt+Shift+KeyO');
       await client.waitForSelector(`#${panel}`, { state: 'visible', timeout: 3000 });
     };

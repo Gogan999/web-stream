@@ -3,7 +3,8 @@
 //
 // main.js is one script that runs once and keeps its state, so a test file opens one page and its
 // tests take it from state to state, like a user. node:test gives every file a process of its own;
-// nothing is put back afterwards.
+// nothing is put back afterwards. Only a file about how the page opens opens several, one after the
+// other: each runs main.js anew, and the one before stops with its clock.
 
 import { readFileSync } from 'node:fs';
 import { decode } from '../../js/protocol.js';
@@ -236,11 +237,13 @@ function reply(pc, { path, body }) {
   }
 }
 
+let opened = 0;
 // Opens the page at `url` and lets it finish starting. `stored` is what localStorage holds already.
 export async function openPage({ url = `${HOME}/`, pcs = { [HOME]: { paired: true } }, stored = {}, touch = false } = {}) {
   const page = new Page({ pcs, touch });
   page.install(url, stored);
-  await import('../../js/main.js');
+  await import(`../../js/main.js${opened ? `?${opened}` : ''}`);
+  opened++;
   await page.settle();
   return page;
 }

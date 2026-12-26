@@ -29,6 +29,8 @@ test('the link leaves the address bar before anything else', () => {
 });
 
 test('a PC that is off is said to be, and Try again finds it once it is back', async () => {
+  // Asked again for so long first (main-opening.test.js).
+  await page.clock.advance(7000);
   assert.equal(page.text('stage-title'), "Can't reach pc.local:8443");
   assert.equal(page.text('connect-big'), 'Try again');
   assert.equal(page.sockets.length, 0);

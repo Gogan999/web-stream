@@ -86,6 +86,8 @@ ui.zoomPan.addEventListener('click', () => {
 let session = null;
 // Counts the sessions dropped or replaced: work that waited on the host checks it is still wanted.
 let attempt = 0;
+// The page's first question to its own PC (askAtOpening): over once the user does something else.
+const firstAsk = new AbortController();
 // A brief drop usually mends itself, so the stage waits this long before saying anything.
 const INTERRUPTION_GRACE_MS = 2000;
 let interruptionTimer = 0;
@@ -505,6 +507,7 @@ function disconnect() {
 function teardown() {
   userClosed = true;
   attempt++;
+  firstAsk.abort();
   notice = progress = route = '';
   dropMessage();
   gestureCardUp = false;
@@ -2267,17 +2270,92 @@ async function checkPairing(wanted = () => true) {
     showPairing(s.paired);
     return s.paired;
   } catch {
-    if (!wanted()) return false;
-    // An earlier answer of the host's own still stands.
-    localSilent = !localPaired;
-    if (!target) target = defaultTarget();
-    renderPcs();
-    // With no PC to connect to, the stage says this itself.
-    // A stream from another PC, started meanwhile, keeps its own status.
-    if (!sessionLive()) setStatus('Host unreachable', 'failed', !target, isRemote(target));
-    if (!target) setPhase('unreachable');
+    if (wanted()) showHostSilent();
     return false;
   }
+}
+
+function showHostSilent() {
+  // An earlier answer of the host's own still stands.
+  localSilent = !localPaired;
+  if (!target) target = defaultTarget();
+  renderPcs();
+  // With no PC to connect to, the stage says this itself.
+  // A stream from another PC, started meanwhile, keeps its own status.
+  if (!sessionLive()) setStatus('Host unreachable', 'failed', !target, isRemote(target));
+  if (!target) setPhase('unreachable');
+}
+
+// A request can fail for a moment only, as while a phone's network or tunnel comes up, and without
+// an answer there is neither a pairing form nor a connection. So the page's first question is asked
+// again after these waits, and then no more: the PC may well be off.
+const ASK_AGAIN_MS = [1000, 2000, 4000];
+
+async function askAtOpening() {
+  const over = () => firstAsk.signal.aborted;
+  // A connection to another PC doesn't wait for this one.
+  let waits = target && settings.autoconnect && !pairingLink ? [] : ASK_AGAIN_MS;
+  for (let first = true; ; first = false) {
+    try {
+      const { paired } = await pairing.getSession();
+      if (!over()) {
+        showPairing(paired);
+        return paired;
+      }
+      // The user has moved on, so this is for the list of PCs only, and not over a newer answer.
+      if (localPaired === null) {
+        localPaired = paired;
+        localSilent = false;
+      }
+      renderPcs();
+      return false;
+    } catch (err) {
+      // A request that was lost is worth another; a PC that stayed silent for the whole of one has had
+      // its time. AbortError: see timeout() in pairing.js.
+      if (/^(Timeout|Abort)Error$/.test(err.name) && !document.hidden) break;
+    }
+    if (over() || !waits.length) break;
+    if (first) {
+      if (!target) setPhase('checking');
+      renderPcs();
+    }
+    // A page out of sight stops asking, and has one more try when it is back.
+    waits = await pauseAsking(waits[0]) ? waits.slice(1) : [];
+    if (over()) break;
+  }
+  if (over()) {
+    localSilent = localPaired === null;
+    renderPcs();
+  } else {
+    showHostSilent();
+  }
+  return false;
+}
+
+// Resolves to true after `ms`, or to false once a page hidden meanwhile is shown again. Ends at once
+// when the first question is over.
+function pauseAsking(ms) {
+  return new Promise((resolve) => {
+    const done = new AbortController();
+    let seen = true;
+    const end = () => {
+      clearTimeout(timer);
+      done.abort();
+      resolve(seen);
+    };
+    const timer = setTimeout(end, ms);
+    const look = () => {
+      if (!document.hidden) {
+        if (!seen) end();
+        return;
+      }
+      seen = false;
+      clearTimeout(timer);
+    };
+    document.addEventListener('visibilitychange', look, { signal: done.signal });
+    firstAsk.signal.addEventListener('abort', end, { signal: done.signal });
+    look();
+  });
 }
 
 // Marks the pairing form's next step: asking for a code, then sending it.
@@ -2364,6 +2442,9 @@ async function pairFromLink(link) {
 let adding = null;
 
 function showAddPc(address = '', message = '') {
+  firstAsk.abort();
+  // The stage has nothing to wait for when the form goes.
+  if (connection.phase === 'checking') setPhase('idle');
   leaveFullscreen();
   setPairForm(false);
   closePanels();
@@ -2491,16 +2572,21 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 navigator.storage?.persist?.().catch(() => {});
 
 target = pickTarget(hosts.lastHost());
-const opening = attempt;
-checkPairing().then(async (paired) => {
+askAtOpening().then(async (paired) => {
+  // The user connected, cancelled or went to add a PC while the page was still asking.
+  const over = () => firstAsk.signal.aborted;
   if (!paired && pairingLink === '') {
     formMessage(ui.pairMsg, 'That pairing link was damaged. Scan the QR code on the host again.', true);
   }
-  if (!paired && pairingLink) paired = await pairFromLink(pairingLink);
+  if (!paired && pairingLink && !over()) {
+    // Not "checking" for as long as this takes.
+    if (connection.phase === 'checking') setPhase('idle');
+    paired = await pairFromLink(pairingLink);
+  }
   if (!target) target = defaultTarget();
   renderPcs();
-  // The user connected or cancelled while the page was still asking.
-  if (opening !== attempt) return;
+  if (over()) return;
   if (pairingLink && paired) connect(localTarget());
   else if (target && settings.autoconnect) connect();
+  else if (connection.phase === 'checking') setPhase('idle');
 });

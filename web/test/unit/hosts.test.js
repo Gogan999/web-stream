@@ -83,6 +83,32 @@ test('only 32 lowercase hex digits are a host id', () => {
   assert.equal(hosts.localHostId(store), null);
 });
 
+test('the view last used is kept per PC: only a trackpad is stored, anything else is the screen', () => {
+  const store = memory();
+  assert.equal(hosts.usedAsPad('den', store), false);
+  hosts.setUsedAsPad('den', false, store);
+  assert.equal(store.getItem('ws-host-views'), null, 'nothing to store');
+  hosts.setUsedAsPad('den', true, store);
+  hosts.setUsedAsPad(hosts.LOCAL, true, store);
+  assert.deepEqual(JSON.parse(store.getItem('ws-host-views')), { den: 'pad', local: 'pad' });
+  hosts.setUsedAsPad('den', false, store);
+  assert.deepEqual([hosts.usedAsPad('den', store), hosts.usedAsPad(hosts.LOCAL, store)], [false, true]);
+  assert.equal(store.getItem('ws-hosts'), null, 'apart from the list of PCs');
+  for (const broken of ['{not json', 'null', '7', '"pad"', '[]', '["pad"]', '{"den":true}', '{"den":"screen"}', '{"den":{"view":"pad"}}']) {
+    store.setItem('ws-host-views', broken);
+    assert.equal(hosts.usedAsPad('den', store), false, broken);
+    hosts.setUsedAsPad('den', true, store);
+    assert.equal(hosts.usedAsPad('den', store), true, broken);
+  }
+  store.setItem('ws-host-views', '{"den":"pad","old":"other"}');
+  assert.equal(hosts.usedAsPad('toString', store), false);
+  hosts.setUsedAsPad('den', false, store);
+  assert.deepEqual(JSON.parse(store.getItem('ws-host-views')), {});
+  const throwing = { getItem() { throw new Error('denied'); }, setItem() { throw new Error('denied'); } };
+  assert.equal(hosts.usedAsPad('den', throwing), false);
+  hosts.setUsedAsPad('den', true, throwing);
+});
+
 test('broken or missing storage reads as empty', () => {
   const store = memory();
   store.setItem('ws-hosts', '{not json');

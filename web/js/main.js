@@ -23,6 +23,7 @@ import { stageView, phaseOf, UNSURE } from './connection.js';
 import { GESTURES, SLOP_PX } from './touch.js';
 import { BUTTON_PX, ENTRIES, LEAST_PX, barLook, buttonPlace, buttonRoom, disconnectSide, dragPlace, entryLook, helpPlace, linePlace, lineTime, listPlace, listSize, placeAt } from './menu.js';
 import { loadUi, saveUi } from './uistate.js';
+import { MouseButtons, Taps, padBars } from './pad.js';
 
 const $ = (id) => document.getElementById(id);
 // First thing: the pairing link's secret leaves the address bar (and history) before anything else
@@ -53,6 +54,7 @@ const ui = {
   gestureList: $('gesture-list'), gestureHead: $('gesture-head'), gestureCard: $('gesture-card'), gestureTitle: $('gesture-title'), gestureRows: $('gesture-rows'), gestureOk: $('gesture-ok'),
   scrim: $('scrim'), touchSettings: $('touch-settings'), fsSettings: $('fs-settings'), bar: $('bar'), touchEsc: $('touch-esc'),
   menuButton: $('menu-button'), menuHelp: $('menu-help'), menuSide: $('menu-side'), menu: $('menu'), menuHead: $('menu-head'), menuPc: $('menu-pc'), safeArea: $('safe-area'), messageLine: $('message-line'),
+  pad: $('pad'), padHint: $('pad-hint'), padToggle: $('pad-toggle'), padConnect: $('pad-connect'), padSpeed: $('pad-speed'),
   addTrust: $('add-trust'), addTrustHost: $('add-trust-host'), addTrustCa: $('add-trust-ca'), addTrustOpen: $('add-trust-open'),
 };
 
@@ -77,7 +79,7 @@ const pageZoomed = () => document.body.classList.contains('page-zoomed');
 // Safari pinch-zooms the page whatever touch-action says: not from the stream or its controls.
 for (const ev of ['gesturestart', 'gesturechange', 'gestureend']) {
   document.addEventListener(ev, (e) => {
-    if (!pageZoomed() && e.target.closest?.('#view, #menu-button, #menu-help, #menu, #keys, #gesture-card, #scrim')) e.preventDefault();
+    if (!pageZoomed() && e.target.closest?.('#view, #menu-button, #menu-help, #menu, #keys, #pad, #gesture-card, #scrim')) e.preventDefault();
   }, { passive: false });
 }
 ui.zoomReset.addEventListener('click', () => zoom.reset());
@@ -298,7 +300,7 @@ new ResizeObserver(cueGestureCard).observe(ui.gestureCard);
 const pcName = () => (connection.phase !== 'unpaired' && target?.name) || hosts.localName() || hosts.hostLabel(location.origin);
 function showStage() {
   const view = stageView(connection, {
-    picture: hasPicture, name: pcName(), remote: isRemote(target), several: targets().length > 1,
+    picture: hasPicture, pad: padSession(), name: pcName(), remote: isRemote(target), several: targets().length > 1,
   });
   ui.stageConnect.hidden = !view;
   ui.menuPc.textContent = pcName();
@@ -312,6 +314,9 @@ function showStage() {
     ui.stageRaw.hidden = !raw;
     ui.connectBig.textContent = view.action;
     ui.connectBig.dataset.act = view.act;
+    // The view this PC was not last used in.
+    ui.padConnect.hidden = !isTouch() || !target || !['connect', 'retry'].includes(view.act);
+    if (target) ui.padConnect.textContent = hosts.usedAsPad(target.id) ? 'Show screen' : 'Use as trackpad';
     // No switching PCs from under a connection in progress.
     ui.pcs.hidden = ['connecting', 'interrupted', 'reconnecting', 'connected'].includes(connection.phase);
     const host = ui.stageHost.textContent;
@@ -336,9 +341,14 @@ function showStage() {
   }
   showTouchKeys();
   showGestureCard();
+  showPad();
 }
 const retrying = () => connection.phase === 'interrupted' || connection.phase === 'reconnecting';
 const hostThere = () => connection.phase === 'connected' || retrying();
+// Trackpad only: this session has neither picture nor sound.
+const padSession = () => session?.media === false;
+// Its screen is there: not while the first connection is still coming up.
+const padShown = () => padSession() && hostThere();
 // What the PC offers, by its messages.
 let sasOffered = false;
 let filesOffered = false;
@@ -347,7 +357,7 @@ function showEntries() {
   const open = openPanel() === ui.menu;
   const state = {
     session: document.body.classList.contains('connected'), live: hostThere(), retrying: retrying(), touch: isTouch(),
-    zoomed: zoom.zoomed, clipboard: clip.usable, files: filesOffered, sas: sasOffered, pcs: targets().length > 1,
+    pad: padSession(), zoomed: zoom.zoomed, clipboard: clip.usable, files: filesOffered, sas: sasOffered, pcs: targets().length > 1,
     displays: ui.display.options.length > 1, displayFixed: ui.display.disabled,
     // iPhones have none, and need none: the picture has the whole window.
     fullscreen: !!(document.fullscreenEnabled ?? document.webkitFullscreenEnabled) || document.body.classList.contains('immersive'),
@@ -356,6 +366,7 @@ function showEntries() {
     const el = $(entry.id);
     Object.assign(el, ui.bar.contains(el) ? barLook(entry, state) : entryLook(entry, state, { open, hidden: el.hidden }));
   }
+  ui.padToggle.textContent = state.pad ? 'Show screen' : 'Trackpad only';
 }
 // Each control there is once: where there is no toolbar its own are moved to the list, which keeps
 // their handlers. Only as the page opens or gets another kind of pointer, so nothing moves in use.
@@ -422,7 +433,9 @@ function setHostVersion(version) {
   ui.version.hidden = !version;
 }
 
-async function connect(next = target) {
+// `pad`: as a trackpad only, or with the screen; left out, as that PC was last used. That is for touch
+// screens alone, which have the way back.
+async function connect(next = target, pad = null) {
   if (!next) {
     showAddPc();
     return;
@@ -431,13 +444,21 @@ async function connect(next = target) {
   userClosed = false;
   target = next;
   hosts.setLastHost(target.id);
+  if (pad !== null) hosts.setUsedAsPad(target.id, pad);
+  const media = !(pad ?? (isTouch() && hosts.usedAsPad(target.id)));
   renderPcs();
   const remote = isRemote(target);
   const current = session = new Session({
     signalUrl: remote ? hosts.signalUrlFor(target.origin) : signalUrl,
     token: remote ? target.token : null,
-    video: ui.video, video2: ui.video2,
+    video: ui.video, video2: ui.video2, media,
   });
+  if (!media) {
+    hasPicture = false;
+    padTouched = false;
+    // Locked for the picture's shape, in fullscreen.
+    try { screen.orientation?.unlock?.(); } catch { }
+  }
   let routeSaid = false;
   current.addEventListener('status', (e) => {
     const { text, state } = e.detail;
@@ -470,7 +491,7 @@ async function connect(next = target) {
       host.decodersSent = null;
       reportDecoders();
     }
-    reporter.start();
+    if (media) reporter.start();
     sendCursorMode();
     session.sendControl({ type: 'setMicEnabled', enabled: settings.mic });
     session.sendControl(settingsStore.audioConfig(settings));
@@ -503,22 +524,32 @@ async function connect(next = target) {
   input = new InputCapture({
     session, video: ui.video, video2: ui.video2, stage: ui.stage, onHotkey,
     keyTarget: ui.kbdInput, onKeySent: (usage, down) => softKeys.keySent(usage, down),
-    onReleaseAll: () => softKeys.forget(),
+    onReleaseAll: () => {
+      softKeys.forget();
+      mouseButtons.forget();
+      mediaTaps.forget();
+    },
+    pad: media ? null : {
+      speed: () => settings.padSpeed,
+      button: (b, down) => (down ? mouseButtons.press(b, 'gesture') : mouseButtons.release(b, 'gesture')),
+    },
     displaySize: () => host?.displays.find((d) => d.id === host.active) ?? null,
     displaySize2: () => displayById(host?.second),
-    zoom, onBeforePaste: () => clip.beforePaste(), pageZoomed,
+    zoom: media ? zoom : null, onBeforePaste: () => clip.beforePaste(), pageZoomed,
     // An ended session takes no keys, which would otherwise be kept from the stage's button.
     // Focus in another window (the second monitor's) is not using the open panel.
     blocked: () => current.closed || (!!openPanel() && document.hasFocus()),
   });
-  input.setMode(ui.mouseMode.value);
+  input.setMode(media ? ui.mouseMode.value : 'relative');
   input.start();
-  cursor = new CursorView({
-    video: ui.video, overlay: ui.cursor, displaySize: () => host?.displays.find((d) => d.id === host.active) ?? null,
-    onPlace: (x, y) => zoom.follow(x, y), onDrawn,
-  });
-  cursor.setMode(ui.mouseMode.value);
-  makeCursor2(ui.video2, ui.cursor2);
+  if (media) {
+    cursor = new CursorView({
+      video: ui.video, overlay: ui.cursor, displaySize: () => host?.displays.find((d) => d.id === host.active) ?? null,
+      onPlace: (x, y) => zoom.follow(x, y), onDrawn,
+    });
+    cursor.setMode(ui.mouseMode.value);
+    makeCursor2(ui.video2, ui.cursor2);
+  }
   showConnected(true);
   if (!ui.stats.hidden) startStats();
   if (settings.mic) setMic(true);
@@ -600,7 +631,11 @@ function teardown() {
   showConnected(false);
 }
 
+// The host's messages about its picture, which a trackpad has no use for.
+const PICTURE_NEWS = new Set(['displays', 'secondDisplay', 'displayChanged', 'videoStats', 'bottleneck']);
+
 function onControl(msg) {
+  if (padSession() && PICTURE_NEWS.has(msg.type)) return;
   // The pointer's shape goes to both videos; its position is told apart by where it falls.
   const pointer = [cursor?.onControl(msg), cursor2?.onControl(msg)];
   if (pointer.some(Boolean)) return;
@@ -779,6 +814,7 @@ fillSelect(ui.keyframeScale, settingsStore.KEYFRAME_SCALES, (v) => (v === 1 ? '1
 const MIN_SCALE_LABELS = { 0: 'As needed', 75: 'Down to 75%', 50: 'Down to 50%', 100: 'Never' };
 fillSelect(ui.minScale, [0, 75, 50, 100], (v) => MIN_SCALE_LABELS[v]);
 fillSelect(ui.audioKbps, settingsStore.AUDIO_KBPS, (v) => (v === 'host' ? 'Host setting' : `${v} kb/s`));
+fillSelect(ui.padSpeed, settingsStore.PAD_SPEEDS, (v) => `${v}x`);
 fillSelect(ui.statsLevel, settingsStore.STATS_LEVELS, (v) => v[0].toUpperCase() + v.slice(1));
 fillSelect(ui.audioFrame, settingsStore.AUDIO_FRAMES, (v) => (v === 'host' ? 'Host setting' : v === '10' ? '10 ms (lowest delay)' : '20 ms (better sound)'));
 
@@ -810,6 +846,7 @@ function showSettings() {
   ui.audioKbps.value = settings.audioKbps;
   ui.audioFrame.value = settings.audioFrame;
   ui.statsLevel.value = settings.statsLevel;
+  ui.padSpeed.value = String(settings.padSpeed);
 }
 // The chosen codec, or Auto with what the host streams and whether it picked it for this browser.
 function showCodec() {
@@ -880,6 +917,11 @@ ui.recoverDrops.addEventListener('change', () => {
   applySettings();
 });
 
+ui.padSpeed.addEventListener('change', () => {
+  settings.padSpeed = Number(ui.padSpeed.value);
+  settingsStore.save(settings);
+});
+
 ui.autoconnect.addEventListener('change', () => {
   settings.autoconnect = ui.autoconnect.checked;
   settingsStore.save(settings);
@@ -905,7 +947,8 @@ async function setMic(on) {
   const gen = ++micGen;
   micTrack?.stop();
   micTrack = null;
-  if (!s) return;
+  // A trackpad leaves the choice for the next picture, and doesn't ask for the microphone.
+  if (!s?.media) return;
   let track = null;
   if (on) {
     try {
@@ -1203,7 +1246,7 @@ async function toggleFullscreen() {
     return;
   }
   try { await navigator.keyboard?.lock(); } catch { /* unsupported */ }
-  if (isTouch()) {
+  if (isTouch() && !padSession()) {
     const d = host?.displays.find((x) => x.id === host.active);
     const portrait = d?.width && d?.height && d.height > d.width;
     screen.orientation?.lock?.(portrait ? 'portrait' : 'landscape').catch(() => {});
@@ -1261,7 +1304,7 @@ let stallPolling = null;
 setInterval(async () => {
   const pc = session?.pc;
   // A hidden tab is not judged, so don't collect its stats four times a second either.
-  if (!pc || document.hidden) return stallWatchdog.reset();
+  if (!pc || padSession() || document.hidden) return stallWatchdog.reset();
   // Answers that overlapped could arrive out of order. Kept per connection: one closed while it is
   // asked may never answer.
   if (stallPolling === pc) return;
@@ -1284,6 +1327,7 @@ setInterval(async () => {
 
 function startStats() {
   stopStats();
+  if (padSession()) return;
   frameTimer.start();
   ui.stats.textContent = 'waiting for stream…';
   statsTimer = setInterval(async () => {
@@ -1323,7 +1367,7 @@ function setMouseMode(mode) {
   settings.mouseMode = mode;
   showMouseLabel();
   settingsStore.save(settings);
-  input?.setMode(mode);
+  if (!padSession()) input?.setMode(mode);
   cursor?.setMode(mode);
   cursor2?.setMode(mode);
   sendCursorMode();
@@ -1397,8 +1441,11 @@ ui.connectBig.addEventListener('click', () => {
   if (act === 'disconnect') disconnect();
   else if (act === 'pair') setPairForm(true);
   else if (act === 'retry' && !target) retryHost();
+  else if (act === 'screen') connect(target, false);
   else connect();
 });
+ui.padConnect.addEventListener('click', () => connect(target, !hosts.usedAsPad(target.id)));
+ui.padToggle.addEventListener('click', () => connect(target, !padSession()));
 ui.display.addEventListener('change', () => selectDisplay(ui.display.value));
 ui.displayQuick.addEventListener('change', () => selectDisplay(ui.displayQuick.value));
 ui.mouseMode.addEventListener('change', () => setMouseMode(ui.mouseMode.value));
@@ -1605,10 +1652,11 @@ function placeMenu(glide) {
   if (!screen) return;
   // A turned phone ends the drag, where it had got to before.
   if (press?.dragging && screen.upright !== onScreen.upright) endDrag();
+  screen.bars = placePad(screen);
   onScreen = screen;
-  const { width, height, safe, upright } = screen;
+  const { width, height, safe, upright, bars } = screen;
   ui.menuButton.classList.toggle('glide', glide === true);
-  ui.menuButton.hidden = height < LEAST_PX;
+  ui.menuButton.hidden = height - bars < LEAST_PX;
   moveButton(press?.dragging ? dragPlace({ ...buttonAt, ...screen })
     : buttonPlace({ ...screen, place: uiState.button[heldNow(screen)] }));
   const room = buttonRoom({ button: buttonAt, height, upright });
@@ -1624,24 +1672,48 @@ function placeMenu(glide) {
   if (openPanel() !== ui.menu) return;
   const { menu } = ui;
   const button = isTouch() && !ui.menuButton.hidden ? buttonAt : null;
-  const size = listSize({ button, width, safe, upright });
-  menu.style.width = `${size.width}px`;
-  menu.style.setProperty('--columns', size.columns);
-  // Its whole height, also while it scrolls: the content and the borders.
-  const listHeight = menu.scrollHeight + menu.offsetHeight - menu.clientHeight;
-  const list = listPlace({ button, width, height, safe, upright, listWidth: size.width, listHeight });
+  const place = (crowded) => {
+    const size = listSize({ button, width, safe, upright, crowded });
+    menu.style.width = `${size.width}px`;
+    menu.style.setProperty('--columns', size.columns);
+    // Its whole height, also while it scrolls: the content and the borders.
+    const listHeight = menu.scrollHeight + menu.offsetHeight - menu.clientHeight;
+    const list = listPlace({ button, width, height, safe, upright, bars, listWidth: size.width, listHeight });
+    return listHeight > list.maxHeight && !crowded ? place(true) : list;
+  };
+  const list = place(false);
   if (opened && (list.left !== opened.left || list.top !== opened.top)) Object.assign(opened, list, { moved: performance.now() });
   menu.style.left = `${list.left}px`;
   menu.style.top = `${list.top}px`;
   menu.style.maxHeight = `${list.maxHeight}px`;
   ui.menuHead.dataset.disconnect = disconnectSide({ button, width, top: list.top });
 }
+// The trackpad's buttons (pad.js). Returns what they take of the stage, from its bottom.
+function placePad(screen) {
+  const on = padShown();
+  const keys = ui.keys.hidden ? 0 : ui.keys.offsetTop + ui.keys.scrollHeight;
+  const { look, button, bottom, height, pad } = on ? padBars({ ...screen, keys }) : { look: null, height: 0 };
+  ui.pad.hidden = !look;
+  // No room for its three lines.
+  ui.padHint.classList.toggle('tight', pad < 90);
+  ui.stage.style.setProperty('--pad-bars', `${height}px`);
+  ui.stage.style.setProperty('--pad-top', `${keys}px`);
+  if (!look) {
+    // Nobody could let go of them.
+    mouseButtons.letGo();
+    return 0;
+  }
+  ui.pad.dataset.look = look;
+  ui.pad.style.setProperty('--pad-button', `${button}px`);
+  ui.pad.style.setProperty('--pad-bottom', `${bottom}px`);
+  return height;
+}
 // The message line, clear of what else is at the top of the stage.
 function placeLine() {
   const line = ui.messageLine;
   if (line.hidden || !onScreen) return;
   // What is hidden has no size.
-  const blocks = [ui.gestureCard, ui.menuHelp, ui.keys].filter((el) => el.offsetWidth).map((el) => ({
+  const blocks = [ui.gestureCard, ui.menuHelp, ui.keys, ui.pad].filter((el) => el.offsetWidth).map((el) => ({
     left: el.offsetLeft, top: el.offsetTop, right: el.offsetLeft + el.offsetWidth, bottom: el.offsetTop + el.offsetHeight,
   }));
   if (ui.menuButton.offsetWidth) {
@@ -2143,7 +2215,78 @@ coarse.addEventListener('change', () => {
   else focusBack(ui.menuButton);
 });
 
-for (const el of [ui.menuButton, ui.menuHelp, ui.menu, ui.keys, ui.gestureCard]) {
+// Trackpad only (pad.js): the video, which stays empty, is the pad. Its gestures are input.js's.
+const mouseButtons = new MouseButtons(
+  (button, down) => input?.touchButton(button, down),
+  (button, down) => ui.pad.querySelector(`[data-button="${button}"]`)?.classList.toggle('down', down),
+);
+const mediaTaps = new Taps();
+// Until the first touch the pad says how it works.
+let padTouched = false;
+function showPad() {
+  const on = padShown();
+  const changed = document.body.classList.contains('pad') !== on;
+  document.body.classList.toggle('pad', on);
+  ui.padHint.hidden = !on || padTouched;
+  for (const b of ui.pad.querySelectorAll('button')) b.disabled = retrying();
+  // Neither has anything to work on.
+  for (const el of [ui.autotune, ui.statsToggle]) el.disabled = on;
+  if (changed) placeMenu();
+}
+ui.video.addEventListener('pointerdown', () => {
+  if (padTouched || !padShown()) return;
+  padTouched = true;
+  showPad();
+});
+function pressMedia(name) {
+  const usage = hidUsage(name);
+  input?.tapKey(usage);
+  // Another key ends a sticky Ctrl, Alt, Shift or Win.
+  softKeys.keySent(usage, false);
+}
+ui.pad.addEventListener('pointerdown', (e) => {
+  const button = e.target.closest('button');
+  // The other mouse buttons press nothing, and a zoomed page moves under the finger.
+  if (!button || button.disabled || e.button || pageZoomed()) return;
+  const { media } = button.dataset;
+  if (media) mediaTaps.start(e.pointerId, media, e.clientX, e.clientY);
+  else {
+    // A mouse that slides off keeps holding it, as a finger does.
+    button.setPointerCapture?.(e.pointerId);
+    mediaTaps.start(e.pointerId, button.id, e.clientX, e.clientY);
+    mouseButtons.press(Number(button.dataset.button), e.pointerId);
+  }
+});
+document.addEventListener('pointerup', (e) => {
+  mouseButtons.lift(e.pointerId);
+  const key = mediaTaps.end(e.pointerId, e.clientX, e.clientY, performance.now());
+  if (key && !key.startsWith('pad-')) pressMedia(key);
+});
+for (const [el, ev] of [[document, 'pointercancel'], [ui.pad, 'lostpointercapture']]) {
+  el.addEventListener(ev, (e) => {
+    mouseButtons.lift(e.pointerId);
+    mediaTaps.cancel(e.pointerId);
+  });
+}
+// From a keyboard or a screen reader. A finger's has done its work.
+ui.pad.addEventListener('click', (e) => {
+  const button = e.target.closest('button');
+  if (!button) return;
+  const { media } = button.dataset;
+  if (!mediaTaps.stands(media ?? button.id, performance.now())) return;
+  if (media) {
+    pressMedia(media);
+    return;
+  }
+  const b = Number(button.dataset.button);
+  mouseButtons.press(b, 'click');
+  mouseButtons.release(b, 'click');
+});
+// As with the menu button: a finger that moves is not scrolling, and a long press is only that.
+ui.pad.addEventListener('touchmove', (e) => { if (!pageZoomed()) e.preventDefault(); }, { passive: false });
+ui.pad.addEventListener('contextmenu', (e) => e.preventDefault());
+
+for (const el of [ui.menuButton, ui.menuHelp, ui.menu, ui.keys, ui.pad, ui.gestureCard]) {
   for (const ev of ['pointerdown', 'mousedown']) {
     el.addEventListener(ev, (e) => {
       // A menu of the browser's own needs its press.
@@ -2265,7 +2408,13 @@ function renderPcs() {
     where.textContent = hosts.hostLabel(t.origin);
     go.append(name, where);
     go.addEventListener('click', () => connect(t));
-    li.append(go);
+    const pad = document.createElement('button');
+    pad.type = 'button';
+    pad.className = 'pc-pad';
+    pad.textContent = 'Trackpad';
+    pad.setAttribute('aria-label', `Use ${t.name} as trackpad`);
+    pad.addEventListener('click', () => connect(t, true));
+    li.append(go, pad);
     if (isRemote(t)) {
       const del = document.createElement('button');
       del.type = 'button';
@@ -2333,6 +2482,7 @@ async function forgetPc(t) {
   const told = pairing.unpair(remoteOf(t));
   // Off this device's list whether or not the PC can be told.
   storePcs(hosts.removeHost(savedPcs, t.id));
+  hosts.setUsedAsPad(t.id, false);
   if (target?.id === t.id) target = defaultTarget();
   renderPcs();
   await told.catch(() => sayStillTrusted(`Removed ${t.name} from this device, but couldn't reach it`, ''));
@@ -2595,6 +2745,7 @@ ui.unpair.addEventListener('click', async () => {
     sayStillTrusted(`Couldn't reach ${name}`, 'Try Unpair again. ');
     return;
   }
+  hosts.setUsedAsPad(hosts.LOCAL, false);
   showPairing(false);
 });
 

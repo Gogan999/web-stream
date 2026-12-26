@@ -32,6 +32,13 @@ test('every state without a picture has a title and one next step', () => {
   }
 });
 
+test('a trackpad has no picture to wait for, but says when its PC is away or too old', () => {
+  assert.equal(view({ phase: 'connected' }, { pad: true }), null);
+  assert.deepEqual(view({ phase: 'reconnecting' }, { pad: true }), view({ phase: 'reconnecting' }));
+  const old = view({ phase: 'failed', code: 'pad-unsupported', raw: 'x' }, { pad: true });
+  assert.deepEqual([old.title, old.detail, old.action, old.act], ["This PC can't be used as a trackpad yet", 'Update web-stream on that PC.', 'Show screen instead', 'screen']);
+});
+
 test('the message goes once the picture is live, and only then', () => {
   assert.equal(view({ phase: 'connected' }, { picture: true }), null);
   // A frozen frame behind a lost connection is not a live picture.

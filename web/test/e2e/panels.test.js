@@ -659,7 +659,7 @@ for (const [name, context] of [['upright', PHONE], ['sideways', LANDSCAPE]]) {
     // These stay in the list, to see what came of it.
     await clear();
     await openMenu(client);
-    assert.deepEqual(await offered(), ['Disconnect', 'Keyboard', 'Extra keys', 'Esc', 'Paste', 'Send clipboard', 'display-quick', 'Touch: Trackpad', 'Mic', 'Files (1)', 'Ctrl+Alt+Del', 'Fullscreen', 'Settings', 'pc-quick']);
+    assert.deepEqual(await offered(), ['Disconnect', 'Keyboard', 'Extra keys', 'Esc', 'Paste', 'Send clipboard', 'display-quick', 'Touch: Trackpad', 'Mic', 'Files (1)', 'Trackpad only', 'Ctrl+Alt+Del', 'Fullscreen', 'Settings', 'pc-quick']);
     await client.selectOption('#display-quick', '1');
     assert.equal((await told('selectDisplay')).id, 1);
     await client.tap('#mouse-toggle');
@@ -723,7 +723,7 @@ test('a first touch on a connected hybrid device brings up the card', { timeout:
   // The list has what the toolbar lacks.
   await client.click('#menu-button');
   assert.deepEqual(await client.$$eval('#menu :is(button, select)', (els) => els.filter((el) => el.checkVisibility()).map((el) => el.textContent)),
-    ['Keyboard', 'Extra keys', 'Esc', 'Paste', 'Fullscreen', 'Settings']);
+    ['Keyboard', 'Extra keys', 'Esc', 'Paste', 'Trackpad only', 'Fullscreen', 'Settings']);
   assert.equal(await client.evaluate(() => document.getElementById('kbd-toggle').getBoundingClientRect().top - document.getElementById('menu').getBoundingClientRect().top), 9, 'the border and the space above the first entry');
   await client.click('#menu-button');
   // A message is still the toolbar's.

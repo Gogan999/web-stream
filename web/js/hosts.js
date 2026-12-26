@@ -7,6 +7,7 @@ const KEY = 'ws-hosts';
 const LAST_KEY = 'ws-host-last';
 const LOCAL_NAME_KEY = 'ws-host-local-name';
 const LOCAL_ID_KEY = 'ws-host-local-id';
+const VIEWS_KEY = 'ws-host-views';
 export const DEFAULT_PORT = 8443;
 
 function read(storage, key, fallback) {
@@ -49,6 +50,23 @@ export function localName(storage = pageStorage()) {
 
 export function setLocalName(name, storage = pageStorage()) {
   write(storage, LOCAL_NAME_KEY, name);
+}
+
+// The PCs last used as a trackpad only, { <entry id or LOCAL>: 'pad' }, apart from the list itself,
+// which older pages rewrite. Any other PC shows its screen.
+function padViews(storage) {
+  const v = read(storage, VIEWS_KEY, null);
+  return v && typeof v === 'object' ? Object.entries(v).filter(([, view]) => view === 'pad') : [];
+}
+
+export function usedAsPad(id, storage = pageStorage()) {
+  return padViews(storage).some(([key]) => key === id);
+}
+
+export function setUsedAsPad(id, on, storage = pageStorage()) {
+  if (on === usedAsPad(id, storage)) return;
+  const others = padViews(storage).filter(([key]) => key !== id);
+  write(storage, VIEWS_KEY, Object.fromEntries(on ? [...others, [id, 'pad']] : others));
 }
 
 // The host_id of a welcome (docs/dev/signaling.md).

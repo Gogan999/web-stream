@@ -29,8 +29,8 @@ export const HOST_CONFIG = {
 
 class Page {
   constructor({ pcs, touch }) {
-    // Each PC that answers, by origin: { paired, hostId }. A PC that is off is not in it, and one
-    // from before host ids has none.
+    // Each PC that answers, by origin: { paired, hostId, features }. A PC that is off is not in it, and
+    // one from before host ids and features has none.
     this.pcs = pcs;
     this.requests = [];
     this.questions = []; // what confirm() asked
@@ -194,7 +194,7 @@ class Page {
     socket.accept();
     await this.settle();
     const pc = this.pcs[new URL(socket.url.replace(/^ws/, 'http')).origin];
-    socket.receive({ type: 'welcome', ice_servers: [], host_id: pc?.hostId });
+    socket.receive({ type: 'welcome', ice_servers: [], host_id: pc?.hostId, features: pc?.features });
     socket.receive({ type: 'offer', sdp: offerSdp('video', 'audio', 'video') });
     await this.settle();
     const { peer } = this;

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { videoPoint, wheelToDelta, HoldCounter, InputCapture } from '../../js/input.js';
+import { decode } from '../../js/protocol.js';
 import { Session, CHANNELS, INPUT_RT_MAX_BUFFERED } from '../../js/session.js';
 
 test('videoPoint maps through letterboxing', () => {
@@ -43,6 +44,28 @@ test('touch points clamp to the picture; trackpad scale is picture pixels per CS
   assert.deepEqual(videoPoint(500, 100, rect, 1920, 1080, true), { x: 0.5, y: 0 });
   assert.equal(pictureScale(rect, 1920, 1080), 1.92);
   assert.equal(pictureScale(rect, 0, 0), 1);
+});
+
+test('without a picture a finger moves the pointer by the speed chosen, and nothing is played', () => {
+  const sent = [];
+  const pressed = [];
+  let speed = 2;
+  const video = { videoWidth: 0, videoHeight: 0, paused: true, play: () => assert.fail('there is nothing to play'), getBoundingClientRect: () => ({ left: 0, top: 0, width: 390, height: 844 }) };
+  const session = { sendInput: (_label, buf) => { sent.push(decode(buf)); return true; }, canSend: () => false, motionFull: () => true };
+  const ic = new InputCapture({ session, video, stage: {}, pad: { speed: () => speed, button: (...b) => pressed.push(b) } });
+  ic.touchMove(10, 4);
+  assert.deepEqual(ic.motion, { dx: 20, dy: 8, abs: null });
+  speed = 1.5;
+  // What is less than a pixel waits for the next move.
+  ic.touchMove(1, 1);
+  ic.touchMove(1, 1);
+  assert.deepEqual(ic.motion, { dx: 23, dy: 11, abs: null });
+  ic.onTouchDown(1, 100, 100, 0);
+  ic.onTouchUp(1, 50);
+  clearTimeout(ic.holdTimer);
+  clearTimeout(ic.slideTimer);
+  assert.deepEqual(pressed[0], [0, true], 'its buttons are shared with those on the screen');
+  assert.ok(sent.every((m) => m.type !== 'mouse-button'));
 });
 
 test('absolute points leave out bars the host drew for a display of another shape', async () => {

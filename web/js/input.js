@@ -84,7 +84,8 @@ export class HoldCounter {
 }
 
 export class InputCapture {
-  constructor({ session, video, video2 = null, stage, onHotkey, keyTarget = null, onKeySent = null, onReleaseAll = null, displaySize = null, displaySize2 = null, zoom = null, onBeforePaste = null, blocked = null, pageZoomed = null }) {
+  constructor({ session, video, video2 = null, stage, onHotkey, keyTarget = null, onKeySent = null, onReleaseAll = null, displaySize = null, displaySize2 = null, zoom = null, onBeforePaste = null, blocked = null, pageZoomed = null, pad = null }) {
+    this.pad = pad; // no picture, only a trackpad: { speed(), button(b, down) } (pad.js)
     this.blocked = blocked; // page UI is in use: nothing goes to the host
     this.pageZoomed = pageZoomed; // touches move the page back, not the host
     this.session = session;
@@ -108,10 +109,7 @@ export class InputCapture {
     this.gestures = new TouchGestures({
       move: (dx, dy) => this.touchMove(dx, dy),
       moveTo: (x, y, reliable) => this.touchMoveTo(x, y, reliable),
-      button: (b, down) => {
-        this.rel(P.mouseButton(b, down));
-        if (!down) this.onKeySent?.(0, false); // a click ends a sticky Ctrl/Alt/Shift/Win
-      },
+      button: (b, down) => (this.pad ? this.pad.button(b, down) : this.touchButton(b, down)),
       wheel: (dx, dy) => {
         const b = this.touchBatch;
         if (b) {
@@ -371,9 +369,14 @@ export class InputCapture {
     }, ABS_SETTLE_MS);
   }
 
+  touchButton(b, down) {
+    this.rel(P.mouseButton(b, down));
+    if (!down) this.onKeySent?.(0, false); // a click ends a sticky Ctrl/Alt/Shift/Win
+  }
+
   onTouchDown(id, x, y, t) {
     this.touchActive = true;
-    if (this.video.paused) this.video.play().catch(() => {});
+    if (!this.pad && this.video.paused) this.video.play().catch(() => {});
     this.gestures.down(id, x, y, t);
     clearTimeout(this.holdTimer);
     clearTimeout(this.slideTimer);
@@ -383,7 +386,7 @@ export class InputCapture {
   }
 
   onTouchUp(id, t) {
-    if (this.video.paused) this.video.play().catch(() => {});
+    if (!this.pad && this.video.paused) this.video.play().catch(() => {});
     this.gestures.up(id, t);
     if (!this.gestures.points.size) {
       clearTimeout(this.holdTimer);
@@ -404,13 +407,18 @@ export class InputCapture {
     }
   }
 
-  touchMove(dx, dy) {
-    // Scales relative motion CSS px -> video px -> host display px.
+  // Host display px for each CSS px of a finger's: by way of the video's where there is a picture.
+  touchScale() {
+    if (this.pad) return this.pad.speed();
     const vw = this.video.videoWidth;
     const d = this.displaySize?.();
     const pic = pictureRect(vw, this.video.videoHeight, d);
     const toDisplay = d?.width && pic.width ? d.width / pic.width : 1;
-    const scale = pictureScale(this.video.getBoundingClientRect(), vw, this.video.videoHeight) * toDisplay;
+    return pictureScale(this.video.getBoundingClientRect(), vw, this.video.videoHeight) * toDisplay;
+  }
+
+  touchMove(dx, dy) {
+    const scale = this.touchScale();
     const r = this.touchRest;
     r.x += dx * scale;
     r.y += dy * scale;

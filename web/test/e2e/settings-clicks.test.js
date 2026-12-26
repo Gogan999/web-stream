@@ -33,8 +33,8 @@ const DISABLED_WITHOUT_HOST = {
 // Left in the toolbar, which a phone does not show; the control named here does the same and is
 // counted itself.
 const REPLACED_ON_PHONE = { fullscreen: 'touch-fullscreen', 'more-toggle': 'touch-settings' };
-// About the menu button, which a mouse does not get: hidden there.
-const TOUCH_ONLY = ['menu-side'];
+// About the menu button and the trackpad, which a mouse does not get: hidden there.
+const TOUCH_ONLY = ['menu-side', 'pad-speed'];
 
 const VIEWPORTS = [
   { name: 'desktop', roots: ['bar', 'more', 'files'], context: { viewport: { width: 1280, height: 720 } } },
@@ -111,6 +111,8 @@ for (const { name, roots, context } of VIEWPORTS) {
         else await client.click('#connect');
       }
       if (!on) return;
+      // Pressed before, the PC is used as a trackpad, without a picture: back to its screen.
+      await client.evaluate(() => { const b = document.getElementById('pad-toggle'); if (b.textContent === 'Show screen') b.click(); });
       await client.waitForFunction(() => document.getElementById('status').dataset.state === 'connected'
         && document.getElementById('display').options.length === 2, null, { timeout: 20000 });
       // So that Update host asks to confirm, as it does when the host allows it; Ctrl+Alt+Del, Files.

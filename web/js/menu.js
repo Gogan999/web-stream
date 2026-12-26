@@ -25,9 +25,13 @@ const BELOW_NOTCH = 133;
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
+// What the button and its list leave free at the bottom: `bars` is what the trackpad's buttons take of
+// the stage there (pad.js), the unsafe area included.
+const taken = ({ safe, bars = 0 }) => Math.max(safe.bottom, bars);
+
 // The highest and the lowest the middle of the button may be on the stage.
 const highest = ({ safe, upright }) => safe.top + (upright ? GAP : SIDEWAYS_TOP) + RADIUS;
-const lowest = ({ height, safe }) => height - safe.bottom - GAP - RADIUS;
+const lowest = (screen) => screen.height - taken(screen) - GAP - RADIUS;
 // With less than this left of the stage there is no room for the button.
 export const LEAST_PX = SIDEWAYS_TOP + BUTTON_PX + GAP;
 
@@ -92,12 +96,14 @@ export function helpPlace({ button, width, height, safe, helpWidth, helpHeight }
 }
 
 // The list's width and columns. `button` is null where none is shown (a mouse, and the shortcut).
-export function listSize({ button, width, safe, upright }) {
+// `crowded`: its entries don't fit in height, so sideways it gets a fifth column where one fits.
+export function listSize({ button, width, safe, upright, crowded = false }) {
   const left = safe.left + GAP;
   const right = width - safe.right - GAP;
   if (button && upright) return { width: Math.min(300, right - left), columns: 2 };
   let room = right - left;
   if (button) room = button.x < width / 2 ? right - Math.max(left, button.x + RADIUS + GAP) : Math.min(right, button.x - RADIUS - GAP) - left;
+  if (crowded && room >= 600) return { width: 600, columns: 5 };
   const w = Math.min(520, room);
   return { width: w, columns: w < 440 ? 3 : 4 };
 }
@@ -105,11 +111,11 @@ export function listSize({ button, width, safe, upright }) {
 // Where a list of that width goes, `listHeight` being what it needs to show everything; it scrolls
 // in `maxHeight`. Upright it is above or below the button, whichever has more room. Sideways it is
 // beside it, towards the middle.
-export function listPlace({ button, width, height, safe, upright, listWidth, listHeight }) {
+export function listPlace({ button, width, height, safe, upright, bars, listWidth, listHeight }) {
   const left = safe.left + GAP;
   const right = width - safe.right - GAP;
   const top = safe.top + GAP;
-  const bottom = height - safe.bottom - GAP;
+  const bottom = height - taken({ safe, bars }) - GAP;
   if (!button) return { left: (width - listWidth) / 2, top, maxHeight: bottom - top };
   const onLeft = button.x < width / 2;
   if (!upright) {
@@ -193,10 +199,13 @@ export const ENTRIES = [
   { id: 'touch-esc', group: 2, shows: typing, greyed: (s) => s.retrying },
   { id: 'touch-paste', group: 2, shows: (s) => typing(s) && s.clipboard },
   fromBar('clipboard', 2, (s) => s.clipboard),
-  fromBar('display-quick', 3, (s) => s.displays, { greyed: (s) => s.displayFixed, stays: true }),
-  fromBar('mouse-toggle', 3, always, { stays: true }),
-  fromBar('mic-toggle', 3, always, { stays: true }),
+  // Without a picture there is nothing to choose for it.
+  fromBar('display-quick', 3, (s) => s.displays && !s.pad, { greyed: (s) => s.displayFixed, stays: true }),
+  fromBar('mouse-toggle', 3, (s) => !s.pad, { stays: true }),
+  fromBar('mic-toggle', 3, (s) => !s.pad, { stays: true }),
   fromBar('files-toggle', 3, (s) => s.files),
+  // To the trackpad and back: "Trackpad only" or "Show screen".
+  { id: 'pad-toggle', group: 3, shows: typing },
   fromBar('sas', 4, (s) => s.sas),
   { id: 'touch-fullscreen', group: 4, shows: (s) => s.fullscreen },
   { id: 'touch-settings', group: 4, shows: always },

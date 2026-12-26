@@ -106,6 +106,12 @@ test('mouse mode is remembered and checked', () => {
   assert.equal(sanitize({ mouseMode: 'other' }).mouseMode, 'relative');
 });
 
+test('the trackpad speed is one of those offered, twice the finger unless chosen', () => {
+  assert.equal(sanitize({}).padSpeed, 2);
+  for (const speed of [1, 1.5, 2, 3, 4]) assert.equal(sanitize({ padSpeed: speed }).padSpeed, speed);
+  for (const speed of [0, 5, -1, null, 'fast', [], {}]) assert.equal(sanitize({ padSpeed: speed }).padSpeed, 2);
+});
+
 test('only codecs the browser decodes are offered', () => {
   const receiver = (mimes) => ({ getCapabilities: () => ({ codecs: mimes.map((mimeType) => ({ mimeType })) }) });
   assert.deepEqual(decodableCodecs(receiver(['video/VP8', 'video/H264', 'video/AV1'])), ['h264', 'av1']);

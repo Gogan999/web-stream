@@ -5,8 +5,8 @@
 //   cargo build -p ws-host --example test-host --features synthetic
 //   WS_HOST_BIN=../target/debug/examples/test-host npm run test:media
 //
-// The browser side is a few lines of its own, not the client: that one doesn't know the query, and
-// this way the test decides what is asked for and when.
+// The browser side is a few lines of its own, not the client: that one never asks for what it does
+// without (js/session.js), and this way the test decides what is asked for and when.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';

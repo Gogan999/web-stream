@@ -75,6 +75,9 @@ const audioTrack = dest.stream.getAudioTracks()[0];
 const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?role=host`);
 let pc = null;
 let handedOff = false;
+// The client asked for neither picture nor sound (/ws?media=none). With `mockOldHost` set this one is
+// from before that, and sends both.
+let noMedia = false;
 const send = (m) => ws.send(JSON.stringify(m));
 ws.onopen = () => write({ ev: 'signaling-open' });
 
@@ -86,10 +89,11 @@ ws.onmessage = async (e) => {
       write({ ev: 'pairing-code', code: msg.code });
       break;
     case 'dev-client-connected':
-      write({ ev: 'client-connected' });
+      noMedia = msg.media === 'none' && !window.mockOldHost;
+      write({ ev: 'client-connected', media: msg.media });
       if (handedOff && window.__control?.readyState === 'open') window.__control.send(JSON.stringify({ type: 'bye', reason: 'replaced' }));
       handedOff = false;
-      send({ type: 'welcome', ice_servers: [], host_id: msg.hostId });
+      send({ type: 'welcome', ice_servers: [], host_id: msg.hostId, ...(window.mockOldHost ? {} : { features: ['no-media'] }) });
       await offer();
       break;
     case 'restart':
@@ -120,9 +124,10 @@ async function offer() {
   pc?.close();
   pc = new RTCPeerConnection();
   pc.onconnectionstatechange = () => write({ ev: 'pc', state: pc.connectionState });
-  pc.addTransceiver(videoTrack, { direction: 'sendonly' });
-  pc.addTransceiver(videoTrack2, { direction: 'sendonly' });
-  pc.addTransceiver(audioTrack, { direction: 'sendrecv' });
+  // Without media the offer is the same, and its sections stay silent.
+  pc.addTransceiver(noMedia ? 'video' : videoTrack, { direction: 'sendonly' });
+  pc.addTransceiver(noMedia ? 'video' : videoTrack2, { direction: 'sendonly' });
+  pc.addTransceiver(noMedia ? 'audio' : audioTrack, { direction: 'sendrecv' });
   window.__hostPc = pc;
   for (const s of pc.getSenders()) {
     if (s.track?.kind !== 'video') continue;
@@ -228,7 +233,7 @@ function sendConfig(channel) {
 
 setInterval(() => {
   const ch = window.__control;
-  if (ch?.readyState !== 'open') return;
+  if (ch?.readyState !== 'open' || noMedia) return;
   ch.send(JSON.stringify({
     type: 'videoStats', encoderKbps: config.bitrateKbps, maxKbps: config.bitrateKbps, bweKbps: config.bitrateKbps,
     fps: 60, sentKbps: config.bitrateKbps, encodeMs: 2, keyframeRequests: 0, loss: 0,

@@ -31,6 +31,8 @@ export const MIN_SCALES = Object.freeze([0, 50, 75, 100]);
 // Game audio: Opus kb/s and frame length in ms; 'host' keeps the host's own setting.
 export const AUDIO_KBPS = Object.freeze(['host', '96', '128', '192', '256', '320', '510']);
 export const AUDIO_FRAMES = Object.freeze(['host', '10', '20']);
+// Trackpad only: how far the pointer moves, in the PC's pixels for each px of the finger's.
+export const PAD_SPEEDS = Object.freeze([1, 1.5, 2, 3, 4]);
 // How much the stats overlay shows; see stats.js.
 export const STATS_LEVELS = Object.freeze(['essential', 'detailed', 'debug']);
 
@@ -40,7 +42,7 @@ export const DEFAULTS = Object.freeze({
   codec: null, mouseMode: 'relative',
   bitrate: 'auto', resolution: 'screen', fps: 60, priority: 'balanced', keyframeScale: 2, recoverDrops: true, minScale: 0,
   matchHost: false, mic: false, autoconnect: true,
-  audioKbps: 'host', audioFrame: 'host', statsLevel: 'essential',
+  audioKbps: 'host', audioFrame: 'host', statsLevel: 'essential', padSpeed: 2,
   beforeSource: null,
 });
 
@@ -183,6 +185,7 @@ export function sanitize(saved) {
     audioKbps: AUDIO_KBPS.includes(v.audioKbps) ? v.audioKbps : DEFAULTS.audioKbps,
     audioFrame: AUDIO_FRAMES.includes(v.audioFrame) ? v.audioFrame : DEFAULTS.audioFrame,
     statsLevel: STATS_LEVELS.includes(v.statsLevel) ? v.statsLevel : DEFAULTS.statsLevel,
+    padSpeed: PAD_SPEEDS.includes(Number(v.padSpeed)) ? Number(v.padSpeed) : DEFAULTS.padSpeed,
     beforeSource: priority === 'source' ? sanitizeBeforeSource(v.beforeSource) : null,
   };
 }

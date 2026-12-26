@@ -80,7 +80,7 @@ test('the on-screen keyboard types on the host', async () => {
 });
 
 test('the list offers what the page can do now, and does not change while it is open', async () => {
-  const usual = ['Disconnect', 'Keyboard', 'Extra keys', 'Esc', 'Display', 'Touch: Trackpad', 'Mic', 'Fullscreen', 'Settings'];
+  const usual = ['Disconnect', 'Keyboard', 'Extra keys', 'Esc', 'Display', 'Touch: Trackpad', 'Mic', 'Trackpad only', 'Fullscreen', 'Settings'];
   const sharing = (paste, send) => usual.toSpliced(4, 0, paste, send);
   assert.deepEqual(entries(), usual);
   await page.click('menu-button');
@@ -295,7 +295,7 @@ test('a press on the button or an entry takes no focus, which would close the ke
 });
 
 test('with the list open, what types goes grey while the connection is away and when it ends', async () => {
-  const all = ['Disconnect', 'Keyboard', 'Extra keys', 'Esc', 'Paste', 'Send clipboard', 'Display', 'Touch: Trackpad', 'Mic', 'Fullscreen', 'Settings'];
+  const all = ['Disconnect', 'Keyboard', 'Extra keys', 'Esc', 'Paste', 'Send clipboard', 'Display', 'Touch: Trackpad', 'Mic', 'Trackpad only', 'Fullscreen', 'Settings'];
   const typing = all.map((name, i) => (i >= 1 && i <= 3 ? `(${name})` : name));
   await page.click('menu-button');
   assert.deepEqual(entries(), all);
@@ -611,7 +611,7 @@ test('a tablet with a mouse gets its toolbar and loses it again, with the focus 
   assert.equal(page.document.activeElement.id, 'mic-toggle');
   assert.equal(page.$('menu-head').hidden, true);
   assert.deepEqual([page.text('connect'), page.text('mouse-toggle')], ['Disconnect', 'Mouse: Trackpad']);
-  assert.deepEqual(entries(), ['Keyboard', 'Extra keys', 'Esc', 'Fullscreen', 'Settings']);
+  assert.deepEqual(entries(), ['Keyboard', 'Extra keys', 'Esc', 'Trackpad only', 'Fullscreen', 'Settings']);
   await page.click('connect');
   assert.equal(page.text('connect'), 'Connect');
   await page.click('connect');
@@ -620,7 +620,7 @@ test('a tablet with a mouse gets its toolbar and loses it again, with the focus 
   // The files went with the connection, with the next frame.
   await page.clock.advance(16);
   assert.deepEqual(bar(), ['fullscreen', 'more-toggle']);
-  assert.deepEqual(entries(), ['Disconnect', 'Keyboard', 'Extra keys', 'Esc', 'Display', 'Touch: Trackpad', 'Mic', 'Fullscreen', 'Settings']);
+  assert.deepEqual(entries(), ['Disconnect', 'Keyboard', 'Extra keys', 'Esc', 'Display', 'Touch: Trackpad', 'Mic', 'Trackpad only', 'Fullscreen', 'Settings']);
 });
 
 test('with no picture, messages show over Settings, which cover the stage', async () => {

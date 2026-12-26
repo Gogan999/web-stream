@@ -69,13 +69,13 @@ test('closing a page without a session does nothing', () => {
 const STEREO = /a=fmtp:111 minptime=10;stereo=1;sprop-stereo=1/;
 
 // A session that has asked for the host's socket, with everything it reported.
-function startSession(t) {
+function startSession(t, options = {}) {
   const clock = useFakeClock(t);
   t.after(installRtc());
   const { document } = new FakeWindow();
   const video = document.createElement('video');
   const video2 = document.createElement('video');
-  const session = new Session({ signalUrl: 'wss://host/ws', token: 'tok', video, video2 });
+  const session = new Session({ signalUrl: 'wss://host/ws', token: 'tok', video, video2, ...options });
   const statuses = [];
   const events = [];
   session.addEventListener('status', (e) => statuses.push(e.detail));
@@ -92,7 +92,7 @@ function startSession(t) {
     // The host accepts the newest socket and makes its offer.
     async offer(...media) {
       this.socket.accept();
-      this.socket.receive({ type: 'welcome', ice_servers: [{ urls: 'stun:stun.example' }] });
+      this.socket.receive({ type: 'welcome', ice_servers: [{ urls: 'stun:stun.example' }], features: this.features });
       this.socket.receive({ type: 'offer', sdp: offerSdp(...media) });
       await settled();
     },
@@ -138,6 +138,49 @@ test('a welcome says who the host is and what it can do; one without that is as 
   await s.offer('video');
   assert.deepEqual(heard.at(-1), { hostId: null, features: [] });
   assert.equal(s.socket.sent.at(-1).type, 'answer');
+});
+
+test('only a session without media asks for that, whether the address has a query or not', () => {
+  const url = (signalUrl, more) => new Session({ signalUrl, video: {}, ...more }).signalUrl;
+  assert.equal(url('wss://pc:8443/ws'), 'wss://pc:8443/ws');
+  assert.equal(url('wss://pc:8443/ws', { media: true }), 'wss://pc:8443/ws');
+  assert.equal(url('ws://pc/ws?host=a'), 'ws://pc/ws?host=a');
+  assert.equal(url('wss://pc:8443/ws', { media: false }), 'wss://pc:8443/ws?media=none');
+  assert.equal(url('ws://pc/ws?host=a', { media: false }), 'ws://pc/ws?host=a&media=none');
+});
+
+const PAD = { signalUrl: 'ws://host/ws', media: false };
+
+test('without media nothing is played or sent back, and no message is about it, also after a drop', async (t) => {
+  const s = startSession(t, PAD);
+  assert.equal(s.socket.url, 'ws://host/ws?media=none');
+  s.features = ['other', 'no-media'];
+  await s.offer('video', 'audio');
+  for (const i of [0, 1]) s.peer.deliver(i);
+  assert.equal(s.video.srcObject ?? null, null);
+  assert.equal(s.peer.transceivers[1].direction, 'recvonly', 'no microphone');
+  assert.equal(s.socket.sent.at(-1).type, 'answer');
+  const control = await s.connect();
+  for (const type of ['requestKeyframe', 'setVideoConfig', 'setAudioConfig', 'setHostResolution', 'restoreHostResolution', 'decoders',
+    'listDisplays', 'selectDisplay', 'selectSecondDisplay', 'setCursorPositions', 'setMicEnabled', 'setClipboard', 'secureAttention']) s.session.sendControl({ type });
+  assert.deepEqual(control.messages.map((m) => m.type), ['setClipboard', 'secureAttention']);
+  s.socket.drop(1000);
+  s.peer.setState('failed');
+  assert.equal(FakeSocket.all.length, 2);
+  assert.equal(s.socket.url, 'ws://host/ws?media=none');
+});
+
+test('a host that cannot leave the media out gets no answer to its offer', async (t) => {
+  for (const features of [undefined, [], ['other'], 'no-media']) {
+    const s = startSession(t, PAD);
+    s.features = features;
+    const before = FakePeer.all.length;
+    await s.offer('video', 'audio');
+    await s.started.catch(() => {});
+    assert.deepEqual(s.now, ['failed', 'pad-unsupported']);
+    assert.equal(FakePeer.all.length, before);
+    assert.deepEqual(s.socket.sent, []);
+  }
 });
 
 test('ICE candidates are passed to the host, the end of them is not', async (t) => {

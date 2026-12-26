@@ -246,6 +246,20 @@ test('wherever the button was left, the list is beside it and inside the safe ar
   }
 });
 
+test('sideways a list too high for the window gets a fifth column, where one fits', () => {
+  for (const s of SCREENS) {
+    const button = buttonPlace(s);
+    const usual = listSize({ button, ...s });
+    const crowded = listSize({ button, ...s, crowded: true });
+    if (s.upright || s.width === 667) assert.deepEqual(crowded, usual, s.name);
+    else {
+      assert.deepEqual(crowded, { width: 600, columns: 5 }, s.name);
+      const { left } = listPlace({ button, ...s, listWidth: 600, listHeight: 300 });
+      assert.ok(left >= s.safe.left + 8 && left + 600 <= button.x - R, s.name);
+    }
+  }
+});
+
 test('with the button near the top the list goes below it; with no button, to the top', () => {
   const screen = { width: 390, height: 844, safe: NONE, upright: true };
   const button = { x: 360, y: 60 };
@@ -266,7 +280,7 @@ test('upright the list of PCs leaves the button free, above or below it, where t
 const shown = (state) => ENTRIES.filter((e) => !entryLook(e, state, { open: false, hidden: false }).hidden).map((e) => e.id);
 const LIVE = { session: true, live: true, retrying: false, touch: true, zoomed: false, clipboard: true, fullscreen: true };
 const TYPING = ['kbd-toggle', 'keys-toggle', 'touch-esc', 'touch-paste', 'clipboard'];
-const PC = ['mouse-toggle', 'mic-toggle'];
+const PC = ['mouse-toggle', 'mic-toggle', 'pad-toggle'];
 const ALWAYS = ['touch-fullscreen', 'touch-settings'];
 
 test('the entries for each state', () => {
@@ -274,7 +288,7 @@ test('the entries for each state', () => {
   const everything = { ...LIVE, zoomed: true, displays: true, files: true, sas: true, pcs: true };
   assert.deepEqual(shown(everything), ENTRIES.map((e) => e.id));
   assert.deepEqual(shown({ ...LIVE, clipboard: false }), ['connect', ...TYPING.slice(0, 3), ...PC, ...ALWAYS]);
-  assert.deepEqual(shown({ ...LIVE, touch: false }), ['connect', 'clipboard', ...PC, ...ALWAYS], 'a mouse has a keyboard with it');
+  assert.deepEqual(shown({ ...LIVE, touch: false }), ['connect', 'clipboard', 'mouse-toggle', 'mic-toggle', ...ALWAYS], 'a mouse has a keyboard with it');
   assert.deepEqual(shown({ ...everything, live: false }), ['connect', ...ALWAYS], 'connecting');
   assert.deepEqual(shown({ ...everything, live: false, session: false }), ALWAYS, 'not connected');
   assert.deepEqual(shown({ ...LIVE, live: false, session: false, fullscreen: false }), ['touch-settings'], 'an iPhone');
@@ -283,6 +297,30 @@ test('the entries for each state', () => {
   const greyed = (s) => ENTRIES.filter((e) => entryLook(e, s, { open: false, hidden: false }).disabled).map((e) => e.id);
   assert.deepEqual(greyed(retrying), TYPING.slice(0, 3));
   assert.deepEqual(greyed({ ...everything, displayFixed: true }), ['display-quick']);
+});
+
+test('a trackpad has no entries about the picture and the microphone, and the way back', () => {
+  const pad = { ...LIVE, pad: true, displays: true, files: true, sas: true, pcs: true };
+  assert.deepEqual(shown(pad), ENTRIES.map((e) => e.id).filter((id) => !['zoom-reset', 'zoom-pan', 'display-quick', 'mouse-toggle', 'mic-toggle'].includes(id)));
+  assert.deepEqual(shown({ ...LIVE, pad: true }), ['connect', ...TYPING, 'pad-toggle', ...ALWAYS]);
+});
+
+test('above the trackpad\'s buttons the menu button and its list cover none of them', () => {
+  for (const s of SCREENS.filter((s) => s.width < 900)) {
+    const bars = (s.upright ? 136 : 64) + Math.max(8, s.safe.bottom);
+    const top = s.height - bars;
+    for (const place of PLACES) {
+      const where = `${s.name}, ${JSON.stringify(place)}`;
+      const button = buttonPlace({ ...s, bars, place });
+      assert.ok(boxOf(button).bottom <= top - 8 + 0.01, where);
+      const usual = buttonPlace({ ...s, place });
+      assert.deepEqual(button, { x: button.x, y: Math.min(usual.y, top - 8 - R) }, `${where}: moved no further than it must`);
+      const size = listSize({ button, ...s });
+      const list = listPlace({ button, ...s, bars, listWidth: size.width, listHeight: 900 });
+      assert.ok(list.top + list.maxHeight <= top - 8 + 0.01, where);
+    }
+    assert.ok(boxOf(dragPlace({ x: 60, y: s.height, ...s, bars })).bottom <= top - 8 + 0.01, s.name);
+  }
 });
 
 test('the toolbar shows its own controls whether connected or not, once they are of use', () => {

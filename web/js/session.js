@@ -57,11 +57,22 @@ export function endOnPageClose(page, current) {
   });
 }
 
+// What a session without picture and sound asks of the host (docs/dev/signaling.md).
+export const NO_MEDIA = 'no-media';
+export const withoutMedia = (url) => `${url}${url.includes('?') ? '&' : '?'}media=none`;
+// Messages about the picture, the sound and the microphone, which it never sends.
+const MEDIA_CONTROL = new Set([
+  'requestKeyframe', 'setVideoConfig', 'setAudioConfig', 'setHostResolution', 'restoreHostResolution', 'decoders',
+  'listDisplays', 'selectDisplay', 'selectSecondDisplay', 'setCursorPositions', 'setMicEnabled',
+]);
+
 export class Session extends EventTarget {
-  // `video2` shows the host's second video track, the second monitor, when it has one.
-  constructor({ signalUrl, token = null, video, video2 = null }) {
+  // `video2` shows the host's second video track, the second monitor, when it has one. `media`
+  // false: neither picture nor sound, for a phone used as a trackpad.
+  constructor({ signalUrl, token = null, video, video2 = null, media = true }) {
     super();
-    this.signalUrl = signalUrl;
+    this.signalUrl = media ? signalUrl : withoutMedia(signalUrl);
+    this.media = media;
     this.token = token;
     this.signal = null;
     this.handedOff = false;
@@ -113,13 +124,15 @@ export class Session extends EventTarget {
 
   async onSignal(msg) {
     switch (msg.type) {
-      case 'welcome':
+      case 'welcome': {
         this.iceServers = Array.isArray(msg.ice_servers) ? msg.ice_servers : [];
         // Hosts from before these fields leave them out.
-        this.dispatchEvent(new CustomEvent('welcome', {
-          detail: { hostId: msg.host_id ?? null, features: Array.isArray(msg.features) ? msg.features : [] },
-        }));
+        const features = Array.isArray(msg.features) ? msg.features : [];
+        this.dispatchEvent(new CustomEvent('welcome', { detail: { hostId: msg.host_id ?? null, features } }));
+        // Before the offer is answered: a host that doesn't know the query would send its picture.
+        if (!this.media && !features.includes(NO_MEDIA)) this.fail("Can't be used as a trackpad yet", 'pad-unsupported');
         break;
+      }
       case 'offer':
         await this.answer(msg.sdp);
         break;
@@ -143,6 +156,7 @@ export class Session extends EventTarget {
     const stream = new MediaStream();
     const stream2 = new MediaStream();
     pc.ontrack = (e) => {
+      if (!this.media) return;
       setPlayoutBuffer(e.receiver);
       const lane = e.track.kind === 'video'
         ? pc.getTransceivers().filter((t) => t.receiver.track.kind === 'video').indexOf(e.transceiver)
@@ -181,8 +195,8 @@ export class Session extends EventTarget {
     await pc.setRemoteDescription({ type: 'offer', sdp });
     for (const t of pc.getTransceivers()) {
       setPlayoutBuffer(t.receiver);
-      // Audio is always answered sendrecv.
-      if (t.receiver.track.kind === 'audio') {
+      // Audio is always answered sendrecv, for the mic.
+      if (t.receiver.track.kind === 'audio' && this.media) {
         t.direction = 'sendrecv';
         await t.sender.replaceTrack(this.micTrack);
       }
@@ -274,6 +288,7 @@ export class Session extends EventTarget {
   }
 
   sendControl(msg) {
+    if (!this.media && MEDIA_CONTROL.has(msg.type)) return;
     const ch = this.channels[CHANNELS.CONTROL];
     if (ch && ch.readyState === 'open') ch.send(JSON.stringify(msg));
   }

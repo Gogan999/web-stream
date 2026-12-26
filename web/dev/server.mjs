@@ -119,7 +119,7 @@ server.on('upgrade', (req, socket, head) => {
       client?.send(JSON.stringify({ type: 'bye', reason: 'replaced' }));
       client?.close();
       client = ws;
-      toHost({ type: 'dev-client-connected', hostId });
+      toHost({ type: 'dev-client-connected', hostId, media: url.searchParams.get('media') });
     }
     ws.on('message', (data) => {
       (isHost ? client : host)?.send(data.toString());

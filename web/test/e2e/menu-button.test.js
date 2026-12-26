@@ -563,8 +563,8 @@ test('wherever the button is, the card, the list and the PC list leave it free, 
     if (!upright) return;
     const covered = await client.evaluate(() => {
       const scroller = document.getElementById('stage-connect');
-      const left = new Set(scroller.querySelectorAll('#connect-big, #pc-list button, #pc-add'));
-      if (left.size !== 9) return [`${left.size} buttons`];
+      const left = new Set(scroller.querySelectorAll('#connect-big, #pad-connect, #pc-list button, #pc-add'));
+      if (left.size !== 14) return [`${left.size} buttons`];
       const b = document.getElementById('menu-button').getBoundingClientRect();
       const s = scroller.getBoundingClientRect();
       for (let top = 0; top <= scroller.scrollHeight; top += 10) {

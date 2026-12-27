@@ -356,6 +356,11 @@ fn page_requests(web: &Path) -> Vec<String> {
     );
     let mut seen: BTreeSet<String> = BTreeSet::new();
     out.retain(|p| seen.insert(p.clone()));
+    // The host embeds js/guard.js a second time (crates/host/build.rs); a web root has it once. The
+    // page fetches both, so it stays in the list twice.
+    for p in out.iter_mut().filter(|p| *p == "/api/guard.js") {
+        *p = "/js/guard.js".into();
+    }
     let mut queue: Vec<String> = out.iter().filter(|p| p.ends_with(".js")).cloned().collect();
     while let Some(script) = queue.pop() {
         let text = std::fs::read_to_string(web.join(&script[1..]))

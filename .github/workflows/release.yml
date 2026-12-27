@@ -208,6 +208,8 @@ jobs:
         run: |
           set -euo pipefail
           cp installer/web-stream-install.sh dist/
+          # On a pushed tag, actions/checkout makes a lightweight tag of the annotated one.
+          git fetch --force --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"
           cd dist
           if [ "$(git cat-file -t "refs/tags/$TAG")" != tag ]; then
             echo "::error::$TAG is a lightweight tag: tag with git tag -a and the release notes as its message"; exit 1

@@ -123,6 +123,7 @@ pub(crate) const IDLE_REPEAT_MAX: Duration = Duration::from_millis(1000);
 /// timeout fires on a timer tick (1 ms while the transport holds `timeBeginPeriod(1)`), so it can
 /// land up to a tick late; ending it a millisecond early and sleeping the rest on a
 /// high-resolution timer releases the image on time instead of up to a millisecond after.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const WAKE_MARGIN: Duration = Duration::from_millis(1);
 /// How late the source's next image may come and still be waited for by a held one
 /// ([`HoldMode::Fresh`]): past that the source is running late, and the held image goes.
@@ -405,6 +406,7 @@ impl Pacer {
     /// or when the wait for a fresher frame gives up (G-D17). Either way most of the wait is still
     /// spent in the frame wait, which returns as soon as a frame comes. Not with the switch set
     /// to `old`, which waits to the due time rounded up, as before.
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn exact_wake(&self) -> bool {
         self.hold != HoldMode::Old
     }
@@ -695,6 +697,7 @@ pub(crate) struct EncodeJob {
 }
 
 /// How the capture thread should spend its wait for the next desktop update.
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wake {
     /// Wait up to this many whole milliseconds for a new image.
@@ -971,6 +974,7 @@ impl Scheduler {
     /// time rather than up to a timer tick late. Any other wait (for the next image, for an idle
     /// repeat, while paused or held, or with the switch set to `old`) is rounded up to whole milliseconds
     /// as before.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn wake(&self, now: Instant) -> Wake {
         let wait = self.wait(now);
         if self.pending.is_none()

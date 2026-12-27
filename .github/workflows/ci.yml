@@ -47,7 +47,16 @@ jobs:
           cargo test -p ws-capture --features synthetic
           cargo test -p ws-host --features synthetic --lib
       - name: test
-        run: cargo test --workspace
+        shell: bash
+        # The names and messages of failed tests as annotations: those can be read without the log.
+        run: |
+          set -o pipefail
+          cargo test --workspace 2>&1 | tee "$RUNNER_TEMP/test.log" || {
+            grep -E -A2 "^test .* FAILED$|panicked at|^error: test failed" "$RUNNER_TEMP/test.log" | head -40 |
+              sed 's/%/%25/g' | awk '{ printf "%s%%0A", $0 }' | sed 's/^/::error title=failed tests::/'
+            echo
+            exit 1
+          }
       - uses: actions/setup-node@v4
         if: matrix.os == 'ubuntu-24.04'
         with:

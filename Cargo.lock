@@ -6639,7 +6639,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "ws-audio"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "bytes",
  "libc",
@@ -6655,7 +6655,7 @@ dependencies = [
 
 [[package]]
 name = "ws-capture"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "bytes",
  "libc",
@@ -6675,7 +6675,7 @@ dependencies = [
 
 [[package]]
 name = "ws-desktop"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "tracing",
  "windows 0.62.2",
@@ -6683,14 +6683,14 @@ dependencies = [
 
 [[package]]
 name = "ws-diag"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "ws-proto",
 ]
 
 [[package]]
 name = "ws-host"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -6728,7 +6728,7 @@ dependencies = [
 
 [[package]]
 name = "ws-host-gui"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "anyhow",
  "eframe",
@@ -6757,7 +6757,7 @@ dependencies = [
 
 [[package]]
 name = "ws-input"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -6770,11 +6770,11 @@ dependencies = [
 
 [[package]]
 name = "ws-nvenc-sys"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 
 [[package]]
 name = "ws-proto"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -6785,7 +6785,7 @@ dependencies = [
 
 [[package]]
 name = "ws-signaling"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -6818,7 +6818,7 @@ dependencies = [
 
 [[package]]
 name = "ws-transport"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "bytes",
  "local-ip-address",

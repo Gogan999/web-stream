@@ -841,7 +841,11 @@ async fn the_second_stream_is_its_own_track() {
     let mut mids = Vec::new();
     let mut got = [0usize; 2];
     let mut connected = false;
-    let mut next = [0u64; 2];
+    let mut next = 0u64;
+    // As from a real encoder: a frame at a time, and a keyframe whenever the transport asks. After a
+    // dropped frame it sends nothing until one comes.
+    let mut keyframe = true;
+    let mut due = Instant::now();
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline && got[1] < 3 {
         let timeout = loop {
@@ -862,17 +866,21 @@ async fn the_second_stream_is_its_own_track() {
             }
         };
         while let Ok(ev) = events.try_recv() {
-            if matches!(ev, TransportEvent::Connected) {
-                connected = true;
+            match ev {
+                TransportEvent::Connected => connected = true,
+                TransportEvent::KeyframeNeeded(1) => keyframe = true,
+                _ => {}
             }
         }
-        if connected && next[1] < 10 {
-            let mut f = frame(next[1], next[1] == 0);
+        if connected && Instant::now() >= due {
+            due = Instant::now() + Duration::from_millis(16);
+            let mut f = frame(next, std::mem::take(&mut keyframe));
             f.lane = 1;
             transport.send_video(f);
-            next[1] += 1;
+            next += 1;
         }
-        let got_packet = recv_until(&sock, &mut buf, timeout).await;
+        let wake = if connected { timeout.min(due) } else { timeout };
+        let got_packet = recv_until(&sock, &mut buf, wake).await;
         rtc.handle_input(input(got_packet, &buf, local)).unwrap();
     }
     assert_eq!(mids.len(), 2, "two video tracks offered");

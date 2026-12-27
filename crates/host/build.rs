@@ -16,6 +16,8 @@ fn main() {
         .filter(|p| p.extension().is_some_and(|e| e == "js"))
         .collect();
     scripts.sort();
+    // Again where no service worker handles it, for web/index.html.
+    files.push(("api/guard.js".to_string(), js.join("guard.js")));
     for p in scripts {
         let name = p.file_name().unwrap().to_str().expect("utf-8 file name");
         files.push((format!("js/{name}"), p));

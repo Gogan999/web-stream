@@ -38,3 +38,25 @@ test('the service worker precaches every client module and skips the API', () =>
   assert.match(sw, /api\\\//);
   assert.match(html, /connect-src 'self' https: wss:/);
 });
+
+// The worker stores a page load once all of these have come (PAGE in sw.js): one that no page load
+// asks for would keep it from ever storing a new version.
+test('a page load asks for every stylesheet and module the service worker keeps', () => {
+  const asked = new Set([...html.matchAll(/(?:href|src)="([^":]+\.(?:css|js))"/g)].map((m) => m[1]));
+  asked.delete('api/guard.js'); // js/guard.js, past the worker
+  for (const name of asked) {
+    if (!name.endsWith('.js')) continue;
+    for (const [, from] of readFileSync(web(name), 'utf8').matchAll(/^(?:import|export)\b[^;']*'\.\/([^']+)';/gm)) asked.add(`js/${from}`);
+  }
+  const sw = readFileSync(web('sw.js'), 'utf8');
+  const kept = [...sw.slice(sw.indexOf('const SHELL'), sw.indexOf('];')).matchAll(/'([^']+\.(?:css|js))'/g)].map((m) => m[1]);
+  assert.deepEqual([...asked].sort(), kept.sort());
+});
+
+test('the guard loads before main.js, and main.js ends by saying it started', () => {
+  assert.match(html, /<script async src="api\/guard\.js"><\/script>/);
+  assert.match(html, /<script defer src="js\/guard\.js"><\/script>\s*<script type="module" src="js\/main\.js">/);
+  const main = readFileSync(web('js/main.js'), 'utf8');
+  assert.match(main, /^(?:\/\/.*\s+)*import '\.\/guard\.js';/);
+  assert.match(main, /window\.wsStarted = true;\s*$/);
+});

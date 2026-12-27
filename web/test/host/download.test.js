@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, devices } from 'playwright';
+import { openFiles } from '../lib/menu.js';
 
 const bin = process.env.WS_HOST_BIN;
 
@@ -43,6 +44,7 @@ test(`a shared file opens a download or the save dialog${split ? ' (split host)'
     const errors = [];
     page.on('pageerror', (e) => errors.push(e.message));
     await page.addInitScript((dialog) => {
+      localStorage.setItem('ws-gestures-seen', '1');
       window.picks = [];
       window.showSaveFilePicker = dialog === 'none' ? undefined : async ({ suggestedName }) => {
         window.picks.push({ suggestedName, active: navigator.userActivation.isActive });
@@ -80,8 +82,9 @@ test(`a shared file opens a download or the save dialog${split ? ' (split host)'
     await page.waitForSelector(`#file-list li:has-text("${name}")`, { state: 'attached' });
     return { data, name, row: `#file-list li:has-text("${name}")` };
   }
-  async function saveToDownloads(page, { data, name, row }) {
-    if (!(await page.isVisible('#files'))) await page.click('#files-toggle');
+  const fromToolbar = (page) => page.click('#files-toggle');
+  async function saveToDownloads(page, { data, name, row }, open = fromToolbar) {
+    if (!(await page.isVisible('#files'))) await open(page);
     const [download] = await Promise.all([page.waitForEvent('download'), page.click(`${row} button`)]);
     assert.equal(download.suggestedFilename(), name);
     assert.ok(data.equals(await readFile(await download.path())), `${name} arrived intact`);
@@ -111,7 +114,7 @@ test(`a shared file opens a download or the save dialog${split ? ' (split host)'
   await s.ctx.close();
 
   s = await connect(devices['Pixel 7']);
-  await saveToDownloads(s.page, await share(s.page, 1024 * 1024));
+  await saveToDownloads(s.page, await share(s.page, 1024 * 1024), openFiles);
   assert.deepEqual(s.errors, []);
 });
 }

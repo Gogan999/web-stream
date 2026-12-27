@@ -101,7 +101,9 @@ test('the app opens from cache when its own PC is off, and offers the saved PCs'
 
   serverA.kill();
   await new Promise((r) => serverA.once('exit', r));
-  await client.reload();
+  // Not until `load`: Chromium holds that back for a live picture that starts before it, and api/guard.js
+  // is still asking the PC that is off. The app is in use by then.
+  await client.reload({ waitUntil: 'domcontentloaded' });
   await connected(client);
   assert.match(await client.textContent('#status'), /Connected/);
 

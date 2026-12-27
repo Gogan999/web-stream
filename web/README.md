@@ -10,8 +10,9 @@ Pairing and signaling: [`docs/dev/signaling.md`](../docs/dev/signaling.md). Data
 |---|---|
 | `index.html`, `style.css` | Toolbar (display, mouse, mic toggles) with a Settings dropdown, plus a full-size `<video>`, stats overlay and touch overlay |
 | `manifest.webmanifest` | Lets a phone add the client to its home screen, opening fullscreen and landscape |
-| `sw.js` | Caches the app shell so the home-screen app opens when its own PC is off |
+| `sw.js` | Caches the app shell so the home-screen app opens when its own PC is off; a page load gets all its files from one version |
 | `icons/` | The home-screen icons (192, 512, maskable 512 and the 180 px iOS one) the manifest and `index.html` point to; the host embeds them |
+| `js/guard.js` | Reloads a page whose files don't fit together, after an update or a dropped network, and says so when that doesn't help |
 | `js/main.js` | UI wiring, hotkeys, fullscreen + Keyboard Lock, stats polling |
 | `js/session.js` | Signaling + `RTCPeerConnection`, data channels, low playout delay |
 | `js/signaling.js` | WebSocket signaling client |

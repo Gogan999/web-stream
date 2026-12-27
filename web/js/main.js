@@ -1,3 +1,5 @@
+// First, for an index.html from before it had the guard.
+import './guard.js';
 import { Session, CHANNELS, endOnPageClose } from './session.js';
 import { defaultSignalUrl } from './signaling.js';
 import { InputCapture } from './input.js';
@@ -2766,3 +2768,6 @@ askAtOpening().then(async (paired) => {
   else if (target && settings.autoconnect) connect();
   else if (connection.phase === 'checking') setPhase('idle');
 });
+
+// The end of the startup, for guard.js. Keep it last.
+window.wsStarted = true;

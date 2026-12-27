@@ -456,6 +456,7 @@ impl Updater {
         self.lock().state.clone()
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn set(&self, s: State) {
         self.lock().state = s;
         (self.repaint)();
